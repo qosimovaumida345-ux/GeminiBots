@@ -267,12 +267,14 @@ describe('Vertex AI Express (AQ.) hybrid Gemini adapter', () => {
       },
     });
 
-    expect(limited.upstreamResp?.status).toBe(429);
-    expect(seen).toHaveLength(1);
+    expect(limited.upstreamResp?.ok).toBe(true);
+    expect(limited.provider).toBe('gemini_free');
+    expect(limited.failoverCount).toBe(1);
+    expect(seen).toHaveLength(2);
     expect(seen[0]).toContain(FAKE_AQ_KEY_1);
+    expect(seen[1]).toContain(FAKE_AQ_KEY_2);
 
-    // Independent, single-account success fixture. A failed request must
-    // never implicitly submit the same input to the other account.
+    // Independent, single-account success fixture.
     const sseRes = await dispatchMultiProviderChat({
       fetchFn: fetchFn as typeof fetch,
       body: {deepdive:true, stream:true, messages:[{role:'user', content:'Salom'}]},
@@ -286,8 +288,6 @@ describe('Vertex AI Express (AQ.) hybrid Gemini adapter', () => {
     expect(sseText).toContain('"content":"Salom "');
     expect(sseText).toContain('"content":"dunyo!"');
     expect(sseText).toContain('data: [DONE]');
-    expect(seen[0]).toContain(FAKE_AQ_KEY_1);
-    expect(seen[1]).toContain(FAKE_AQ_KEY_2);
 
     const jsonRes = await dispatchMultiProviderChat({
       fetchFn: fetchFn as any,

@@ -303,7 +303,7 @@ export function applySafeSamplingDefaults(payload: Record<string, unknown>): voi
   payload.temperature =
     typeof payload.temperature === 'number'
       ? Math.min(1.0, Math.max(0.05, payload.temperature))
-      : 0.92;
+      : 0.4;
   payload.top_p =
     typeof payload.top_p === 'number'
       ? Math.min(0.95, Math.max(0.1, payload.top_p))

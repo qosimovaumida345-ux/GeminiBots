@@ -127,7 +127,7 @@ export function resolveOrbStatusLabel(
 const NOISE_TAG_RE = /\[(?:noise|music|inaudible|silence|blank_audio|crosstalk|overlap)\]/giu;
 const STRAY_FILLER_RE = /^(?:u+h+|u+m+|e+|er+|a+h+|h+m+|m+|э+|а+|м+|гм)$/iu;
 const WHISPER_SILENCE_HALLUCINATION_RE =
-  /^(?:thank(?:s|\s+you)(?:\s+(?:so|very)\s+much)?(?:\s+for\s+watching)?|thanks\s+for\s+watching[\s,!.]*(?:please\s+)?subscribe|please\s+subscribe(?:\s+to\s+(?:my|our)\s+channel)?|subscribe|bye(?:\s+bye)?|applause|laughter|music|you|спасибо\s+за\s+просмотр|продолжение\s+следует|подписывайтесь(?:\s+на\s+канал)?|подпишись|до\s+свидания)$/iu;
+  /^(?:thank(?:s|\s+you)(?:\s+(?:so|very)\s+much)?\s+for\s+watching|thanks\s+for\s+watching[\s,!.]*(?:please\s+)?subscribe|please\s+subscribe(?:\s+to\s+(?:my|our)\s+channel)?|subscribe|applause|laughter|music|you|спасибо\s+за\s+просмотр|продолжение\s+следует|подписывайтесь(?:\s+на\s+канал)?|подпишись|до\s+свидания)$/iu;
 const WHISPER_SUBTITLE_ARTIFACT_RE =
   /(?:subtitles\s+by|captions\s+by|transcribed\s+by|translated\s+by|amara\.org|продолжение\s+следует|субтитры\s+(?:сделал|создавал|подготовил|добавил|от)|редактор\s+субтитров|^субтитры\b)/iu;
 
@@ -278,10 +278,10 @@ export function isFreshClickPulse(
   );
 }
 
-// Snappy turn boundary without cutting mid-sentence during brief pauses.
+// Balanced turn boundary (650-850 ms) so short pauses never clip sentences mid-word.
 export function acousticEnd(speechMs: number, weakTail: boolean, pauses: number) {
-  if (speechMs < 550 || weakTail || pauses > 0) return 740;
-  return 480;
+  if (speechMs < 550 || weakTail || pauses > 0) return 850;
+  return 650;
 }
 
 export function reviewSpeech(text: string, uncertain = false): 'repeat' | 'continue' | 'review' {

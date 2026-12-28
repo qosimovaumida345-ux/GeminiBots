@@ -555,9 +555,7 @@ fn spawn_global_pet_hotkey_listener(app_handle: tauri::AppHandle) {
                 if msg.message == WM_HOTKEY {
                     let id = msg.wParam as i32;
                     if id == HOTKEY_ID_PET {
-                        if let Some(pet) = app_handle.get_webview_window("pet") {
-                            let _ = pet.show();
-                        }
+                        let _ = set_pet_visibility_internal(&app_handle, true);
                         let _ = app_handle.emit("pet-handsfree-trigger", build_handsfree_hotkey_payload());
                     }
                 }
@@ -819,6 +817,80 @@ fn resolve_overlay_monitor(
     app.primary_monitor().ok().flatten()
 }
 
+fn drain_sidecar_events(
+    mut rx: tauri::async_runtime::Receiver<tauri_plugin_shell::process::CommandEvent>,
+    log_dir: std::path::PathBuf,
+) {
+    use std::io::Write;
+    use tauri_plugin_shell::process::CommandEvent;
+
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("sidecar.log");
+    let backup_path = log_dir.join("sidecar.log.1");
+
+    tauri::async_runtime::spawn(async move {
+        let mut current_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok();
+
+        let mut append_line = |tag: &str, text: &str| {
+            let trimmed = text.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                return;
+            }
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let line = format!("[{ts}] [{tag}] {trimmed}\n");
+            let bytes = line.as_bytes();
+            if current_size.saturating_add(bytes.len() as u64) > MAX_LOG_BYTES {
+                file = None;
+                let _ = std::fs::remove_file(&backup_path);
+                let _ = std::fs::rename(&log_path, &backup_path);
+                current_size = 0;
+                file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                    .ok();
+            }
+            if let Some(ref mut f) = file {
+                if f.write_all(bytes).is_ok() {
+                    current_size = current_size.saturating_add(bytes.len() as u64);
+                    let _ = f.flush();
+                }
+            }
+        };
+
+        while let Some(event) = rx.recv().await {
+            match event {
+                CommandEvent::Stdout(bytes) => {
+                    append_line("stdout", &String::from_utf8_lossy(&bytes));
+                }
+                CommandEvent::Stderr(bytes) => {
+                    append_line("stderr", &String::from_utf8_lossy(&bytes));
+                }
+                CommandEvent::Error(err) => {
+                    append_line("error", &err);
+                }
+                CommandEvent::Terminated(payload) => {
+                    append_line(
+                        "exit",
+                        &format!("code={:?} signal={:?}", payload.code, payload.signal),
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
 fn spawn_sidecar_process(app: &tauri::AppHandle, conn_state: &RuntimeConnection) -> Result<(), String> {
     let port_str = conn_state
         .base_url
@@ -837,13 +909,14 @@ fn spawn_sidecar_process(app: &tauri::AppHandle, conn_state: &RuntimeConnection)
         .or_else(|| app.path().app_local_data_dir().ok())
         .unwrap_or_else(|| std::env::temp_dir().join("GeminiBots"));
     let _ = std::fs::create_dir_all(&data_dir);
-    let (_rx, child) = sidecar
+    let (rx, child) = sidecar
         .env("GEMINI_BOTS_RUNTIME_PORT", port_str)
         .env("GEMINI_BOTS_RUNTIME_TOKEN", &conn_state.token)
         .env("GEMINI_BOTS_DATA_DIR", data_dir.to_string_lossy().to_string())
         .env("GEMINI_BOTS_PARENT_PID", std::process::id().to_string())
         .spawn()
         .map_err(|e| format!("Failed to spawn sidecar: {e}"))?;
+    drain_sidecar_events(rx, data_dir.join("logs"));
 
     let pid = child.pid();
     conn_state.quitting.store(false, Ordering::SeqCst);
@@ -1009,11 +1082,13 @@ pub const COMPANION_WINDOW_LABELS: &[&str] = &[
 ];
 
 fn hide_all_app_windows(app_h: &tauri::AppHandle) {
+    PET_VISIBLE.store(false, Ordering::SeqCst);
     for label in std::iter::once(&"main").chain(COMPANION_WINDOW_LABELS.iter()) {
         if let Some(win) = app_h.get_webview_window(label) {
             let _ = win.hide();
         }
     }
+    let _ = app_h.emit("pet-visibility-changed", serde_json::json!({ "visible": false }));
 }
 
 pub fn should_start_clean_exit(quitting: &AtomicBool) -> bool {
@@ -1317,226 +1392,1254 @@ fn open_main_window(app: tauri::AppHandle, conversation_id: Option<String>) -> R
     Ok(())
 }
 
-// The WebView supplies only its own hit mask. Coordinates below are
-// physical desktop pixels including negative monitor origins.
-#[tauri::command]
-fn companion_surface(window: WebviewWindow, placement: String, anchor: i32, walk: i32,
-                     regions: Option<Vec<[i32; 4]>>, hide_full: bool) -> Result<[bool; 3], String> {
-    if window.label() != "pet" { return Err("Pet only".into()); }
-    let visible = window.is_visible().unwrap_or(false);
-    if PET_DRAG_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
-        return Ok([visible, false, false]);
+// Pure Win32 style masks and geometry helpers for the borderless companion pet.
+pub const PET_STRIP_STYLE_MASK: isize = 0x00C0_0000 // WS_CAPTION
+    | 0x0004_0000 // WS_THICKFRAME
+    | 0x0008_0000 // WS_SYSMENU
+    | 0x0002_0000 // WS_MINIMIZEBOX
+    | 0x0001_0000 // WS_MAXIMIZEBOX
+    | 0x0080_0000 // WS_BORDER
+    | 0x0040_0000; // WS_DLGFRAME
+pub const PET_APPLY_STYLE_MASK: isize = 0x8000_0000u32 as isize; // WS_POPUP
+pub const PET_WS_VISIBLE: isize = 0x1000_0000;
+pub const PET_STRIP_EX_STYLE_MASK: isize = 0x0000_0100 // WS_EX_WINDOWEDGE
+    | 0x0000_0200 // WS_EX_CLIENTEDGE
+    | 0x0004_0000; // WS_EX_APPWINDOW
+pub const PET_APPLY_EX_STYLE_MASK: isize = 0x0000_0080 // WS_EX_TOOLWINDOW
+    | 0x0800_0000; // WS_EX_NOACTIVATE
+pub const PET_EX_LAYERED: isize = 0x0008_0000;
+pub const PET_EX_TRANSPARENT: isize = 0x0000_0020;
+
+pub fn compute_pet_window_styles(style: isize, ex_style: isize, force_visible: bool) -> (isize, isize) {
+    let mut next_style = (style & !PET_STRIP_STYLE_MASK) | PET_APPLY_STYLE_MASK;
+    if force_visible {
+        next_style |= PET_WS_VISIBLE;
     }
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        type Handle = *mut c_void;
-        #[derive(Default, Clone, Copy)]
-        #[repr(C)] struct Rect { x:i32, y:i32, right:i32, bottom:i32 }
-        #[repr(C)] struct Monitor { size:u32, bounds:Rect, work:Rect, flags:u32 }
-        #[link(name="user32")]
-        extern "system" {
-            fn MonitorFromWindow(w:Handle, flags:u32)->Handle;
-            fn GetMonitorInfoW(m:Handle, info:*mut Monitor)->i32;
-            fn GetForegroundWindow()->Handle;
-            fn IsIconic(w:Handle)->i32;
-            fn IsWindowVisible(w:Handle)->i32;
-            fn GetShellWindow()->Handle;
-            fn IsZoomed(w:Handle)->i32;
-            fn GetWindowRect(w:Handle,r:*mut Rect)->i32;
-            fn SetWindowRgn(w:Handle,r:Handle,redraw:i32)->i32;
+    let next_ex = (ex_style & !PET_STRIP_EX_STYLE_MASK) | PET_APPLY_EX_STYLE_MASK | PET_EX_LAYERED;
+    (next_style, next_ex)
+}
+
+pub fn is_valid_seat_target_class(class_name: &str) -> bool {
+    let lower = class_name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("corewindow") {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "workerw"
+            | "progman"
+            | "shell_traywnd"
+            | "shell_secondarytraywnd"
+            | "applicationframeinputproxywindow"
+            | "multitaskingviewframe"
+            | "foregroundstaging"
+            | "notifyiconoverflowwindow"
+            | "toplevelwindowforoverflowxamlisland"
+    )
+}
+
+pub fn point_in_pet_regions(
+    cursor_x: i32,
+    cursor_y: i32,
+    win_x: i32,
+    win_y: i32,
+    regions: &[[i32; 4]],
+    pad: i32,
+) -> bool {
+    let lx = cursor_x.saturating_sub(win_x);
+    let ly = cursor_y.saturating_sub(win_y);
+    let p = pad.max(0);
+    regions.iter().any(|[x, y, r, b]| {
+        lx >= x.saturating_sub(p)
+            && lx <= r.saturating_add(p)
+            && ly >= y.saturating_sub(p)
+            && ly <= b.saturating_add(p)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PetSeatPlacement {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub hide_for_fullscreen: bool,
+    pub seated: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pet_seat_placement(
+    placement: &str,
+    win_w: i32,
+    win_h: i32,
+    anchor: i32,
+    headroom: i32,
+    walk: i32,
+    hide_full: bool,
+    mon_bounds: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+    target: Option<(i32, i32, i32, i32)>,
+    target_maximized: bool,
+) -> PetSeatPlacement {
+    let (mx, my, mr, mb) = mon_bounds;
+    let (wx, wy, wr, wb) = work;
+    let full = match target {
+        Some((tx, ty, tr, tb)) if !target_maximized => {
+            tx <= mx && ty <= my && tr >= mr && tb >= mb
         }
-        #[link(name="dwmapi")]
-        extern "system" { fn DwmGetWindowAttribute(w:Handle,id:u32,p:*mut Rect,size:u32)->i32; }
-        #[link(name="gdi32")]
-        extern "system" {
-            fn CreateRectRgn(x:i32,y:i32,r:i32,b:i32)->Handle;
-            fn CombineRgn(out:Handle,a:Handle,b:Handle,mode:i32)->i32;
-            fn DeleteObject(obj:Handle)->i32;
+        _ => false,
+    };
+    let clamped_anchor = anchor.clamp(0, win_h.max(0));
+    let eff_headroom = headroom.clamp(0, clamped_anchor);
+    let sit = match target {
+        Some((tx, ty, tr, _tb)) => {
+            placement == "window"
+                && !target_maximized
+                && !full
+                && ty - wy >= eff_headroom
+                && tr - tx >= win_w
+                && ty < wb
         }
-        let pet = window.hwnd().map_err(|_| "Pet unavailable")?.0 as Handle;
-        let mut bounds = Rect::default();
-        let mut target = Rect::default();
-        let mut mon = Monitor { size: std::mem::size_of::<Monitor>() as u32,
-            bounds:Rect::default(),work:Rect::default(),flags:0 };
-        // No cross-process writes. DWM supplies the visible frame without resize margins.
-        let (valid,maximized) = unsafe {
-            if GetWindowRect(pet,&mut bounds)==0 { return Err("Pet bounds unavailable".into()); }
-            let fg = GetForegroundWindow();
-            let usable = !fg.is_null() && fg!=pet && fg!=GetShellWindow()
-                && IsWindowVisible(fg)!=0 && IsIconic(fg)==0
-                && DwmGetWindowAttribute(fg,9,&mut target,std::mem::size_of::<Rect>() as u32)==0;
-            let m = MonitorFromWindow(if usable && placement=="window" {fg} else {pet},2);
-            if GetMonitorInfoW(m,&mut mon)==0 { return Err("Monitor unavailable".into()); }
-            (usable && MonitorFromWindow(fg,2)==m, usable && IsZoomed(fg)!=0)
+        None => false,
+    };
+    if full && hide_full {
+        return PetSeatPlacement {
+            x: None,
+            y: None,
+            hide_for_fullscreen: true,
+            seated: false,
         };
-        let full = valid && !maximized && target.x<=mon.bounds.x && target.y<=mon.bounds.y
-            && target.right>=mon.bounds.right && target.bottom>=mon.bounds.bottom;
-        let w=bounds.right-bounds.x;
-        let h=bounds.bottom-bounds.y;
-        let work=mon.work;
-        let sit=placement=="window" && valid && !maximized && target.y-work.y>=anchor
-            && target.right-target.x>=w && target.y<work.bottom;
-        if visible && !(full && hide_full) && matches!(placement.as_str(),"window"|"taskbar") {
-            let left=if sit {target.x} else {work.x};
-            let right=if sit {target.right} else {work.right};
-            let x=(left + ((right-left-w).max(0) as f64 * (walk.clamp(0,1000) as f64/1000.0)) as i32)
-                .clamp(work.x, (work.right-w).max(work.x));
-            let y=(if sit {target.y-anchor.clamp(0,h)} else {work.bottom-h})
-                .clamp(work.y,(work.bottom-h).max(work.y));
-            if x!=bounds.x || y!=bounds.y {
-                window.set_position(PhysicalPosition::new(x,y)).map_err(|_|"Placement failed")?;
+    }
+    if !matches!(placement, "window" | "taskbar") {
+        return PetSeatPlacement {
+            x: None,
+            y: None,
+            hide_for_fullscreen: false,
+            seated: false,
+        };
+    }
+    let (left, right) = if sit {
+        let (tx, _ty, tr, _tb) = target.unwrap();
+        (tx, tr)
+    } else {
+        (wx, wr)
+    };
+    let walk_frac = walk.clamp(0, 1000) as f64 / 1000.0;
+    let x = (left + ((right - left - win_w).max(0) as f64 * walk_frac) as i32)
+        .clamp(wx, (wr - win_w).max(wx));
+    // Allow the invisible top speech-bubble pad to extend above work.y while the
+    // character's visible head (target.y - eff_headroom) stays strictly >= work.y.
+    let min_y = if sit {
+        wy - (clamped_anchor - eff_headroom).max(0)
+    } else {
+        wy
+    };
+    let y = if sit {
+        let (_tx, ty, _tr, _tb) = target.unwrap();
+        (ty - clamped_anchor).clamp(min_y, (wb - win_h).max(min_y))
+    } else {
+        (wb - win_h).clamp(wy, (wb - win_h).max(wy))
+    };
+    PetSeatPlacement {
+        x: Some(x),
+        y: Some(y),
+        hide_for_fullscreen: false,
+        seated: sit,
+    }
+}
+
+pub fn should_snap_to_titlebar(
+    pet_pos: (i32, i32),
+    pet_w: i32,
+    anchor: i32,
+    headroom: i32,
+    target: (i32, i32, i32, i32),
+    work_top: i32,
+    snap_tol_px: i32,
+) -> Option<i32> {
+    let (tx, ty, tr, _tb) = target;
+    let seat_y = pet_pos.1 + anchor.max(0);
+    let eff_headroom = headroom.clamp(0, anchor.max(0));
+    if ty - work_top < eff_headroom {
+        return None;
+    }
+    if (seat_y - ty).abs() > snap_tol_px.max(0) {
+        return None;
+    }
+    if tr - tx < pet_w {
+        return None;
+    }
+    let center_x = pet_pos.0 + pet_w / 2;
+    if center_x < tx || center_x > tr {
+        return None;
+    }
+    let avail = (tr - tx - pet_w).max(1) as f64;
+    let ratio = (((pet_pos.0 - tx) as f64) / avail).clamp(0.0, 1.0);
+    Some((ratio * 1000.0).round() as i32)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct PetDragResult {
+    pub snapped: bool,
+    pub walk: Option<i32>,
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Default)]
+struct PetSurfaceCache {
+    regions: Vec<[i32; 4]>,
+    has_regions: bool,
+    placement: String,
+    anchor: i32,
+    headroom: i32,
+    walk: i32,
+    hide_full: bool,
+    target_hwnd: isize,
+    last_seated: bool,
+    last_hidden_full: bool,
+    last_pass_through: Option<bool>,
+    last_dpi: u32,
+    logical_anchor: f64,
+    logical_headroom: f64,
+}
+
+static PET_VISIBLE: AtomicBool = AtomicBool::new(false);
+static PET_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PET_HIT_TESTER_STARTED: AtomicBool = AtomicBool::new(false);
+static PET_WIN_HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+static PET_SURFACE_CACHE: std::sync::OnceLock<Mutex<PetSurfaceCache>> = std::sync::OnceLock::new();
+static PET_HOOK_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+fn pet_surface_cache() -> &'static Mutex<PetSurfaceCache> {
+    PET_SURFACE_CACHE.get_or_init(|| Mutex::new(PetSurfaceCache::default()))
+}
+
+#[cfg(windows)]
+fn primary_mouse_vk() -> i32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    const SM_SWAPBUTTON: i32 = 23;
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+    if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        VK_RBUTTON
+    } else {
+        VK_LBUTTON
+    }
+}
+
+#[cfg(windows)]
+fn is_vk_down(vk: i32) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(windows)]
+fn apply_pet_borderless_styles(win: &WebviewWindow, force_visible: bool) {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(w: Handle, index: i32) -> isize;
+        fn SetWindowLongPtrW(w: Handle, index: i32, val: isize) -> isize;
+        fn SetWindowPos(w: Handle, after: Handle, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(w: Handle, attr: u32, val: *const u32, size: u32) -> i32;
+    }
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const DWMWA_NCRENDERING_POLICY: u32 = 2;
+    const DWMNCRP_DISABLED: u32 = 1;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_DONOTROUND: u32 = 1;
+
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            let h = hwnd.0 as Handle;
+            let cur_style = GetWindowLongPtrW(h, GWL_STYLE);
+            let cur_ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            let (next_style, mut next_ex) = compute_pet_window_styles(cur_style, cur_ex, force_visible);
+            // Preserve active click-through bit when refreshing styles while already visible.
+            if (cur_ex & PET_EX_TRANSPARENT) != 0 {
+                next_ex |= PET_EX_TRANSPARENT;
+            }
+            if next_style != cur_style {
+                SetWindowLongPtrW(h, GWL_STYLE, next_style);
+            }
+            if next_ex != cur_ex {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, next_ex);
+            }
+            let ncrp = DWMNCRP_DISABLED;
+            let _ = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &ncrp, 4);
+            let corner = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, 4);
+            let _ = SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_pet_borderless_styles(_win: &WebviewWindow, _force_visible: bool) {}
+
+#[cfg(windows)]
+fn set_pet_pass_through(hwnd: *mut std::ffi::c_void, pass_through: bool) {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(w: Handle, index: i32) -> isize;
+        fn SetWindowLongPtrW(w: Handle, index: i32, val: isize) -> isize;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    unsafe {
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let mut next = (cur & !PET_STRIP_EX_STYLE_MASK) | PET_APPLY_EX_STYLE_MASK | PET_EX_LAYERED;
+        if pass_through {
+            next |= PET_EX_TRANSPARENT;
+        } else {
+            next &= !PET_EX_TRANSPARENT;
+        }
+        if next != cur {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default, Clone, Copy)]
+#[repr(C)]
+struct WinRect {
+    x: i32,
+    y: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinMonitorInfo {
+    size: u32,
+    bounds: WinRect,
+    work: WinRect,
+    flags: u32,
+}
+
+#[cfg(windows)]
+#[derive(Default, Clone, Copy)]
+#[repr(C)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+#[cfg(windows)]
+fn get_dpi_for_monitor_safe(hmonitor: *mut std::ffi::c_void) -> u32 {
+    use std::ffi::c_void;
+    type GetDpiFn = unsafe extern "system" fn(*mut c_void, i32, *mut u32, *mut u32) -> i32;
+    static FN: std::sync::OnceLock<Option<GetDpiFn>> = std::sync::OnceLock::new();
+    let get_dpi = *FN.get_or_init(|| {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryA(name: *const i8) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
+        }
+        unsafe {
+            let dll = LoadLibraryA(b"Shcore.dll\0".as_ptr() as *const i8);
+            if dll.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(dll, b"GetDpiForMonitor\0".as_ptr() as *const i8);
+            if proc.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, GetDpiFn>(proc))
             }
         }
-        if let Some(rects)=regions {
-            if rects.len()>160 {return Err("Invalid pet region".into());}
-            unsafe {
-                if rects.is_empty() {
-                    SetWindowRgn(pet,std::ptr::null_mut(),1);
-                } else {
-                    let region=CreateRectRgn(0,0,0,0);
-                    if region.is_null() {return Err("Pet region unavailable".into());}
-                    for [x,y,r,b] in rects {
-                        let part=CreateRectRgn(x.max(0),y.max(0),r.min(w),b.min(h));
-                        if part.is_null() {DeleteObject(region);return Err("Pet region unavailable".into());}
-                        CombineRgn(region,region,part,2);
-                        DeleteObject(part);
+    });
+    if let Some(f) = get_dpi {
+        let (mut dx, mut dy) = (96u32, 96u32);
+        if unsafe { f(hmonitor, 0, &mut dx, &mut dy) } == 0 && dx >= 72 && dx <= 480 {
+            return dx;
+        }
+    }
+    96
+}
+
+#[cfg(windows)]
+fn dwm_get_window_attr_raw(
+    hwnd: *mut std::ffi::c_void,
+    attr: u32,
+    out_ptr: *mut std::ffi::c_void,
+    size: u32,
+) -> i32 {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            w: *mut std::ffi::c_void,
+            id: u32,
+            p: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    unsafe { DwmGetWindowAttribute(hwnd, attr, out_ptr, size) }
+}
+
+#[cfg(windows)]
+fn hwnd_is_cloaked(hwnd: *mut std::ffi::c_void) -> bool {
+    let mut cloaked: u32 = 0;
+    dwm_get_window_attr_raw(hwnd, 14, &mut cloaked as *mut u32 as *mut std::ffi::c_void, 4) == 0
+        && cloaked != 0
+}
+
+#[cfg(windows)]
+fn get_hwnd_class_name(hwnd: *mut std::ffi::c_void) -> String {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClassNameW(w: *mut std::ffi::c_void, buf: *mut u16, max_count: i32) -> i32;
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+#[cfg(windows)]
+fn is_usable_seat_target_hwnd(hwnd: *mut std::ffi::c_void, pet_hwnd: *mut std::ffi::c_void) -> bool {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(w: Handle) -> i32;
+        fn IsWindowVisible(w: Handle) -> i32;
+        fn IsIconic(w: Handle) -> i32;
+        fn GetShellWindow() -> Handle;
+        fn GetWindowLongPtrW(w: Handle, index: i32) -> isize;
+        fn GetWindowThreadProcessId(w: Handle, pid: *mut u32) -> u32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    if hwnd.is_null() || hwnd == pet_hwnd {
+        return false;
+    }
+    unsafe {
+        if hwnd == GetShellWindow() || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+        if hwnd_is_cloaked(hwnd) {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        // Skip transparent or non-activating overlay windows (including our own skydive/overlay).
+        if (ex & PET_EX_TRANSPARENT) != 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id() && (ex & 0x0800_0000) != 0 {
+            return false;
+        }
+    }
+    let class_name = get_hwnd_class_name(hwnd);
+    is_valid_seat_target_class(&class_name)
+}
+
+#[cfg(windows)]
+fn get_dwm_rect(hwnd: *mut std::ffi::c_void) -> Option<WinRect> {
+    let mut r = WinRect::default();
+    if dwm_get_window_attr_raw(
+        hwnd,
+        9,
+        &mut r as *mut WinRect as *mut std::ffi::c_void,
+        std::mem::size_of::<WinRect>() as u32,
+    ) == 0
+        && r.right > r.x
+        && r.bottom > r.y
+    {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn sync_pet_window_to_target(app: &tauri::AppHandle, preferred_fg: Option<*mut std::ffi::c_void>) -> (bool, bool, bool) {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn MonitorFromWindow(w: Handle, flags: u32) -> Handle;
+        fn GetMonitorInfoW(m: Handle, info: *mut WinMonitorInfo) -> i32;
+        fn GetForegroundWindow() -> Handle;
+        fn IsZoomed(w: Handle) -> i32;
+        fn GetWindowRect(w: Handle, r: *mut WinRect) -> i32;
+    }
+    let Some(pet_win) = app.get_webview_window("pet") else {
+        return (false, false, false);
+    };
+    let visible = pet_win.is_visible().unwrap_or(false);
+    let Ok(raw_hwnd) = pet_win.hwnd() else {
+        return (visible, false, false);
+    };
+    let pet_hwnd = raw_hwnd.0 as Handle;
+    if !visible || PET_DRAG_ACTIVE.load(Ordering::Acquire) {
+        let cache = lock_recover(pet_surface_cache());
+        return (visible, cache.last_hidden_full, cache.last_seated);
+    }
+
+    let mut bounds = WinRect::default();
+    if unsafe { GetWindowRect(pet_hwnd, &mut bounds) } == 0 {
+        return (visible, false, false);
+    }
+    let win_w = bounds.right - bounds.x;
+    let win_h = bounds.bottom - bounds.y;
+
+    let (placement, hide_full, walk, mut anchor, mut headroom, prev_target, logical_anchor, logical_headroom, last_dpi) = {
+        let c = lock_recover(pet_surface_cache());
+        (
+            c.placement.clone(),
+            c.hide_full,
+            c.walk,
+            c.anchor,
+            c.headroom,
+            c.target_hwnd as Handle,
+            c.logical_anchor,
+            c.logical_headroom,
+            c.last_dpi,
+        )
+    };
+
+    let fg = preferred_fg.unwrap_or_else(|| unsafe { GetForegroundWindow() });
+    let target_hwnd = if is_usable_seat_target_hwnd(fg, pet_hwnd) {
+        fg
+    } else if is_usable_seat_target_hwnd(prev_target, pet_hwnd) {
+        // Keep previous seated target HWND when clicking/orbiting AUTO or touching taskbar/shell.
+        prev_target
+    } else {
+        std::ptr::null_mut()
+    };
+
+    let target_rect = if !target_hwnd.is_null() {
+        get_dwm_rect(target_hwnd)
+    } else {
+        None
+    };
+    let target_maximized = !target_hwnd.is_null() && unsafe { IsZoomed(target_hwnd) != 0 };
+
+    let mon_handle = unsafe {
+        MonitorFromWindow(
+            if target_rect.is_some() && placement == "window" {
+                target_hwnd
+            } else {
+                pet_hwnd
+            },
+            2,
+        )
+    };
+    let mut mon = WinMonitorInfo {
+        size: std::mem::size_of::<WinMonitorInfo>() as u32,
+        bounds: WinRect::default(),
+        work: WinRect::default(),
+        flags: 0,
+    };
+    if unsafe { GetMonitorInfoW(mon_handle, &mut mon) } == 0 {
+        return (visible, false, false);
+    }
+    let mon_dpi = get_dpi_for_monitor_safe(mon_handle);
+    if mon_dpi != last_dpi && last_dpi >= 72 && logical_anchor > 0.0 {
+        let scale = mon_dpi as f64 / 96.0;
+        anchor = (logical_anchor * scale).round() as i32;
+        headroom = (logical_headroom * scale).round() as i32;
+    }
+
+    let target_on_mon = if !target_hwnd.is_null() {
+        unsafe { MonitorFromWindow(target_hwnd, 2) == mon_handle }
+    } else {
+        false
+    };
+    let effective_target = if target_on_mon {
+        target_rect.map(|r| (r.x, r.y, r.right, r.bottom))
+    } else {
+        None
+    };
+
+    let res = compute_pet_seat_placement(
+        &placement,
+        win_w,
+        win_h,
+        anchor,
+        headroom,
+        walk,
+        hide_full,
+        (mon.bounds.x, mon.bounds.y, mon.bounds.right, mon.bounds.bottom),
+        (mon.work.x, mon.work.y, mon.work.right, mon.work.bottom),
+        effective_target,
+        target_maximized,
+    );
+
+    if let (Some(x), Some(y)) = (res.x, res.y) {
+        if x != bounds.x || y != bounds.y {
+            let _ = pet_win.set_position(PhysicalPosition::new(x, y));
+        }
+    }
+
+    let changed = {
+        let mut c = lock_recover(pet_surface_cache());
+        c.target_hwnd = if target_rect.is_some() {
+            target_hwnd as isize
+        } else {
+            0
+        };
+        c.last_dpi = mon_dpi;
+        let diff = c.last_seated != res.seated || c.last_hidden_full != res.hide_for_fullscreen;
+        c.last_seated = res.seated;
+        c.last_hidden_full = res.hide_for_fullscreen;
+        diff
+    };
+    if changed {
+        let _ = pet_win.emit(
+            "pet-surface-event",
+            serde_json::json!({
+                "seated": res.seated,
+                "hidden": res.hide_for_fullscreen,
+            }),
+        );
+    }
+    (visible, res.hide_for_fullscreen, res.seated)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn pet_win_event_proc(
+    _hook: *mut std::ffi::c_void,
+    event: u32,
+    hwnd: *mut std::ffi::c_void,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if !PET_VISIBLE.load(Ordering::Relaxed) || PET_DRAG_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+    const EVENT_OBJECT_DESTROY: u32 = 0x8001;
+    const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
+
+    if hwnd.is_null() || id_object != 0 || id_child != 0 {
+        return;
+    }
+    let Some(app) = PET_HOOK_APP.get() else {
+        return;
+    };
+    let pet_hwnd = app
+        .get_webview_window("pet")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as *mut std::ffi::c_void)
+        .unwrap_or(std::ptr::null_mut());
+    if hwnd == pet_hwnd {
+        return;
+    }
+    let (placement, tracked) = {
+        let c = lock_recover(pet_surface_cache());
+        (c.placement.clone(), c.target_hwnd as *mut std::ffi::c_void)
+    };
+    if placement != "window" && event == EVENT_OBJECT_LOCATIONCHANGE {
+        return;
+    }
+    match event {
+        EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART => {
+            if hwnd == tracked {
+                lock_recover(pet_surface_cache()).target_hwnd = 0;
+                let _ = sync_pet_window_to_target(app, None);
+            }
+        }
+        EVENT_SYSTEM_FOREGROUND => {
+            if is_usable_seat_target_hwnd(hwnd, pet_hwnd) {
+                let _ = sync_pet_window_to_target(app, Some(hwnd));
+            }
+        }
+        EVENT_OBJECT_LOCATIONCHANGE => {
+            if hwnd == tracked {
+                let _ = sync_pet_window_to_target(app, Some(hwnd));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(windows)]
+fn ensure_pet_background_workers(app: &tauri::AppHandle) {
+    let _ = PET_HOOK_APP.set(app.clone());
+
+    if !PET_HIT_TESTER_STARTED.swap(true, Ordering::SeqCst) {
+        let hit_app = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("pet-hit-tester".to_string())
+            .spawn(move || {
+                use std::ffi::c_void;
+                type Handle = *mut c_void;
+                #[link(name = "user32")]
+                extern "system" {
+                    fn GetCursorPos(pt: *mut WinPoint) -> i32;
+                    fn GetWindowRect(w: Handle, r: *mut WinRect) -> i32;
+                }
+                loop {
+                    let conn = hit_app.try_state::<Arc<RuntimeConnection>>();
+                    if conn.as_ref().is_some_and(|c| c.quitting.load(Ordering::SeqCst)) {
+                        break;
                     }
-                    // Windows owns the region only after successful SetWindowRgn.
-                    if SetWindowRgn(pet,region,1)==0 {DeleteObject(region);return Err("Pet region failed".into());}
+                    if !PET_VISIBLE.load(Ordering::Relaxed) || PET_DRAG_ACTIVE.load(Ordering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        continue;
+                    }
+                    if let Some(pet_win) = hit_app.get_webview_window("pet") {
+                        if let Ok(raw_hwnd) = pet_win.hwnd() {
+                            let h = raw_hwnd.0 as Handle;
+                            let mut pt = WinPoint::default();
+                            let mut wr = WinRect::default();
+                            if unsafe { GetCursorPos(&mut pt) != 0 && GetWindowRect(h, &mut wr) != 0 } {
+                                let (pass_through, changed) = {
+                                    let mut cache = lock_recover(pet_surface_cache());
+                                    let pass = if !cache.has_regions {
+                                        false
+                                    } else if cache.regions.is_empty() {
+                                        true
+                                    } else {
+                                        let inside = point_in_pet_regions(
+                                            pt.x,
+                                            pt.y,
+                                            wr.x,
+                                            wr.y,
+                                            &cache.regions,
+                                            4,
+                                        );
+                                        if inside {
+                                            false
+                                        } else if cache.last_pass_through == Some(false)
+                                            && (is_vk_down(primary_mouse_vk()) || is_vk_down(0x02))
+                                        {
+                                            // Hold interactivity during active drag/orbit even if cursor outruns silhouette.
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    };
+                                    let diff = cache.last_pass_through != Some(pass);
+                                    if diff {
+                                        cache.last_pass_through = Some(pass);
+                                    }
+                                    (pass, diff)
+                                };
+                                if changed {
+                                    set_pet_pass_through(h, pass_through);
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(18));
+                }
+            });
+    }
+
+    if !PET_WIN_HOOK_STARTED.swap(true, Ordering::SeqCst) {
+        let hook_app = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("pet-win-event-hook".to_string())
+            .spawn(move || {
+                use std::ffi::c_void;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+                };
+                type Handle = *mut c_void;
+                type WinEventProc = unsafe extern "system" fn(
+                    Handle,
+                    u32,
+                    Handle,
+                    i32,
+                    i32,
+                    u32,
+                    u32,
+                );
+                #[link(name = "user32")]
+                extern "system" {
+                    fn SetWinEventHook(
+                        event_min: u32,
+                        event_max: u32,
+                        mod_dll: Handle,
+                        proc_fn: WinEventProc,
+                        id_process: u32,
+                        id_thread: u32,
+                        flags: u32,
+                    ) -> Handle;
+                    fn UnhookWinEvent(hook: Handle) -> i32;
+                }
+                const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+                let hook_ranges = [
+                    (0x0003u32, 0x0003u32), // EVENT_SYSTEM_FOREGROUND
+                    (0x0016u32, 0x0016u32), // EVENT_SYSTEM_MINIMIZESTART
+                    (0x8001u32, 0x8001u32), // EVENT_OBJECT_DESTROY
+                    (0x800Bu32, 0x800Bu32), // EVENT_OBJECT_LOCATIONCHANGE
+                ];
+                let mut hooks = Vec::with_capacity(hook_ranges.len());
+                for (lo, hi) in hook_ranges {
+                    let h = unsafe {
+                        SetWinEventHook(lo, hi, std::ptr::null_mut(), pet_win_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT)
+                    };
+                    if !h.is_null() {
+                        hooks.push(h);
+                    }
+                }
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+                    if hook_app
+                        .try_state::<Arc<RuntimeConnection>>()
+                        .is_some_and(|c| c.quitting.load(Ordering::SeqCst))
+                    {
+                        break;
+                    }
+                    unsafe {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                for h in hooks {
+                    unsafe {
+                        UnhookWinEvent(h);
+                    }
+                }
+            });
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_pet_background_workers(_app: &tauri::AppHandle) {}
+
+#[cfg(windows)]
+fn find_snap_titlebar_target(
+    pet_hwnd: *mut std::ffi::c_void,
+    pet_pos: (i32, i32),
+    pet_w: i32,
+    anchor: i32,
+    headroom: i32,
+) -> Option<(*mut std::ffi::c_void, i32, i32)> {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    struct SearchCtx {
+        pet_hwnd: Handle,
+        pet_pos: (i32, i32),
+        pet_w: i32,
+        anchor: i32,
+        headroom: i32,
+        found: Option<(Handle, i32, i32)>,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: unsafe extern "system" fn(Handle, isize) -> i32, lparam: isize) -> i32;
+        fn IsZoomed(w: Handle) -> i32;
+        fn MonitorFromWindow(w: Handle, flags: u32) -> Handle;
+        fn GetMonitorInfoW(m: Handle, info: *mut WinMonitorInfo) -> i32;
+    }
+    unsafe extern "system" fn enum_proc(hwnd: Handle, lparam: isize) -> i32 {
+        let ctx = &mut *(lparam as *mut SearchCtx);
+        if !is_usable_seat_target_hwnd(hwnd, ctx.pet_hwnd) || IsZoomed(hwnd) != 0 {
+            return 1;
+        }
+        let Some(tr) = get_dwm_rect(hwnd) else {
+            return 1;
+        };
+        let mon_h = MonitorFromWindow(hwnd, 2);
+        let mut mon = WinMonitorInfo {
+            size: std::mem::size_of::<WinMonitorInfo>() as u32,
+            bounds: WinRect::default(),
+            work: WinRect::default(),
+            flags: 0,
+        };
+        if GetMonitorInfoW(mon_h, &mut mon) == 0 {
+            return 1;
+        }
+        let dpi = get_dpi_for_monitor_safe(mon_h);
+        let snap_tol = (28.0 * (dpi as f64 / 96.0)).round() as i32;
+        if let Some(walk) = should_snap_to_titlebar(
+            ctx.pet_pos,
+            ctx.pet_w,
+            ctx.anchor,
+            ctx.headroom,
+            (tr.x, tr.y, tr.right, tr.bottom),
+            mon.work.y,
+            snap_tol,
+        ) {
+            ctx.found = Some((hwnd, walk, tr.y - ctx.anchor.max(0)));
+            return 0;
+        }
+        1
+    }
+    let mut ctx = SearchCtx {
+        pet_hwnd,
+        pet_pos,
+        pet_w,
+        anchor,
+        headroom,
+        found: None,
+    };
+    unsafe {
+        EnumWindows(enum_proc, &mut ctx as *mut _ as isize);
+    }
+    ctx.found
+}
+
+// The WebView supplies only its own interactive silhouette rects. Click-through
+// toggles WS_EX_TRANSPARENT without SetWindowRgn so Windows never falls back
+// to classic NC borders or clips the 3D mesh.
+#[tauri::command]
+fn companion_surface(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+    placement: String,
+    anchor: i32,
+    headroom: Option<i32>,
+    walk: i32,
+    regions: Option<Vec<[i32; 4]>>,
+    hide_full: bool,
+) -> Result<[bool; 3], String> {
+    if window.label() != "pet" {
+        return Err("Pet only".into());
+    }
+    let visible = window.is_visible().unwrap_or(false);
+    if !visible {
+        return Ok([false, false, false]);
+    }
+    ensure_pet_background_workers(&app);
+
+    let eff_headroom = headroom.unwrap_or(anchor).max(0);
+    {
+        let mut cache = lock_recover(pet_surface_cache());
+        cache.placement = placement.clone();
+        cache.anchor = anchor;
+        cache.headroom = eff_headroom;
+        cache.walk = walk;
+        cache.hide_full = hide_full;
+        #[cfg(windows)]
+        {
+            if let Ok(mon_opt) = window.current_monitor() {
+                if let Some(mon) = mon_opt {
+                    let sf = mon.scale_factor().max(0.5);
+                    cache.last_dpi = (sf * 96.0).round() as u32;
+                    cache.logical_anchor = anchor as f64 / sf;
+                    cache.logical_headroom = eff_headroom as f64 / sf;
                 }
             }
         }
-        return Ok([visible,full && hide_full,sit]);
+        if let Some(rects) = regions {
+            if rects.len() > 240 {
+                return Err("Invalid pet region".into());
+            }
+            cache.regions = rects;
+            cache.has_regions = true;
+        }
+    }
+
+    if PET_DRAG_ACTIVE.load(Ordering::Acquire) {
+        return Ok([visible, false, false]);
+    }
+
+    #[cfg(windows)]
+    {
+        let res = sync_pet_window_to_target(&app, None);
+        return Ok([res.0, res.1, res.2]);
     }
     #[cfg(not(windows))]
-    Ok([visible,false,false])
+    Ok([visible, false, false])
 }
-
-// Separate the companion's own-window drag from WebView pointer capture;
-// changing Win32 hit-test regions while moving can otherwise end the drag.
-static PET_DRAG_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 #[tauri::command]
 fn resize_pet_window(window: WebviewWindow, size: u32, auto: bool) -> Result<(), String> {
-    if window.label() != "pet" { return Err("Pet only".into()); }
-    if PET_DRAG_ACTIVE.load(std::sync::atomic::Ordering::Acquire) { return Ok(()); }
-    let Some(mon) = window.current_monitor().map_err(|_| "Monitor unavailable")? else { return Ok(()) };
-    let scale=mon.scale_factor();
-    let work=mon.work_area();
-    let old=window.outer_size().map_err(|_| "Pet size unavailable")?;
-    let at=window.outer_position().map_err(|_| "Pet position unavailable")?;
-    let height=if auto { size.clamp(104,300)+110 } else {264};
-    let width=if auto { 280u32.max((size.clamp(104,300) as f64*0.83).ceil() as u32+24) } else {260};
-    let w=((width as f64*scale).round() as u32).min(work.size.width);
-    let h=((height as f64*scale).round() as u32).min(work.size.height);
-    if w==old.width && h==old.height { return Ok(()); }
-    let x=(at.x+(old.width as i32-w as i32)/2).clamp(work.position.x,work.position.x+work.size.width.saturating_sub(w) as i32);
-    let y=(at.y+old.height as i32-h as i32).clamp(work.position.y,work.position.y+work.size.height.saturating_sub(h) as i32);
-    window.set_size(tauri::PhysicalSize::new(w,h)).map_err(|_| "Pet resize failed")?;
-    window.set_position(PhysicalPosition::new(x,y)).map_err(|_| "Pet reposition failed")?;
+    if window.label() != "pet" {
+        return Err("Pet only".into());
+    }
+    if PET_DRAG_ACTIVE.load(Ordering::Acquire) || !window.is_visible().unwrap_or(false) {
+        return Ok(());
+    }
+    let Some(mon) = window.current_monitor().map_err(|_| "Monitor unavailable")? else {
+        return Ok(());
+    };
+    let scale = mon.scale_factor();
+    let work = mon.work_area();
+    let old = window.outer_size().map_err(|_| "Pet size unavailable")?;
+    let at = window.outer_position().map_err(|_| "Pet position unavailable")?;
+    let height = if auto { size.clamp(104, 300) + 110 } else { 264 };
+    let width = if auto {
+        280u32.max((size.clamp(104, 300) as f64 * 0.83).ceil() as u32 + 24)
+    } else {
+        260
+    };
+    let w = ((width as f64 * scale).round() as u32).min(work.size.width);
+    let h = ((height as f64 * scale).round() as u32).min(work.size.height);
+    if w == old.width && h == old.height {
+        return Ok(());
+    }
+    let x = (at.x + (old.width as i32 - w as i32) / 2)
+        .clamp(work.position.x, work.position.x + work.size.width.saturating_sub(w) as i32);
+    let y = (at.y + old.height as i32 - h as i32)
+        .clamp(work.position.y, work.position.y + work.size.height.saturating_sub(h) as i32);
+    window
+        .set_size(tauri::PhysicalSize::new(w, h))
+        .map_err(|_| "Pet resize failed")?;
+    window
+        .set_position(PhysicalPosition::new(x, y))
+        .map_err(|_| "Pet reposition failed")?;
     Ok(())
 }
 
 #[tauri::command]
-async fn drag_pet_window(window: WebviewWindow) -> Result<(), String> {
-    if window.label() != "pet" { return Err("Pet only".into()); }
+async fn drag_pet_window(
+    window: WebviewWindow,
+    snap_enabled: Option<bool>,
+    snap_anchor: Option<i32>,
+    snap_headroom: Option<i32>,
+) -> Result<PetDragResult, String> {
+    if window.label() != "pet" {
+        return Err("Pet only".into());
+    }
     #[cfg(windows)]
     {
-        use std::sync::atomic::Ordering;
-        #[derive(Default, Clone, Copy)]
-        #[repr(C)]
-        struct Point { x: i32, y: i32 }
-        #[link(name="user32")]
-        extern "system" {
-            fn GetCursorPos(point: *mut Point) -> i32;
-            fn GetAsyncKeyState(key: i32) -> i16;
+        let drag_vk = primary_mouse_vk();
+        if !is_vk_down(drag_vk) {
+            let pos = window.outer_position().map_err(|_| "Pet position unavailable")?;
+            return Ok(PetDragResult {
+                snapped: false,
+                walk: None,
+                x: pos.x,
+                y: pos.y,
+            });
         }
-        if unsafe { GetAsyncKeyState(1) } >= 0 { return Ok(()); }
-        if PET_DRAG_ACTIVE.swap(true, Ordering::AcqRel) { return Ok(()); }
+        if PET_DRAG_ACTIVE.swap(true, Ordering::AcqRel) {
+            let pos = window.outer_position().map_err(|_| "Pet position unavailable")?;
+            return Ok(PetDragResult {
+                snapped: false,
+                walk: None,
+                x: pos.x,
+                y: pos.y,
+            });
+        }
         struct Reset;
         impl Drop for Reset {
-            fn drop(&mut self) { PET_DRAG_ACTIVE.store(false, Ordering::Release); }
+            fn drop(&mut self) {
+                PET_DRAG_ACTIVE.store(false, Ordering::Release);
+            }
         }
         let _guard = Reset;
-        let mut start = Point::default();
-        if unsafe { GetCursorPos(&mut start) } == 0 { return Err("Cursor unavailable".into()); }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetCursorPos(point: *mut WinPoint) -> i32;
+        }
+        let mut start = WinPoint::default();
+        if unsafe { GetCursorPos(&mut start) } == 0 {
+            return Err("Cursor unavailable".into());
+        }
         let origin = window.outer_position().map_err(|_| "Pet position unavailable")?;
         let mut last = origin;
         let started = std::time::Instant::now();
-        while unsafe { GetAsyncKeyState(1) } < 0
+        while is_vk_down(drag_vk)
             && started.elapsed().as_secs() < 60
             && window.is_visible().unwrap_or(false)
         {
-            let mut pos = Point::default();
-            if unsafe { GetCursorPos(&mut pos) } == 0 { break; }
+            let mut pos = WinPoint::default();
+            if unsafe { GetCursorPos(&mut pos) } == 0 {
+                break;
+            }
             let next = PhysicalPosition::new(
                 origin.x.saturating_add(pos.x.saturating_sub(start.x)),
                 origin.y.saturating_add(pos.y.saturating_sub(start.y)),
             );
             if next != last {
-                // Move only this companion window, never the user's cursor.
+                // Move only this borderless companion window; never synthesize cursor input.
                 window.set_position(next).map_err(|_| "Pet drag failed")?;
                 last = next;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(12)).await;
         }
-        if unsafe { GetAsyncKeyState(1) } >= 0 {
-            finish_pet_drag(window).await?;
-        }
-        Ok(())
+        finish_pet_drag_inner(window, snap_enabled.unwrap_or(false), snap_anchor, snap_headroom).await
     }
     #[cfg(not(windows))]
     {
-        window.start_dragging().map_err(|e| e.to_string())
+        window.start_dragging().map_err(|e| e.to_string())?;
+        let pos = window.outer_position().map_err(|_| "Pet position unavailable")?;
+        Ok(PetDragResult {
+            snapped: false,
+            walk: None,
+            x: pos.x,
+            y: pos.y,
+        })
+    }
+}
+
+async fn finish_pet_drag_inner(
+    window: WebviewWindow,
+    snap_enabled: bool,
+    snap_anchor: Option<i32>,
+    snap_headroom: Option<i32>,
+) -> Result<PetDragResult, String> {
+    #[cfg(windows)]
+    {
+        let drag_vk = primary_mouse_vk();
+        let start = std::time::Instant::now();
+        while is_vk_down(drag_vk) && start.elapsed().as_secs() < 60 {
+            tokio::time::sleep(std::time::Duration::from_millis(24)).await;
+        }
+        let sz = window.outer_size().map_err(|_| "Pet size unavailable")?;
+        let mut pos = window.outer_position().map_err(|_| "Pet position unavailable")?;
+        let (cached_anchor, cached_headroom) = {
+            let c = lock_recover(pet_surface_cache());
+            (c.anchor, c.headroom)
+        };
+        let eff_anchor = snap_anchor.unwrap_or(cached_anchor);
+        let eff_headroom = snap_headroom.unwrap_or(cached_headroom).clamp(0, eff_anchor.max(0));
+
+        if snap_enabled && eff_anchor > 0 {
+            if let Ok(raw_hwnd) = window.hwnd() {
+                if let Some((target_hwnd, walk, snap_y)) = find_snap_titlebar_target(
+                    raw_hwnd.0 as *mut std::ffi::c_void,
+                    (pos.x, pos.y),
+                    sz.width as i32,
+                    eff_anchor,
+                    eff_headroom,
+                ) {
+                    if let Some(work) = window.current_monitor().ok().flatten().map(|m| *m.work_area()) {
+                        let clamped_x = pos.x.clamp(
+                            work.position.x,
+                            work.position.x + work.size.width.saturating_sub(sz.width) as i32,
+                        );
+                        let min_y = work.position.y - (eff_anchor - eff_headroom).max(0);
+                        let clamped_y = snap_y.clamp(
+                            min_y,
+                            work.position.y + work.size.height.saturating_sub(sz.height) as i32,
+                        );
+                        pos = PhysicalPosition::new(clamped_x, clamped_y);
+                        let _ = window.set_position(pos);
+                    }
+                    {
+                        let mut c = lock_recover(pet_surface_cache());
+                        c.target_hwnd = target_hwnd as isize;
+                        c.placement = "window".into();
+                        c.walk = walk;
+                        c.anchor = eff_anchor;
+                        c.headroom = eff_headroom;
+                        c.last_seated = true;
+                    }
+                    return Ok(PetDragResult {
+                        snapped: true,
+                        walk: Some(walk),
+                        x: pos.x,
+                        y: pos.y,
+                    });
+                }
+            }
+        }
+
+        // Keep the entire borderless overlay inside the monitor work area on free drop.
+        if let Ok(Some(monitor)) = window.current_monitor() {
+            let work = monitor.work_area();
+            let x = pos.x.clamp(
+                work.position.x,
+                work.position.x + work.size.width.saturating_sub(sz.width) as i32,
+            );
+            let y = pos.y.clamp(
+                work.position.y,
+                work.position.y + work.size.height.saturating_sub(sz.height) as i32,
+            );
+            if x != pos.x || y != pos.y {
+                pos = PhysicalPosition::new(x, y);
+                window
+                    .set_position(pos)
+                    .map_err(|_| "Pet placement failed")?;
+            }
+        }
+        Ok(PetDragResult {
+            snapped: false,
+            walk: None,
+            x: pos.x,
+            y: pos.y,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (snap_enabled, snap_anchor, snap_headroom);
+        let pos = window.outer_position().map_err(|_| "Pet position unavailable")?;
+        Ok(PetDragResult {
+            snapped: false,
+            walk: None,
+            x: pos.x,
+            y: pos.y,
+        })
     }
 }
 
 #[tauri::command]
-async fn finish_pet_drag(window: WebviewWindow) -> Result<(), String> {
-    if window.label() != "pet" { return Err("Pet only".into()); }
-    #[cfg(windows)]
-    {
-        #[link(name="user32")]
-        extern "system" { fn GetAsyncKeyState(key: i32) -> i16; }
-        let start = std::time::Instant::now();
-        while unsafe { GetAsyncKeyState(1) } < 0 && start.elapsed().as_secs() < 60 {
-            tokio::time::sleep(std::time::Duration::from_millis(32)).await;
-        }
-        // Keep the entire frameless overlay inside the monitor work area on drop.
-        if let Ok(Some(monitor)) = window.current_monitor() {
-            let work = monitor.work_area();
-            let sz = window.outer_size().map_err(|_| "Pet size unavailable")?;
-            let pos = window.outer_position().map_err(|_| "Pet position unavailable")?;
-            let x = pos.x.clamp(work.position.x, work.position.x + work.size.width.saturating_sub(sz.width) as i32);
-            let y = pos.y.clamp(work.position.y, work.position.y + work.size.height.saturating_sub(sz.height) as i32);
-            if x != pos.x || y != pos.y {
-                window.set_position(PhysicalPosition::new(x,y)).map_err(|_| "Pet placement failed")?;
-            }
-        }
+async fn finish_pet_drag(window: WebviewWindow) -> Result<PetDragResult, String> {
+    if window.label() != "pet" {
+        return Err("Pet only".into());
     }
-    Ok(())
+    finish_pet_drag_inner(window, false, None, None).await
+}
+
+fn set_pet_visibility_internal(app: &tauri::AppHandle, visible: bool) -> bool {
+    let Some(pet) = app.get_webview_window("pet") else {
+        PET_VISIBLE.store(false, Ordering::SeqCst);
+        return false;
+    };
+    if visible {
+        apply_pet_borderless_styles(&pet, true);
+        ensure_pet_background_workers(app);
+        {
+            let mut c = lock_recover(pet_surface_cache());
+            c.last_pass_through = None;
+        }
+        let _ = show_window_noactivate(&pet);
+        apply_pet_borderless_styles(&pet, true);
+        PET_VISIBLE.store(true, Ordering::SeqCst);
+    } else {
+        PET_VISIBLE.store(false, Ordering::SeqCst);
+        let _ = pet.hide();
+    }
+    let payload = serde_json::json!({ "visible": visible });
+    let _ = pet.emit("pet-visibility-changed", payload.clone());
+    let _ = app.emit("pet-visibility-changed", payload);
+    visible
 }
 
 #[tauri::command]
 fn set_pet_visible(app: tauri::AppHandle, visible: bool) -> Result<bool, String> {
-    if let Some(pet) = app.get_webview_window("pet") {
-        if visible {
-            let _ = pet.show();
-        } else {
-            let _ = pet.hide();
-        }
-        return Ok(visible);
-    }
-    Ok(false)
+    Ok(set_pet_visibility_internal(&app, visible))
 }
 
 #[tauri::command]
 fn is_pet_visible(app: tauri::AppHandle) -> bool {
-    app.get_webview_window("pet")
+    let actual = app
+        .get_webview_window("pet")
         .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    PET_VISIBLE.store(actual, Ordering::SeqCst);
+    actual
 }
 
 fn emit_skydive_visibility(app: &tauri::AppHandle, visible: bool) {
@@ -2235,11 +3338,22 @@ async fn restart_app(
     app.restart();
 }
 
-fn pick_free_port() -> u16 {
+pub fn pick_free_port_prefer(preferred: u16) -> u16 {
+    if preferred != 0 {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", preferred)) {
+            if let Ok(addr) = listener.local_addr() {
+                return addr.port();
+            }
+        }
+    }
     TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
-        .unwrap_or(43111)
+        .unwrap_or(if preferred != 0 { preferred } else { 43111 })
+}
+
+fn pick_free_port() -> u16 {
+    pick_free_port_prefer(43111)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2364,7 +3478,7 @@ pub fn run() {
                 WebviewUrl::App("index.html?window=pet".into()),
             )
             .title("Gemini Pet")
-                .focused(false)
+            .focused(false)
             .inner_size(pet_w, pet_h)
             .decorations(false)
             .transparent(true)
@@ -2372,9 +3486,13 @@ pub fn run() {
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
             .visible(false)
             .build()
             {
+                apply_pet_borderless_styles(&pet, false);
+                PET_VISIBLE.store(false, Ordering::SeqCst);
                 apply_window_capture_affinity(&pet);
                 if let Ok(Some(mon)) = app.primary_monitor() {
                     let sf = mon.scale_factor();
@@ -2650,13 +3768,11 @@ pub fn run() {
                             }
                         }
                         "toggle_pet" => {
-                            if let Some(pet) = app_h.get_webview_window("pet") {
-                                if pet.is_visible().unwrap_or(false) {
-                                    let _ = pet.hide();
-                                } else {
-                                    let _ = pet.show();
-                                }
-                            }
+                            let visible_now = app_h
+                                .get_webview_window("pet")
+                                .and_then(|p| p.is_visible().ok())
+                                .unwrap_or(false);
+                            let _ = set_pet_visibility_internal(app_h, !visible_now);
                         }
                         "restart_studio" => {
                             state_for_menu.quitting.store(true, Ordering::SeqCst);
@@ -2692,6 +3808,8 @@ pub fn run() {
                         api.prevent_close();
                         if label == SKYDIVE_WINDOW_LABEL {
                             clear_and_hide_skydive(window.app_handle());
+                        } else if label == "pet" {
+                            let _ = set_pet_visibility_internal(window.app_handle(), false);
                         } else {
                             let _ = window.hide();
                         }
@@ -3168,5 +4286,154 @@ mod tests {
         assert!(CAPTURE_VISIBLE_TO_OTHERS.load(Ordering::SeqCst));
         assert_eq!(capture_affinity_flag(true), 0x00);
         assert_eq!(capture_affinity_flag(false), 0x11);
+    }
+
+    #[test]
+    fn pet_borderless_style_masks_strip_classic_chrome_and_apply_popup() {
+        let initial_style: isize = 0x10CF_0000; // WS_VISIBLE | WS_OVERLAPPEDWINDOW
+        let initial_ex: isize = 0x0004_0300; // WS_EX_APPWINDOW | WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE
+        let (hidden_style, hidden_ex) = compute_pet_window_styles(0x00CF_0000, initial_ex, false);
+        assert_eq!(hidden_style & PET_STRIP_STYLE_MASK, 0);
+        assert_ne!(hidden_style & PET_APPLY_STYLE_MASK, 0);
+        assert_eq!(hidden_style & PET_WS_VISIBLE, 0);
+        assert_eq!(hidden_ex & PET_STRIP_EX_STYLE_MASK, 0);
+        assert_eq!(hidden_ex & PET_APPLY_EX_STYLE_MASK, PET_APPLY_EX_STYLE_MASK);
+        assert_ne!(hidden_ex & PET_EX_LAYERED, 0);
+
+        let (shown_style, _) = compute_pet_window_styles(initial_style, initial_ex, true);
+        assert_eq!(shown_style & PET_STRIP_STYLE_MASK, 0);
+        assert_ne!(shown_style & PET_WS_VISIBLE, 0);
+
+        let src = include_str!("lib.rs");
+        let forbidden_rgn = ["SetWindow", "Rgn("].concat();
+        assert!(!src.contains(&forbidden_rgn));
+    }
+
+    #[test]
+    fn pet_target_window_filter_excludes_shell_and_corewindow() {
+        assert!(!is_valid_seat_target_class(""));
+        assert!(!is_valid_seat_target_class("WorkerW"));
+        assert!(!is_valid_seat_target_class("Progman"));
+        assert!(!is_valid_seat_target_class("Shell_TrayWnd"));
+        assert!(!is_valid_seat_target_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_valid_seat_target_class("Windows.UI.Core.CoreWindow"));
+        assert!(!is_valid_seat_target_class("MultitaskingViewFrame"));
+        assert!(is_valid_seat_target_class("Chrome_WidgetWin_1"));
+        assert!(is_valid_seat_target_class("Notepad"));
+        assert!(is_valid_seat_target_class("Tauri Window"));
+    }
+
+    #[test]
+    fn pet_seat_placement_supports_top_30_percent_and_fullscreen_rules() {
+        // 1920x1080 @ 100%, pet window 280x334 (110px invisible bubble pad + 224px canvas)
+        // anchor = 110 + 0.758*224 = 280; real visible head = 110 + 0.10*224 = 132 -> headroom = 148
+        let top_win = compute_pet_seat_placement(
+            "window",
+            280,
+            334,
+            280,
+            148,
+            680,
+            true,
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1040),
+            Some((200, 180, 1400, 900)),
+            false,
+        );
+        assert!(top_win.seated);
+        assert!(!top_win.hide_for_fullscreen);
+        // Seat lands directly on target.y (180 - 280 = -100, invisible pad above work.y while head is at 180 - 148 = 32 >= 0!)
+        assert_eq!(top_win.y, Some(-100));
+
+        // Maximized window falls back to taskbar work area bottom
+        let maxed = compute_pet_seat_placement(
+            "window",
+            280,
+            334,
+            280,
+            148,
+            680,
+            true,
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1040),
+            Some((0, 0, 1920, 1040)),
+            true,
+        );
+        assert!(!maxed.seated);
+        assert_eq!(maxed.y, Some(1040 - 334));
+
+        // Fullscreen window hides when hide_full is true
+        let full = compute_pet_seat_placement(
+            "window",
+            280,
+            334,
+            280,
+            148,
+            680,
+            true,
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1040),
+            Some((0, 0, 1920, 1080)),
+            false,
+        );
+        assert!(full.hide_for_fullscreen);
+        assert!(!full.seated);
+
+        // Negative secondary monitor origin supported
+        let neg_mon = compute_pet_seat_placement(
+            "window",
+            280,
+            334,
+            280,
+            148,
+            500,
+            true,
+            (-1920, 0, 0, 1080),
+            (-1920, 0, 0, 1040),
+            Some((-1600, 260, -400, 960)),
+            false,
+        );
+        assert!(neg_mon.seated);
+        assert_eq!(neg_mon.x, Some(-1600 + (1200 - 280) / 2));
+        assert_eq!(neg_mon.y, Some(260 - 280));
+    }
+
+    #[test]
+    fn pet_hit_regions_and_snap_to_titlebar_work() {
+        let rects = [[100, 120, 180, 320]];
+        assert!(point_in_pet_regions(140, 200, 0, 0, &rects, 4));
+        assert!(point_in_pet_regions(97, 118, 0, 0, &rects, 4));
+        assert!(!point_in_pet_regions(40, 40, 0, 0, &rects, 4));
+        assert!(point_in_pet_regions(1140, 300, 1000, 100, &rects, 4));
+
+        // Within ±28px of titlebar at y=300 (anchor=280 -> pet_y=20 gives seat_y=300)
+        assert_eq!(
+            should_snap_to_titlebar((400, 2), 280, 280, 148, (200, 300, 1200, 900), 0, 28),
+            Some(278)
+        );
+        // Outside ±28px does not snap
+        assert_eq!(
+            should_snap_to_titlebar((400, -10), 280, 280, 148, (200, 300, 1200, 900), 0, 28),
+            None
+        );
+        // Insufficient headroom above titlebar does not snap
+        assert_eq!(
+            should_snap_to_titlebar((400, -180), 280, 280, 148, (200, 100, 1200, 900), 0, 28),
+            None
+        );
+    }
+
+    #[test]
+    fn pick_free_port_prefer_uses_preferred_or_falls_back() {
+        let occupied = TcpListener::bind("127.0.0.1:0").expect("bind occupied port");
+        let busy_port = occupied.local_addr().unwrap().port();
+        let fallback = pick_free_port_prefer(busy_port);
+        assert_ne!(fallback, 0);
+        assert_ne!(fallback, busy_port);
+
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe port");
+        let free_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        assert_eq!(pick_free_port_prefer(free_port), free_port);
     }
 }

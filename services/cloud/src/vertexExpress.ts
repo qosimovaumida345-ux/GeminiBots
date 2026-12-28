@@ -137,19 +137,20 @@ function pushMergedContent(contents: GeminiContent[], role: 'user' | 'model', pa
 
 export function defaultFastThinkingConfig(model?: string): Record<string, unknown> {
   const m = (model || '').trim().toLowerCase();
+  if (m.includes('2.5-pro')) {
+    // Gemini 2.5 Pro cannot disable thinking completely; 128 is the minimum supported thinkingBudget.
+    return { thinkingBudget: 128 };
+  }
+  if (m.includes('2.5-flash')) {
+    // Covers both gemini-2.5-flash and gemini-2.5-flash-lite (2.5 uses thinkingBudget, not thinkingLevel).
+    return { thinkingBudget: 0 };
+  }
   if (m.includes('flash-lite') || !m) {
     return { thinkingLevel: 'MINIMAL' };
   }
   if (m.startsWith('gemini-3.')) {
     // gemini-3.8-flash rejects MINIMAL with HTTP 400 and falls back to MEDIUM if stripped.
     return { thinkingLevel: 'LOW' };
-  }
-  if (m.includes('2.5-pro')) {
-    // Gemini 2.5 Pro cannot disable thinking completely; 128 is the minimum supported thinkingBudget.
-    return { thinkingBudget: 128 };
-  }
-  if (m.includes('2.5-flash')) {
-    return { thinkingBudget: 0 };
   }
   return { thinkingLevel: 'MINIMAL' };
 }

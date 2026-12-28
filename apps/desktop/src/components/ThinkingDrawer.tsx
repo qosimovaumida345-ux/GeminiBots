@@ -82,7 +82,7 @@ export function formatStudioRouteLabel(tier?: string | null): string | null {
   return 'Studio Route';
 }
 
-export const ThinkingDrawer: React.FC<ThinkingDrawerProps> = ({
+export const ThinkingDrawer: React.FC<ThinkingDrawerProps> = React.memo(({
   reasoning = '',
   isStreaming = false,
   activeStepText = '',
@@ -128,8 +128,9 @@ export const ThinkingDrawer: React.FC<ThinkingDrawerProps> = ({
       }
       setElapsedMs(Math.max(0, Date.now() - startRef.current));
       const timer = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
         setElapsedMs(Math.max(0, Date.now() - startRef.current));
-      }, 100);
+      }, 250);
       return () => window.clearInterval(timer);
     }
     return undefined;
@@ -403,4 +404,4 @@ export const ThinkingDrawer: React.FC<ThinkingDrawerProps> = ({
       )}
     </div>
   );
-};
+});

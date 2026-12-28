@@ -207,6 +207,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'v1.7.0 Opal UI Overhaul, DeepDive Live Freeze/Reply Fixes, Local-First Uzbek STT, Borderless AUTO B1 Pet, Chrome Permissions & End-to-End Observability: Full Light/Dark/System Opal design system with pastel three-Mini app icons and approved mint/seafoam DeepDive cloud HUD, Trace Explorer & redacted rolling diagnostics logs, Cloud retry nonce-replay and latency fixes, DeepDive rotated-ID polling/optimistic-thinking freeze fix plus empty-done plain-text fallback and object tool-arguments parsing, local-first Uzbek ONNX STT, borderless AUTO B1 desktop pet tracking, zero-touch Chrome listener checks, and dynamic package.json APP_VERSION.',
   'v1.6.3 DeepDive Original Prism Identity, Fast Mixed Uzbek/EN/RU Local STT, Alt+X Removal & Game/UIPI Hardening: Sculpted DeepDive abyssal-glass depth-lens & sonar prism emblem, zero-download SpokenLanguageIdentification + 100-frame Whisper tail padding (3.5-5.1x faster mixed UZ+EN local STT) with phonetic Uzbek wake-phrase matching, complete OS-wide removal of the Alt+X shortcut, fast UIPI elevation detection (Task Manager), hardware scan-code game key holds with RAII release and non-snapping game clicks, implicit Gemini prompt-cache token telemetry, and ADB test pipe-EOF hang fix.',
   'v1.6.2 fixes AUTO desktop dragging and includes an offline Uzbek introduction. Open Pet to get started. The installer includes all character assets.',
   'v1.5.12 Real-Audio Verified DeepDive STT, Stale Shortcut Launch Fix, Accurate Click Verification & Instant Auth Hydration: Hedged 900ms parallel Gemini 3.5 Flash Lite STT failover prevents slow-key fallback to garbled Whisper on Uzbek (adds DeepDive/ochvor/ochib ber/o\'yinga kir lexicon), Cloud STT primary with automatic offline sherpa-onnx fallback (fixes Whisper tail_paddings=16000 looping & exact phrase loop collapse), skips broken Start Menu .lnk shortcuts (e.g. stale Roblox.lnk code 5) across all launch candidates with win_search fallback, prioritizes exact process match in focus_window (so Telegram call titles never shadow RobloxPlayerBeta.exe), allows Ey/Hey greetings in addressed_follow_up, hides overlay pointer during click/type pixel verification, blocks premature finish:true on click/type, enforces 10s {hwnd, title} follow-up expiry & anti-duplicate-paste guard, adds 12s rapid SSE idle timeout, stops stuck Listening orb masking errors, fixes Uzbek->English setup switching & 44.1kHz anti-aliased resampling, and makes startup cloud account hydration non-blocking so signed-in sessions appear immediately',
@@ -236,8 +237,8 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.6.3',
-  releaseName: 'Gemini Minis v1.6.3',
+  tagName: 'v1.7.0',
+  releaseName: 'Gemini Minis v1.7.0',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

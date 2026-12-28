@@ -13,11 +13,11 @@ import {
 import { readFileSync } from 'node:fs';
 
 describe('DeepDive final turn boundary', () => {
-  it('uses snappy acoustic boundaries (480ms normal / 740ms short or paused)', () => {
-    expect(acousticEnd(980, false, 0)).toBe(480);
-    expect(acousticEnd(400, false, 0)).toBe(740);
-    expect(acousticEnd(900, true, 0)).toBe(740);
-    expect(acousticEnd(1600, false, 1)).toBe(740);
+  it('uses balanced acoustic boundaries (650ms normal / 850ms short or paused)', () => {
+    expect(acousticEnd(980, false, 0)).toBe(650);
+    expect(acousticEnd(400, false, 0)).toBe(850);
+    expect(acousticEnd(900, true, 0)).toBe(850);
+    expect(acousticEnd(1600, false, 1)).toBe(850);
   });
 
   it('rejects noise/filler and Whisper silence hallucination transcripts while keeping real commands', () => {
@@ -36,7 +36,6 @@ describe('DeepDive final turn boundary', () => {
       'e',
       'ee…',
       'э',
-      'Thank you.',
       'Thanks for watching.',
       'Subtitles by Amara.org',
       'Продолжение следует',
@@ -44,7 +43,7 @@ describe('DeepDive final turn boundary', () => {
     ]) {
       expect(isNoiseTranscript(noise)).toBe(true);
     }
-    for (const real of ['Robloxni och', 'Salom', 'Rahmat', 'Chrome ni och', 'ha', "yo'q", 'stop', 'och', "to'xta"]) {
+    for (const real of ['Robloxni och', 'Salom', 'Rahmat', 'Chrome ni och', 'ha', "yo'q", 'stop', 'och', "to'xta", 'thanks', 'Thank you.', 'bye', 'bye bye']) {
       expect(isNoiseTranscript(real)).toBe(false);
     }
   });

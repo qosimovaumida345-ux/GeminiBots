@@ -1,17 +1,92 @@
 //! Turn-local metrics and safe incremental display. No input or transcript in logs.
 use serde::Serialize;
 use serde_json::Value;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, OnceLock};
 use std::time::Instant;
+
+const TRACE_MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const TRACE_BACKUP_COUNT: usize = 2;
+
+static TRACE_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static TRACE_TX: OnceLock<mpsc::SyncSender<String>> = OnceLock::new();
+
+pub(super) fn set_data_dir(dir: &Path) {
+    let _ = TRACE_DATA_DIR.set(dir.to_path_buf());
+}
+
+fn trace_writer_tx() -> &'static mpsc::SyncSender<String> {
+    TRACE_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<String>(256);
+        let _ = std::thread::Builder::new()
+            .name("deepdive-trace-log".into())
+            .spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    if let Some(root) = TRACE_DATA_DIR.get() {
+                        let log_dir = root.join("logs");
+                        let _ = write_jsonl_rolling(
+                            &log_dir,
+                            "deepdive.jsonl",
+                            &line,
+                            TRACE_MAX_FILE_BYTES,
+                            TRACE_BACKUP_COUNT,
+                        );
+                    }
+                }
+            });
+        tx
+    })
+}
+
+fn write_jsonl_rolling(
+    log_dir: &Path,
+    file_name: &str,
+    line: &str,
+    max_bytes: u64,
+    backups: usize,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(log_dir)?;
+    let active = log_dir.join(file_name);
+    let line_len = line.len() as u64 + 1;
+    let cur_len = std::fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
+    if cur_len > 0 && cur_len.saturating_add(line_len) > max_bytes && backups > 0 {
+        let oldest = log_dir.join(format!("{file_name}.{backups}"));
+        let _ = std::fs::remove_file(&oldest);
+        for idx in (1..backups).rev() {
+            let src = log_dir.join(format!("{file_name}.{idx}"));
+            let dst = log_dir.join(format!("{file_name}.{}", idx + 1));
+            if src.exists() {
+                let _ = std::fs::rename(&src, &dst);
+            }
+        }
+        let first_backup = log_dir.join(format!("{file_name}.1"));
+        let _ = std::fs::rename(&active, &first_backup);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&active)?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    Ok(())
+}
 
 #[derive(Default, Serialize)]
 pub(super) struct Timing {
     #[serde(skip)]
     pub start: Option<Instant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
     pub vad_ms: u64,
     pub gate_ms: u64,
     pub encode_ms: u64,
     // Elapsed wall time when the local speaker check and Opus overlap.
     pub prepare_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_age_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trailing_trim_ms: Option<u64>,
     pub upload_bytes: usize,
     pub stt_ms: Option<u128>,
     pub stt_provider: Option<String>,
@@ -41,6 +116,18 @@ pub(super) struct Timing {
     pub echo_corr: Option<f32>,
     pub comm_active: bool,
     pub window_max_peak: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_len: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps_count: Option<usize>,
 }
 impl Timing {
     pub fn elapsed(&self) -> Option<u128> {
@@ -51,8 +138,22 @@ impl Timing {
     pub fn finish(&mut self) {
         if self.total_ms.is_none() && self.start.is_some() {
             self.total_ms = self.elapsed();
-            if let Ok(line) = serde_json::to_string(self) {
-                eprintln!("[deepdive-timing] {line}");
+            if let Ok(mut val) = serde_json::to_value(&*self) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ts".into(), Value::String(chrono::Utc::now().to_rfc3339()));
+                    obj.insert("kind".into(), Value::String("deepdive_turn".into()));
+                    obj.insert("source".into(), Value::String("deepdive".into()));
+                    obj.insert("stage".into(), Value::String("deepdive".into()));
+                    if let Some(total) = self.total_ms {
+                        obj.insert("duration_ms".into(), Value::from(total as u64));
+                    }
+                }
+                if let Ok(line) = serde_json::to_string(&val) {
+                    eprintln!("[deepdive-timing] {line}");
+                    if TRACE_DATA_DIR.get().is_some() {
+                        let _ = trace_writer_tx().try_send(line);
+                    }
+                }
             }
         }
     }
@@ -118,7 +219,7 @@ pub(super) fn visible_prefix(raw: &str) -> String {
 pub(super) fn acceptable_speech(s: &str, ms: u64) -> bool {
     static NOISE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-      r"(?i)\[(?:noise|music|inaudible|silence|blank_audio|crosstalk|overlap)\]|(?:subtitles by|captions by|transcribed by|translated by|amara.org|субтитры|редактор субтитров)|^(?:u+h+|u+m+|e+|er+|a+h+|h+m+|m+|э+|а+|м+|гм|thank(?:s| you)(?: (?:so|very) much)?(?: for watching)?(?: (?:please )?subscribe)?|(?:please )?subscribe(?: to (?:my|our) channel)?|bye(?: bye)?|applause|laughter|music|you|спасибо за просмотр|продолжение следует|подписывайтесь(?: на канал)?|подпишись|до свидания)$"
+      r"(?i)\[(?:noise|music|inaudible|silence|blank_audio|crosstalk|overlap)\]|(?:subtitles by|captions by|transcribed by|translated by|amara.org|субтитры|редактор субтитров)|^(?:u+h+|u+m+|e+|er+|a+h+|h+m+|m+|э+|а+|м+|гм|thank(?:s| you)(?: (?:so|very) much)?(?: (?:for watching|please subscribe|subscribe))|(?:please )?subscribe(?: to (?:my|our) channel)?|applause|laughter|music|you|спасибо за просмотр|продолжение следует|подписывайтесь(?: на канал)?|подпишись|до свидания)$"
     ).expect("noise expression")
     });
     let norm = s
@@ -164,6 +265,25 @@ mod tests {
             assert!(!acceptable_speech(s, 950))
         }
         assert!(acceptable_speech("Chrome'ni och, потом scroll down", 1230));
+        for valid in ["thanks", "Thanks!", "thank you", "bye", "bye bye"] {
+            assert!(
+                acceptable_speech(valid, 450),
+                "real short reply should be accepted: {valid}"
+            );
+        }
+        assert!(!acceptable_speech("thank you for watching", 950));
+    }
+    #[test]
+    fn jsonl_trace_writer_rolls_two_backups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..8 {
+            let line = format!(r#"{{"seq":{i},"kind":"deepdive_turn","pad":"0123456789abcdef"}}"#);
+            write_jsonl_rolling(dir.path(), "deepdive.jsonl", &line, 120, 2).expect("write");
+        }
+        assert!(dir.path().join("deepdive.jsonl").is_file());
+        assert!(dir.path().join("deepdive.jsonl.1").is_file());
+        assert!(dir.path().join("deepdive.jsonl.2").is_file());
+        assert!(!dir.path().join("deepdive.jsonl.3").exists());
     }
     #[test]
     fn timing_elapsed_prefers_prepare_ms_without_double_counting() {

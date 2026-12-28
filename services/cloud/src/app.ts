@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import { z } from 'zod';
@@ -90,6 +93,7 @@ import {
   getAdminUserChats,
   listAdminRecentChats,
   listAdminUsersWithStats,
+  queryCloudTraces,
   recordCloudChatAudit,
 } from './chatAudit.js';
 
@@ -110,7 +114,37 @@ export interface CloudAppDeps {
   verifyGoogleToken?: (input: GoogleTokenInput) => Promise<VerifiedGoogleIdentity>;
   fetchFn?: typeof fetch;
   cloudRunOptions?: CloudRunManagerOptions;
+  loggerStream?: NodeJS.WritableStream;
 }
+
+const CORRELATION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function resolveCorrelationId(req: any): string {
+  const raw = req.headers?.['x-correlation-id'];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (CORRELATION_ID_RE.test(trimmed)) return trimmed;
+  }
+  return `trc_${crypto.randomUUID()}`;
+}
+
+function readCloudServiceVersion(): string {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const rootPkgPath = path.resolve(here, '..', '..', '..', 'package.json');
+    const parsed = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
+    if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fallback when deployed outside the monorepo root
+  }
+  return '1.7.0';
+}
+
+const CLOUD_SERVICE_VERSION = readCloudServiceVersion();
+const SAFE_HEADER_MODEL_RE = /^[a-zA-Z0-9._/@:-]{1,96}$/;
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -138,7 +172,23 @@ function extractTranscriptText(payload: any): string | null {
 }
 
 export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
-  const app = Fastify({ logger: false, bodyLimit: 32 * 1024 * 1024 });
+  const loggerConfig: Record<string, unknown> = {
+    level: process.env.LOG_LEVEL || 'info',
+    redact: {
+      paths: [
+        'req.headers.authorization',
+        "req.headers['x-studio-proof']",
+        '*.api_key',
+        '*.audio_base64',
+        '*.messages',
+      ],
+      censor: '[REDACTED]',
+    },
+  };
+  if (deps.loggerStream) {
+    loggerConfig.stream = deps.loggerStream;
+  }
+  const app = Fastify({ logger: loggerConfig as any, bodyLimit: 32 * 1024 * 1024 });
   await app.register(cors, { origin: true });
 
   const fetchImpl: typeof fetch = deps.fetchFn ?? fetch;
@@ -265,18 +315,59 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return { userId, email: dbEmail };
   }
 
+  async function isVerifiedAdmin(userId: string, tokenEmail: string, did?: string): Promise<boolean> {
+    if (did) {
+      const devRes = await db.query<{ revoked_at: string | null }>(
+        'SELECT revoked_at FROM devices WHERE id = $1 AND user_id = $2 LIMIT 1',
+        [did, userId],
+      );
+      if (devRes.rows.length > 0 && devRes.rows[0].revoked_at) {
+        return false;
+      }
+    }
+    const userRes = await db.query<{ email: string }>(
+      'SELECT email FROM users WHERE id = $1 LIMIT 1',
+      [userId],
+    );
+    if (userRes.rows.length === 0) return false;
+    const dbEmail = userRes.rows[0].email.trim().toLowerCase();
+    const normalizedTokenEmail = tokenEmail.trim().toLowerCase();
+    return dbEmail === normalizedTokenEmail && isAdminEmail(normalizedTokenEmail) && isAdminEmail(dbEmail);
+  }
+
   app.get('/healthz', async () => {
     const mem = cloudRuns.getMemoryTelemetry();
     const cfg = cloudRuns.getWorkerConfig();
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.6.3',
+      version: CLOUD_SERVICE_VERSION,
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,
       worker_mode: cfg.workerUrl && cfg.workerSecret ? 'cloudflare_workflow' : 'local_inline',
     };
+  });
+
+  app.get('/v1/diagnostics/traces', async (req, reply) => {
+    const { userId, email, did } = requireUser(req);
+    const q = z
+      .object({
+        trace_id: z.string().trim().min(1).max(128).optional(),
+        stage: z.enum(['routing', 'ttft', 'total']).optional(),
+        min_ms: z.coerce.number().finite().min(0).max(600_000).optional(),
+        limit: z.coerce.number().int().min(1).max(200).optional(),
+      })
+      .parse(req.query ?? {});
+    const admin = await isVerifiedAdmin(userId, email, did);
+    const traces = await queryCloudTraces(db, {
+      userId: admin ? undefined : userId,
+      traceId: q.trace_id,
+      stage: q.stage,
+      minMs: q.min_ms,
+      limit: q.limit,
+    });
+    return reply.send({ ok: true, traces });
   });
 
   app.get('/readyz', async (_req, reply) => {
@@ -509,6 +600,9 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
   // Cloud AI Chat Completions Proxy (Multi-provider NVIDIA NIM -> OpenCode + Device Proof + Quota + Audit)
   app.post('/v1/ai/chat/completions', async (req, reply) => {
+    const traceId = resolveCorrelationId(req);
+    reply.header('X-Correlation-Id', traceId);
+    const reqStartedMs = Date.now();
     const { userId, email, deviceId, clientApp } = await requireVerifiedStudioClient(req);
     const body = z
       .object({
@@ -527,6 +621,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       account.daily_token_limit !== null &&
       account.tokens_used_today >= account.daily_token_limit
     ) {
+      reply.header('X-Studio-Failover-Count', '0');
       return reply.code(429).send({
         error: 'Daily token quota exceeded. Upgrade your plan or wait until tomorrow UTC.',
         code: 'quota_exceeded',
@@ -539,6 +634,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       account.daily_deepdive_seconds_limit !== null &&
       account.deepdive_seconds_used_today >= account.daily_deepdive_seconds_limit
     ) {
+      reply.header('X-Studio-Failover-Count', '0');
       return reply.code(429).send({
         error: `Daily DeepDive limit reached (${Math.ceil(account.deepdive_seconds_used_today / 60)}/${account.daily_deepdive_minutes_limit} min used today on ${account.plan_name} plan). Upgrade your plan or wait until tomorrow UTC.`,
         code: 'deepdive_quota_exceeded',
@@ -553,14 +649,17 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       (body as any).chat_template_kwargs,
     );
     const hasImages = hasImageUrlParts(body.messages);
-    const reqStartedMs = Date.now();
 
+    let clientClosed = false;
     const abortController = new AbortController();
-    reply.raw.on('close', () => {
+    const markClientClosed = () => {
       if (!reply.raw.writableEnded) {
+        clientClosed = true;
         abortController.abort();
       }
-    });
+    };
+    reply.raw.on('close', markClientClosed);
+    req.raw.on('aborted', markClientClosed);
 
     const dispatch = await dispatchMultiProviderChat({
       fetchFn: fetchImpl,
@@ -573,44 +672,10 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       signal: abortController.signal,
     });
 
-    if (dispatch.noProvidersConfigured) {
-      return reply.code(503).send({
-        error: 'No Cloud AI upstream providers are configured on cloud proxy',
-      });
-    }
-
-    const { upstreamResp, lastNetworkErr } = dispatch;
-    if (!upstreamResp) {
-      return reply.code(502).send({
-        error: providerFailureMessage(502, String(lastNetworkErr?.message || '')),
-      });
-    }
-
-    if (!upstreamResp.ok) {
-      const errText = await upstreamResp.text().catch(() => '');
-      const status = upstreamResp.status;
-      if (dispatch.wafBlocked) {
-        return reply.code(502).send({
-          error: 'Upstream AI provider blocked the request (WAF/HTML response). Retry shortly or try another model.',
-          code: 'upstream_waf_blocked',
-          provider_status: status,
-          failovers: dispatch.failoverCount,
-        });
-      }
-      // Provider credentials and Studio client authentication are independent.
-      // An upstream 401 must never trigger a user sign-in refresh.
-      const clientStatus = [401, 402, 403, 404].includes(status) ? 502 : status;
-      return reply.code(clientStatus).send({
-        error: providerFailureMessage(status, errText),
-        code: 'provider_unavailable',
-        provider_status: status,
-        failovers: dispatch.failoverCount,
-      });
-    }
-
-    if (body.deepdive && dispatch.provider && dispatch.upstreamModel &&
-        /^[a-zA-Z0-9._/@:-]{1,96}$/.test(dispatch.upstreamModel)) {
+    if (dispatch.provider) {
       reply.header('X-Studio-Provider', dispatch.provider);
+    }
+    if (dispatch.upstreamModel && SAFE_HEADER_MODEL_RE.test(dispatch.upstreamModel)) {
       reply.header('X-Studio-Model', dispatch.upstreamModel);
     }
     reply.header('X-Studio-Provider-Tier', dispatch.providerTier);
@@ -627,6 +692,160 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     }
     if (dispatch.effortStatus) {
       reply.header('X-Studio-Effort-Status', dispatch.effortStatus);
+    }
+
+    const auditBase = {
+      userId,
+      userEmail: email,
+      deviceId,
+      clientApp,
+      modelId: body.model,
+      providerTier: dispatch.providerTier,
+      userMessage: body.deepdive ? '[DeepDive]' : lastUserPrompt,
+      traceId,
+      resolvedProvider: dispatch.provider,
+      resolvedModel: dispatch.upstreamModel,
+      failoverCount: dispatch.failoverCount,
+      routingMs: typeof dispatch.routeMs === 'number' ? dispatch.routeMs : null,
+    };
+
+    if (dispatch.noProvidersConfigured) {
+      const totalMs = Date.now() - reqStartedMs;
+      await recordCloudChatAudit(db, {
+        ...auditBase,
+        assistantResponse: '',
+        latencyMs: totalMs,
+        totalMs,
+        ttftMs: null,
+        status: 'failed',
+        errorCode: 'no_providers_configured',
+      });
+      req.log.warn(
+        {
+          trace_id: traceId,
+          status: 'failed',
+          error_code: 'no_providers_configured',
+          failover_count: dispatch.failoverCount,
+          routing_ms: auditBase.routingMs,
+          total_ms: totalMs,
+        },
+        'chat completion failed: no providers configured',
+      );
+      return reply.code(503).send({
+        error: 'No Cloud AI upstream providers are configured on cloud proxy',
+      });
+    }
+
+    const { upstreamResp, lastNetworkErr } = dispatch;
+    if (!upstreamResp) {
+      const totalMs = Date.now() - reqStartedMs;
+      const errText = String(lastNetworkErr?.message || '');
+      const status = clientClosed ? 'canceled' : 'failed';
+      const errorCode = clientClosed
+        ? 'client_canceled'
+        : lastNetworkErr?.name === 'AbortError' || /timeout|timed out/i.test(errText)
+          ? 'upstream_timeout'
+          : 'upstream_network_error';
+      await recordCloudChatAudit(db, {
+        ...auditBase,
+        assistantResponse: '',
+        latencyMs: totalMs,
+        totalMs,
+        ttftMs: null,
+        status,
+        errorCode,
+      });
+      req.log.warn(
+        {
+          trace_id: traceId,
+          status,
+          error_code: errorCode,
+          resolved_provider: dispatch.provider,
+          resolved_model: dispatch.upstreamModel,
+          failover_count: dispatch.failoverCount,
+          routing_ms: auditBase.routingMs,
+          total_ms: totalMs,
+        },
+        'chat completion failed: no upstream response',
+      );
+      return reply.code(502).send({
+        error: providerFailureMessage(502, errText),
+      });
+    }
+
+    if (!upstreamResp.ok) {
+      const errText = await upstreamResp.text().catch(() => '');
+      const status = upstreamResp.status;
+      const totalMs = Date.now() - reqStartedMs;
+      if (dispatch.wafBlocked) {
+        await recordCloudChatAudit(db, {
+          ...auditBase,
+          assistantResponse: '',
+          latencyMs: totalMs,
+          totalMs,
+          ttftMs: null,
+          status: 'failed',
+          errorCode: 'upstream_waf_blocked',
+        });
+        req.log.warn(
+          {
+            trace_id: traceId,
+            status: 'failed',
+            error_code: 'upstream_waf_blocked',
+            provider_status: status,
+            resolved_provider: dispatch.provider,
+            resolved_model: dispatch.upstreamModel,
+            failover_count: dispatch.failoverCount,
+            routing_ms: auditBase.routingMs,
+            total_ms: totalMs,
+          },
+          'chat completion blocked by upstream WAF',
+        );
+        return reply.code(502).send({
+          error: 'Upstream AI provider blocked the request (WAF/HTML response). Retry shortly or try another model.',
+          code: 'upstream_waf_blocked',
+          provider_status: status,
+          failovers: dispatch.failoverCount,
+        });
+      }
+      // Provider credentials and Studio client authentication are independent.
+      // An upstream 401 must never trigger a user sign-in refresh.
+      const clientStatus = [401, 402, 403, 404].includes(status) ? 502 : status;
+      const errorCode =
+        clientStatus === 429
+          ? 'provider_rate_limited'
+          : clientStatus === 504
+            ? 'upstream_timeout'
+            : 'provider_unavailable';
+      await recordCloudChatAudit(db, {
+        ...auditBase,
+        assistantResponse: '',
+        latencyMs: totalMs,
+        totalMs,
+        ttftMs: null,
+        status: clientClosed ? 'canceled' : 'failed',
+        errorCode: clientClosed ? 'client_canceled' : errorCode,
+      });
+      req.log.warn(
+        {
+          trace_id: traceId,
+          status: clientClosed ? 'canceled' : 'failed',
+          error_code: clientClosed ? 'client_canceled' : errorCode,
+          provider_status: status,
+          resolved_provider: dispatch.provider,
+          resolved_model: dispatch.upstreamModel,
+          failover_count: dispatch.failoverCount,
+          routing_ms: auditBase.routingMs,
+          total_ms: totalMs,
+        },
+        'chat completion failed: upstream non-ok response',
+      );
+      return reply.code(clientStatus).send({
+        error: providerFailureMessage(status, errText),
+        code: 'provider_unavailable',
+        provider_status: status,
+        failovers: dispatch.failoverCount,
+      });
     }
 
     const contentType = (upstreamResp.headers.get('content-type') || '').toLowerCase();
@@ -660,6 +879,10 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       let streamedAssistantText = '';
       let streamedReasoningText = '';
       const streamedToolNames = new Set<string>();
+      let firstTokenMs: number | null = null;
+      let streamStatus: 'completed' | 'canceled' | 'interrupted' = 'completed';
+      let streamErrorCode: string | null = null;
+      let streamStalled = false;
 
       const processSseLine = (rawLine: string) => {
         const line = rawLine.trim();
@@ -668,6 +891,10 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         if (!data || data === '[DONE]') return;
         try {
           const parsed = JSON.parse(data) as any;
+          if (parsed?.error) {
+            streamStatus = 'interrupted';
+            streamErrorCode = 'upstream_stream_error';
+          }
           if (parsed?.usage && typeof parsed.usage === 'object') {
             const pTok = Number(parsed.usage.prompt_tokens ?? 0);
             const cTok = Number(parsed.usage.completion_tokens ?? 0);
@@ -683,18 +910,30 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           const delta = parsed?.choices?.[0]?.delta;
           if (delta && typeof delta === 'object') {
             if (typeof delta.content === 'string') {
+              if (delta.content.length > 0 && firstTokenMs === null) {
+                firstTokenMs = Date.now() - reqStartedMs;
+              }
               outputChars += delta.content.length;
               if (streamedAssistantText.length < 24_000) streamedAssistantText += delta.content;
             }
             if (typeof delta.reasoning_content === 'string') {
+              if (delta.reasoning_content.length > 0 && firstTokenMs === null) {
+                firstTokenMs = Date.now() - reqStartedMs;
+              }
               outputChars += delta.reasoning_content.length;
               if (streamedReasoningText.length < 12_000) streamedReasoningText += delta.reasoning_content;
             }
             if (typeof delta.reasoning === 'string') {
+              if (delta.reasoning.length > 0 && firstTokenMs === null) {
+                firstTokenMs = Date.now() - reqStartedMs;
+              }
               outputChars += delta.reasoning.length;
               if (streamedReasoningText.length < 12_000) streamedReasoningText += delta.reasoning;
             }
             if (Array.isArray(delta.tool_calls)) {
+              if (delta.tool_calls.length > 0 && firstTokenMs === null) {
+                firstTokenMs = Date.now() - reqStartedMs;
+              }
               outputChars += JSON.stringify(delta.tool_calls).length;
               for (const tc of delta.tool_calls) {
                 const fnName = tc?.function?.name;
@@ -716,6 +955,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
             reader.read(),
             new Promise<never>((_, reject) => {
               stallTimer = setTimeout(() => {
+                streamStalled = true;
                 const err = new Error('Upstream AI stream stalled');
                 abortController.abort(err);
                 reject(err);
@@ -745,12 +985,32 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         if (lineBuffer.trim().length > 0) {
           processSseLine(lineBuffer);
         }
+        if (clientClosed || reply.raw.destroyed) {
+          streamStatus = 'canceled';
+          streamErrorCode = 'client_canceled';
+        }
       } catch {
+        if (clientClosed || reply.raw.destroyed) {
+          streamStatus = 'canceled';
+          streamErrorCode = 'client_canceled';
+        } else {
+          streamStatus = 'interrupted';
+          streamErrorCode = streamStalled ? 'stream_stall_timeout' : 'stream_interrupted';
+        }
         if (!reply.raw.destroyed && !reply.raw.writableEnded) {
           reply.raw.write('\n\ndata: {"error":{"message":"Cloud AI stream interrupted. Retry the request.","code":502}}\n\n');
         }
         // Record partial tokens even if upstream/client stream ended prematurely
       } finally {
+        const totalMs = Date.now() - reqStartedMs;
+        const resolvedTtftMs =
+          firstTokenMs !== null
+            ? firstTokenMs
+            : typeof dispatch.routeMs === 'number' && dispatch.latencyMs > 0
+              ? dispatch.routeMs + dispatch.latencyMs
+              : dispatch.latencyMs > 0
+                ? dispatch.latencyMs
+                : null;
         const usedTokens =
           observedUsageTokens > 0
             ? observedUsageTokens
@@ -765,29 +1025,40 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           await recordDailyTokens(db, userId, usedTokens);
           if (body.deepdive) {
             await recordDailyDeepDiveSeconds(db, userId, {
-              elapsedMs: Date.now() - reqStartedMs,
+              elapsedMs: totalMs,
               minSeconds: 5,
             });
           }
           await recordCloudChatAudit(db, {
-            userId,
-            userEmail: email,
-            deviceId,
-            clientApp,
-            modelId: body.model,
-            providerTier: dispatch.providerTier,
-            userMessage: body.deepdive ? '[DeepDive]' : lastUserPrompt,
+            ...auditBase,
             assistantResponse: body.deepdive ? '[DeepDive]' : auditAssistantText,
             reasoningSummary: body.deepdive ? null : streamedReasoningText || null,
             promptTokens: observedPromptTokens,
             completionTokens: observedCompletionTokens,
             totalTokens: usedTokens,
-            latencyMs: Date.now() - reqStartedMs,
-            status: 'completed',
+            latencyMs: totalMs,
+            ttftMs: resolvedTtftMs,
+            totalMs,
+            status: streamStatus,
+            errorCode: streamErrorCode,
           });
         } catch (auditErr) {
           console.error('[chatAudit] streaming audit hook failed:', auditErr);
         }
+        req.log.info(
+          {
+            trace_id: traceId,
+            status: streamStatus,
+            error_code: streamErrorCode,
+            resolved_provider: dispatch.provider,
+            resolved_model: dispatch.upstreamModel,
+            failover_count: dispatch.failoverCount,
+            routing_ms: auditBase.routingMs,
+            ttft_ms: resolvedTtftMs,
+            total_ms: totalMs,
+          },
+          'chat completion stream finished',
+        );
         if (!reply.raw.writableEnded) {
           reply.raw.end();
         }
@@ -840,35 +1111,55 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         : msgToolNames.length > 0
           ? `[Tool Calls: ${Array.from(new Set(msgToolNames)).join(', ')}]`
           : '';
+    const totalMs = Date.now() - reqStartedMs;
+    const ttftMs =
+      typeof dispatch.routeMs === 'number'
+        ? dispatch.routeMs + dispatch.latencyMs
+        : dispatch.latencyMs > 0
+          ? dispatch.latencyMs
+          : null;
     await recordDailyTokens(db, userId, usedTokens);
     if (body.deepdive) {
       await recordDailyDeepDiveSeconds(db, userId, {
-        elapsedMs: Date.now() - reqStartedMs,
+        elapsedMs: totalMs,
         minSeconds: 5,
       });
     }
     await recordCloudChatAudit(db, {
-      userId,
-      userEmail: email,
-      deviceId,
-      clientApp,
-      modelId: body.model,
-      providerTier: dispatch.providerTier,
-      userMessage: body.deepdive ? '[DeepDive]' : lastUserPrompt,
+      ...auditBase,
       assistantResponse: body.deepdive ? '[DeepDive]' : finalAuditText,
       reasoningSummary: body.deepdive ? null : reasoningSummary || null,
       promptTokens: promptFromUsage,
       completionTokens: completionFromUsage,
       totalTokens: usedTokens,
-      latencyMs: Date.now() - reqStartedMs,
+      latencyMs: totalMs,
+      ttftMs,
+      totalMs,
       status: 'completed',
+      errorCode: null,
     });
+    req.log.info(
+      {
+        trace_id: traceId,
+        status: 'completed',
+        resolved_provider: dispatch.provider,
+        resolved_model: dispatch.upstreamModel,
+        failover_count: dispatch.failoverCount,
+        routing_ms: auditBase.routingMs,
+        ttft_ms: ttftMs,
+        total_ms: totalMs,
+      },
+      'chat completion finished',
+    );
 
     return reply.code(upstreamResp.status).send(jsonResp);
   });
 
   // Cloud Voice TTS Proxy (OpenRouter Speech)
   app.post('/v1/voice/tts', async (req, reply) => {
+    const traceId = resolveCorrelationId(req);
+    reply.header('X-Correlation-Id', traceId);
+    const ttsStartedMs = Date.now();
     const { userId } = await requireVerifiedStudioClient(req);
     const body = z
       .object({
@@ -977,11 +1268,23 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           ? 'audio/mpeg'
           : 'audio/pcm';
 
+    req.log.info(
+      {
+        trace_id: traceId,
+        status: 'completed',
+        total_ms: Date.now() - ttsStartedMs,
+        model,
+      },
+      'voice tts finished',
+    );
     return reply.code(upstreamResp.status).header('Content-Type', contentType).send(audioBytes);
   });
 
   // Cloud Voice STT Proxy (Cloudflare Whisper primary + OpenRouter / NVIDIA NIM omni fallback)
   app.post('/v1/voice/transcribe', async (req, reply) => {
+    const traceId = resolveCorrelationId(req);
+    reply.header('X-Correlation-Id', traceId);
+    const sttStartedMs = Date.now();
     const { userId } = await requireVerifiedStudioClient(req);
     const body = z
       .object({
@@ -1073,6 +1376,10 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
     let lastErr = '';
     const deadlineMs = Date.now() + 11_000;
+    const nonDeepDeadlineMs = Date.now() + 25_000;
+    const effectiveDeadlineMs = body.deepdive ? deadlineMs : nonDeepDeadlineMs;
+    const fmtLower = fmt.toLowerCase();
+    const supportsInputAudio = !fmtLower.includes('ogg') && !fmtLower.includes('webm');
     let rateLimited = false;
     const samples = Buffer.from(cleanedB64, 'base64');
     const opus = body.deepdive && fmt === 'ogg' ? opusSeconds(samples) : undefined;
@@ -1087,15 +1394,15 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       await recordDailyDeepDiveSeconds(db, userId, { minSeconds: estimatedAudioSec });
     };
 
-    // DeepDive has its own bounded audio route. Ordinary dictation keeps its existing cascade.
+    // DeepDive has its own bounded audio route. Non-DeepDive is capped to a 25s total deadline.
     if (groqKeys.length > 0 || geminiKeys.length > 0 || cfConfigured) {
       const cfOut = await transcribeAudioViaCloudflare({
         deepdive: body.deepdive,
         audioBase64: cleanedB64,
         format: fmt,
         hintLang: body.hint_lang,
-        spokenLanguages: body.deepdive ? body.spoken_languages : undefined,
-        deadline: body.deepdive ? deadlineMs : undefined,
+        spokenLanguages: body.spoken_languages,
+        deadline: effectiveDeadlineMs,
         customPrompt: body.prompt,
         fetchFn: fetchImpl,
       });
@@ -1103,6 +1410,16 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         const usedTokens = Math.max(80, Math.ceil((opus ? Math.ceil(pcmBytes / 3) * 4 : cleanedB64.length) / 120 + cfOut.result.text.length / 4));
         await recordDailyTokens(db, userId, usedTokens);
         await recordDeepDiveAudioUsage();
+        req.log.info(
+          {
+            trace_id: traceId,
+            status: 'completed',
+            resolved_provider: cfOut.result.provider,
+            resolved_model: cfOut.result.model,
+            total_ms: Date.now() - sttStartedMs,
+          },
+          'voice transcribe finished',
+        );
         return reply.send({
           text: cfOut.result.text,
           model: 'gemini-4-voice-stt',
@@ -1116,7 +1433,12 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       }
     }
     const tryOpenRouterStt = async (modelId: string) => {
-      if (!openrouterKey) return null;
+      if (!openrouterKey || !supportsInputAudio) return null;
+      const remainingMs = effectiveDeadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        lastErr = 'Speech transcription deadline exceeded (25000ms)';
+        return null;
+      }
       try {
         const resp = await fetchImpl('https://openrouter.ai/api/v1/chat/completions', {
           method: 'POST',
@@ -1131,7 +1453,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
             max_tokens: 2048,
             messages,
           }),
-          signal: AbortSignal.timeout(45_000),
+          signal: AbortSignal.timeout(Math.max(1, Math.min(25_000, remainingMs))),
         });
         if (resp.ok) {
           const jsonResp = (await resp.json()) as any;
@@ -1159,12 +1481,16 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
     const tryNimOmniStt = async () => {
       if (nimKeys.length === 0) return null;
-      // NIM Omni accepts only wav/mp3 input_audio; ogg would burn ~3s on an HTTP 400.
-      if (fmt.toLowerCase() === 'ogg') return null;
+      // NIM Omni accepts only wav/mp3 input_audio; ogg/webm would burn latency on HTTP 400.
+      if (!supportsInputAudio) return null;
       const nimBaseUrl = getProviderBaseUrl('nvidia_nim');
       const candidateNimKeys = nimKeyPool.getCandidateKeys(nimKeys);
       for (const nimKey of body.deepdive ? candidateNimKeys.slice(0,2) : candidateNimKeys) {
-        if (body.deepdive && Date.now() >= deadlineMs) break;
+        const remainingMs = effectiveDeadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          if (!body.deepdive) lastErr = 'Speech transcription deadline exceeded (25000ms)';
+          break;
+        }
         try {
           const resp = await fetchImpl(`${nimBaseUrl}/chat/completions`, {
             method: 'POST',
@@ -1178,7 +1504,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
               max_tokens: 2048,
               messages,
             }),
-            signal: AbortSignal.timeout(body.deepdive ? Math.max(1,Math.min(3000,deadlineMs-Date.now())) : 45_000),
+            signal: AbortSignal.timeout(body.deepdive ? Math.max(1, Math.min(3000, remainingMs)) : Math.max(1, Math.min(25_000, remainingMs))),
           });
           if (resp.ok) {
             const jsonResp = (await resp.json()) as any;
@@ -1226,26 +1552,54 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     if (body.deepdive) {
       const nimText = await tryNimOmniStt();
       if (nimText) {
+        req.log.info(
+          { trace_id: traceId, status: 'completed', resolved_provider: 'nvidia_nim', total_ms: Date.now() - sttStartedMs },
+          'voice transcribe finished',
+        );
         return reply.send({text:nimText,model:'gemini-4-voice-stt',provider:'nvidia_nim',model_used:'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'});
       }
+      req.log.warn(
+        { trace_id: traceId, status: 'failed', error_code: rateLimited ? 'rate_limited' : 'stt_unavailable', total_ms: Date.now() - sttStartedMs },
+        'deepdive voice transcribe failed',
+      );
       return reply.code(rateLimited ? 429 : 503).send({error:rateLimited ? 'Speech rate limit reached' : 'DeepDive transcription temporarily unavailable'});
-    } else {
+    } else if (supportsInputAudio && Date.now() < nonDeepDeadlineMs) {
       const firstOrText = await tryOpenRouterStt('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free');
       if (firstOrText) {
+        req.log.info(
+          { trace_id: traceId, status: 'completed', resolved_provider: 'openrouter', total_ms: Date.now() - sttStartedMs },
+          'voice transcribe finished',
+        );
         return reply.send({ text: firstOrText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
       }
 
-      const nimText = await tryNimOmniStt();
-      if (nimText) {
-        return reply.send({ text: nimText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
+      if (Date.now() < nonDeepDeadlineMs) {
+        const nimText = await tryNimOmniStt();
+        if (nimText) {
+          req.log.info(
+            { trace_id: traceId, status: 'completed', resolved_provider: 'nvidia_nim', total_ms: Date.now() - sttStartedMs },
+            'voice transcribe finished',
+          );
+          return reply.send({ text: nimText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
+        }
       }
     }
 
-    const fallbackOrText = await tryOpenRouterStt('google/gemini-2.5-flash');
-    if (fallbackOrText) {
-      return reply.send({ text: fallbackOrText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
+    if (supportsInputAudio && Date.now() < nonDeepDeadlineMs) {
+      const fallbackOrText = await tryOpenRouterStt('google/gemini-2.5-flash');
+      if (fallbackOrText) {
+        req.log.info(
+          { trace_id: traceId, status: 'completed', resolved_provider: 'openrouter', total_ms: Date.now() - sttStartedMs },
+          'voice transcribe finished',
+        );
+        return reply.send({ text: fallbackOrText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
+      }
     }
 
+    req.log.warn(
+      { trace_id: traceId, status: 'failed', error_code: 'stt_unavailable', total_ms: Date.now() - sttStartedMs },
+      'voice transcribe unavailable',
+    );
     return reply.code(502).send({ error: `Speech transcription unavailable: ${lastErr}` });
   });
 

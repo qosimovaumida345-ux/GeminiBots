@@ -18,17 +18,6 @@ async fn serve_runtime() -> anyhow::Result<()> {
     use std::future::IntoFuture;
     use std::time::Duration;
     gemini_bots_runtime::computer_use::ensure_dpi_aware();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "gemini_bots_runtime=info".into()),
-        )
-        .init();
-
-    let port: u16 = std::env::var("GEMINI_BOTS_RUNTIME_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(43111);
-
     let data_dir = std::env::var("GEMINI_BOTS_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -37,6 +26,12 @@ async fn serve_runtime() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| PathBuf::from(".gemini-bots-data"))
         });
     std::fs::create_dir_all(&data_dir)?;
+    init_logging(&data_dir);
+
+    let port: u16 = std::env::var("GEMINI_BOTS_RUNTIME_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(43111);
 
     let db_path = data_dir.join("studio.db");
     let db = Arc::new(Database::open_with_migrations(&db_path)?);
@@ -213,4 +208,144 @@ fn spawn_parent_pid_watchdog(shutdown_notify: Arc<tokio::sync::Notify>) {
     std::thread::spawn(move || {
         let _ = (ppid, shutdown_notify);
     });
+}
+
+fn redact_log_line(raw: &str) -> String {
+    static SECRET_PATTERNS: std::sync::LazyLock<Vec<regex::Regex>> =
+        std::sync::LazyLock::new(|| {
+            vec![
+                regex::Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}").unwrap(),
+                regex::Regex::new(r"\b(sk|gsk|ghp|gho|glpat|xoxb|xoxp|AIza)[A-Za-z0-9_\-]{12,}\b")
+                    .unwrap(),
+                regex::Regex::new(
+                    r#"(?i)("(?:api_key|token|secret|password|authorization|x-studio-proof|access_token|refresh_token|extension_token)"\s*:\s*")[^"]+""#,
+                )
+                .unwrap(),
+            ]
+        });
+    let mut out = raw.to_string();
+    for (idx, re) in SECRET_PATTERNS.iter().enumerate() {
+        out = match idx {
+            0 => re.replace_all(&out, "${1}[REDACTED]").into_owned(),
+            1 => re.replace_all(&out, "[REDACTED]").into_owned(),
+            _ => re.replace_all(&out, r#"${1}[REDACTED]""#).into_owned(),
+        };
+    }
+    out
+}
+
+#[derive(Clone)]
+struct NonBlockingRollingWriter {
+    tx: std::sync::mpsc::SyncSender<String>,
+}
+
+impl NonBlockingRollingWriter {
+    fn spawn(log_dir: PathBuf, file_name: &str, max_bytes: u64) -> Self {
+        let _ = std::fs::create_dir_all(&log_dir);
+        let active_path = log_dir.join(file_name);
+        let rotated_path = log_dir.join(format!("{file_name}.1"));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(2048);
+        std::thread::Builder::new()
+            .name("runtime-jsonl-log".into())
+            .spawn(move || {
+                use std::io::Write;
+                let open_file = |p: &PathBuf| {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(p)
+                        .ok()
+                };
+                let mut cur_size = std::fs::metadata(&active_path)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let mut file = open_file(&active_path);
+                while let Ok(line) = rx.recv() {
+                    let clean = redact_log_line(&line);
+                    let bytes = clean.as_bytes();
+                    if cur_size.saturating_add(bytes.len() as u64) > max_bytes {
+                        drop(file.take());
+                        let _ = std::fs::remove_file(&rotated_path);
+                        let _ = std::fs::rename(&active_path, &rotated_path);
+                        cur_size = 0;
+                        file = open_file(&active_path);
+                    }
+                    if let Some(ref mut f) = file {
+                        if f.write_all(bytes).is_ok() {
+                            cur_size = cur_size.saturating_add(bytes.len() as u64);
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { tx }
+    }
+}
+
+struct ChannelLogWriter {
+    tx: std::sync::mpsc::SyncSender<String>,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for ChannelLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let chunk: Vec<u8> = self.buf.drain(..=pos).collect();
+            let s = String::from_utf8_lossy(&chunk).into_owned();
+            let _ = self.tx.try_send(s);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            let mut s = String::from_utf8_lossy(&self.buf).into_owned();
+            self.buf.clear();
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            let _ = self.tx.try_send(s);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ChannelLogWriter {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let _ = self.flush();
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingRollingWriter {
+    type Writer = ChannelLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        ChannelLogWriter {
+            tx: self.tx.clone(),
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
+fn init_logging(data_dir: &std::path::Path) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("gemini_bots_runtime=info"));
+    let json_writer = NonBlockingRollingWriter::spawn(
+        data_dir.join("logs"),
+        "runtime.jsonl",
+        5 * 1024 * 1024,
+    );
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_writer(json_writer),
+        )
+        .try_init();
 }

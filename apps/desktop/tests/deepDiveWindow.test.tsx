@@ -162,4 +162,36 @@ describe('DeepDiveWindow v1.5.9 voice resilience, waveform & error visibility', 
     expect(collapsedErr).toContain('timed out');
     expect(collapsedErr).not.toContain('Listening');
   });
+
+  it('unfreezes polling on rotated backend id and resets optimistic thinking on command/voice errors', () => {
+    const src = readFileSync('src/components/DeepDiveWindow.tsx', 'utf8');
+    // Must never drop status poll responses when backend rotates r.id (error/stop/Esc).
+    expect(src).not.toContain('if (!live || tag !== epoch.current || r.id !== state.id) return;');
+    expect(src).toContain('if (r.id && r.id !== state.id)');
+    expect(src).toContain('stateIdRef.current = r.id;');
+    // Both command('start') and onSpeechCommit catch handlers must exit optimistic 'thinking'.
+    const catchResets = src.match(/phase: 'error',\s*orb_state: 'idle',\s*status_label: null,\s*reason: errReason,/g) ?? [];
+    expect(catchResets.length).toBeGreaterThanOrEqual(2);
+    // deepdive_surface forwards non-empty answer text and annotations array.
+    expect(src).toContain('text: answerText,');
+    expect(src).toContain('annotations: annotationsToSend,');
+    // After backend transitions to error/clarify, expanded bar renders note and keeps input enabled.
+    const errExpanded = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow
+          initialState={{ id: 'new-rotated-id', phase: 'error', reason: 'clarify' }}
+          initialExpanded={true}
+        />
+      </I18nProvider>,
+    );
+    expect(errExpanded).toContain('data-testid="deepdive-note"');
+    expect(errExpanded).toContain('data-reason="clarify"');
+    expect(errExpanded).not.toMatch(/data-testid="deepdive-input"[^>]*disabled=""/);
+  });
+
+  it('passes non-empty answer annotations through deepdive_surface with kind=answer', () => {
+    const src = readFileSync('src/components/DeepDiveWindow.tsx', 'utf8');
+    expect(src).toContain("kind: aiPoint ? 'label' : 'answer'");
+    expect(src).toContain('const answerText = sanitizeDeepDiveDisplayText(state.answer || state.annotation?.text || \'\');');
+  });
 });

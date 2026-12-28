@@ -27,6 +27,7 @@ import type {
   RuntimeApiClient,
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
+import { TraceExplorerPanel } from './TraceExplorerPanel';
 import { useI18n } from '../lib/i18n';
 
 export interface AnalyticsViewProps {
@@ -709,7 +710,38 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               {errorRatePct.toFixed(1)}%
             </strong>
           </div>
+          {(data?.p50_ttft_ms != null || data?.p95_ttft_ms != null) && (
+            <div className="analytics-kpi-card" data-testid="analytics-ttft-card">
+              <span className="analytics-kpi-label">
+                <Clock size={13} /> TTFT (p50 / p95)
+              </span>
+              <strong className="analytics-kpi-value num-tabular">
+                {formatDurationMs(safeNum(data?.p50_ttft_ms))} / {formatDurationMs(safeNum(data?.p95_ttft_ms))}
+              </strong>
+            </div>
+          )}
+          {(data?.avg_llm_ms != null || data?.avg_tool_ms != null) && (
+            <div className="analytics-kpi-card" data-testid="analytics-llm-tool-card">
+              <span className="analytics-kpi-label">
+                <Wrench size={13} /> Avg LLM / Tool
+              </span>
+              <strong className="analytics-kpi-value num-tabular">
+                {formatDurationMs(safeNum(data?.avg_llm_ms))} / {formatDurationMs(safeNum(data?.avg_tool_ms))}
+              </strong>
+            </div>
+          )}
         </div>
+
+        {data?.error_breakdown && Object.keys(data.error_breakdown).length > 0 && (
+          <div className="panel-card" data-testid="analytics-error-breakdown" style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+            <strong style={{ fontSize: 12.5, marginRight: 4 }}>Error breakdown:</strong>
+            {Object.entries(data.error_breakdown).map(([code, count]) => (
+              <span key={code} className="badge danger num-tabular">
+                {code}: {count}
+              </span>
+            ))}
+          </div>
+        )}
 
         <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -826,6 +858,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             )}
           </div>
         </div>
+
+        <TraceExplorerPanel client={client} compact />
           </>
         )}
       </div>

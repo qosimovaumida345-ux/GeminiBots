@@ -1,5 +1,12 @@
-import { ComposerInput } from './components/ComposerInput';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ChatComposer, type ChatComposerHandle, type ChatComposerPaletteItem } from './components/ChatComposer';
+import {
+  applyThemeToDocument,
+  persistTheme,
+  readStoredTheme,
+  subscribeThemeChanges,
+  type StudioThemePref,
+} from './lib/theme';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -703,7 +710,7 @@ const RosterRow = React.memo(function RosterRow({ id, name, role, shape, finish,
   return <div className="bot-roster-row">
     <button type="button" className={`bot-roster-item ${selected ? 'active' : ''}`}
       style={{flex:1,minWidth:0}} title={`${name} (${role})`} onClick={() => choose(id)}>
-      <GeminiBot3D shape={shape} finish={normalizeBotFinish(finish)} mood={mood} animateSmall={selected} size={26}/>
+      <GeminiBot3D shape={shape} finish={normalizeBotFinish(finish)} mood={mood} animateSmall={false} size={26}/>
       {expanded && <><span style={{flex:1,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{name}</span>
       {selected && <span className="bot-dot"/>}</>}
     </button>
@@ -728,7 +735,8 @@ export function App() {
   const [fontMode, setFontMode] = useState<'sans' | 'serif' | 'mono'>('sans');
   const [fontSize, setFontSize] = useState<string>('14px');
   const [reducedMotion, setReducedMotion] = useState(false);
-  const [winter, setWinter] = useState(() => typeof localStorage === 'undefined' || localStorage.getItem('minis.winter') !== 'off');
+  const [themePref, setThemePref] = useState<StudioThemePref>(() => readStoredTheme());
+  const [winter, setWinter] = useState(() => typeof localStorage !== 'undefined' && localStorage.getItem('minis.winter') === 'on');
   const policyTail = useRef(Promise.resolve());
   const policySequence = useRef(0);
   type PolicyEdit = { execution_mode?: ExecutionMode; permission_profile?: PermissionProfile };
@@ -925,6 +933,7 @@ export function App() {
   const [commandPaletteQuery, setCommandPaletteQuery] = useState('');
   const [commandPaletteIdx, setCommandPaletteIdx] = useState(0);
   const commandPaletteInputRef = useRef<HTMLInputElement | null>(null);
+  const lastFocusedBeforeModalRef = useRef<HTMLElement | null>(null);
   const [requestedCodeTab, setRequestedCodeTab] = useState<'code' | 'diff' | 'preview' | 'tools' | null>(null);
   const [requestedToolsTab, setRequestedToolsTab] = useState<WorkbenchTabId | null>(null);
   const [codeTabNonce, setCodeTabNonce] = useState(0);
@@ -977,7 +986,7 @@ export function App() {
     { id: string; name: string; description: string; source_scope: string; active_winner: boolean }[]
   >([]);
   const [paletteIndex, setPaletteIndex] = useState(0);
-  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerInputRef = useRef<ChatComposerHandle | null>(null);
   const newChatInFlightRef = useRef(false);
 
   const [voiceModel, setVoiceModel] = useState('heygen/heygen-voice-1-turbo');
@@ -1435,7 +1444,9 @@ export function App() {
   const currentDraft = draftByConv[activeConvId] ?? '';
   const setCurrentDraft = (val: string) => {
     const cid = activeConvIdRef.current;
+    drafts.current[cid] = val;
     setDraftByConv((prev) => ({ ...prev, [cid]: val }));
+    composerInputRef.current?.setDraft(val);
   };
 
   const refreshConversations = async (apiClient = clientRef.current) => {
@@ -1585,17 +1596,25 @@ export function App() {
 
   const bootStudio = async () => {
     const conn = await detectRuntimeConnection();
+    const api = new RuntimeApiClient(conn);
+    // Expose client immediately so non-chat views (Settings, Models, Minis, Skills, etc.)
+    // never render blank while the local runtime /healthz poll is still retrying or offline.
+    clientRef.current = api;
+    setClient(api);
+    let healthy = false;
     for (let i = 0; i < 30; i++) {
       try {
         const h = await fetch(`${conn.baseUrl}/healthz`);
-        if (h.ok) break;
+        if (h.ok) {
+          healthy = true;
+          break;
+        }
       } catch {}
       await new Promise((r) => setTimeout(r, 150));
     }
-    const api = new RuntimeApiClient(conn);
-    clientRef.current = api;
-    setClient(api);
-    await loadInitialData(api);
+    if (healthy) {
+      await loadInitialData(api);
+    }
   };
 
   const loadInitialData = async (api: RuntimeApiClient, syncActiveBotEffort = false) => {
@@ -1802,7 +1821,7 @@ export function App() {
                 setEventsForConv(cid, snap.events.slice(-250));
               }
               if (snap.accumulated_text || snap.accumulated_reasoning || activeCompleted) {
-                const sMsgId = streamMsgIdByRunRef.current.get(activeId) || `a_stream_${activeId}`;
+                const sMsgId = streamMsgIdByRunRef.current.get(activeId) || `a_stream_${cid}_${activeId}`;
                 setMessagesForConv(cid, (prev) =>
                   prev.map((m) =>
                     m.id === sMsgId
@@ -1963,7 +1982,7 @@ export function App() {
           if (sseRunIdByConvRef.current.get(activeConvId) === activeCloudLink.local_run_id) return;
           const streamMsgId =
             streamMsgIdByRunRef.current.get(activeCloudLink.local_run_id) ||
-            `a_stream_${activeCloudLink.local_run_id}`;
+            `a_stream_${activeConvId}_${activeCloudLink.local_run_id}`;
           if (Array.isArray(snap?.events) && snap.events.length > 0) {
             setEventsForConv(activeConvId, snap.events.slice(-250));
           }
@@ -2097,12 +2116,21 @@ export function App() {
 
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.defaultPrevented) return;
       if (e.key === 'Escape') {
+        const hadOverlay =
+          windowSnapOpen || showContextModal || Boolean(confirmDeleteConv) || showOnboarding || commandPaletteOpen;
         setWindowSnapOpen(false);
         setShowContextModal(false);
         setConfirmDeleteConv(null);
         setShowOnboarding(false);
         setCommandPaletteOpen(false);
+        if (hadOverlay) {
+          window.setTimeout(() => {
+            lastFocusedBeforeModalRef.current?.focus();
+            lastFocusedBeforeModalRef.current = null;
+          }, 0);
+        }
       } else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setSidebarOpen((prev) => !prev);
@@ -2111,8 +2139,16 @@ export function App() {
         setCommandPaletteOpen((prev) => {
           const next = !prev;
           if (next) {
+            if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+              lastFocusedBeforeModalRef.current = document.activeElement;
+            }
             setCommandPaletteQuery('');
             setCommandPaletteIdx(0);
+          } else {
+            window.setTimeout(() => {
+              lastFocusedBeforeModalRef.current?.focus();
+              lastFocusedBeforeModalRef.current = null;
+            }, 0);
           }
           return next;
         });
@@ -2120,7 +2156,7 @@ export function App() {
     };
     window.addEventListener('keydown', onGlobalKey);
     return () => window.removeEventListener('keydown', onGlobalKey);
-  }, []);
+  }, [windowSnapOpen, showContextModal, confirmDeleteConv, showOnboarding, commandPaletteOpen]);
 
   useEffect(() => {
     if (commandPaletteOpen) {
@@ -2491,7 +2527,10 @@ export function App() {
   }, [client]);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', 'dark');
+    applyThemeToDocument(readStoredTheme());
+    const unsubTheme = subscribeThemeChanges((pref) => {
+      setThemePref(pref);
+    });
     bootStudio().catch((e) => setRunStatusText(`Runtime connection error: ${e.message}`));
     getPetWindowVisible().then(setPetVisible).catch(() => {});
     let unlistenPet: (() => void) | null = null;
@@ -2583,6 +2622,7 @@ export function App() {
     }
     return () => {
       unmounted = true;
+      unsubTheme();
       sseUnsubsByConvRef.current.forEach((fn) => fn());
       sseUnsubsByConvRef.current.clear();
       sseRunIdByConvRef.current.clear();
@@ -2600,13 +2640,13 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', 'dark');
+    applyThemeToDocument(themePref);
     document.documentElement.setAttribute('data-winter-theme', String(winter));
     document.documentElement.setAttribute('data-font', fontMode);
     document.documentElement.setAttribute('data-reduced-motion', String(reducedMotion));
     localStorage.setItem('minis.reducedMotion',String(reducedMotion));
     document.documentElement.style.setProperty('--prose-size', fontSize);
-  }, [fontMode, fontSize, reducedMotion, winter]);
+  }, [themePref, fontMode, fontSize, reducedMotion, winter]);
 
   const scrollTimer = useRef<number | undefined>(undefined);
   const finishScroll = () => {
@@ -2659,7 +2699,15 @@ export function App() {
     setShowJumpToBottom(false);
     const el = messagesScrollRef.current;
     const key = (e: KeyboardEvent) => {
-      if (!e.isComposing && ['PageUp','PageDown','Home','End','ArrowUp','ArrowDown'].includes(e.key)) releaseScroll();
+      if (e.isComposing || e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
+      ) {
+        return;
+      }
+      if (['PageUp','PageDown','Home','End','ArrowUp','ArrowDown'].includes(e.key)) releaseScroll();
     };
     el?.addEventListener('pointerdown', releaseScroll);
     el?.addEventListener('scrollend', finishScroll);
@@ -2766,35 +2814,45 @@ export function App() {
   }, [client, workspaceRoot, rulesRefreshNonce, codeRefreshNonce]);
 
   useEffect(() => {
-    if (!client) return;
-    const convText = messages.map((m) => m.content).join('\n');
-    const attText = attachments
-      .map((a) => (a.kind === 'image' ? `[Image: ${a.name}]` : a.content.slice(0, 6000)))
-      .join('\n');
-    const skillsPlaceholderLen = Math.max(
-      activeLoadedSkillsBytes,
-      activeLoadedSkills.length * 160,
-    );
-    client
-      .req<{ breakdown: ContextBreakdown }>('/api/context/breakdown', {
-        method: 'POST',
-        body: JSON.stringify({
-          model_id: selectedModelId,
-          context_limit: activeModelMeta?.context_length ?? 1048576,
-          reserved_output_tokens: 8000,
-          system_prompt: `${globalSystemPrompt}\n${workspaceSystemPrompt}`,
-          workspace_root: workspaceRoot || undefined,
-          rules_text: workspaceRulesLoaded ? workspaceRulesText : undefined,
-          conversation_text: convText,
-          skill_metadata_text: 'x'.repeat(skillsPlaceholderLen),
-          tool_schemas_text: '20 agent tools',
-          attachments_text: attText,
-          tool_results_text: '',
-        }),
-      })
-      .then((r) => setContextBreakdown(r.breakdown))
-      .catch(() => {});
-  }, [client, messages, attachments, selectedModelId, activeModelMeta, globalSystemPrompt, workspaceSystemPrompt, workspaceRoot, workspaceRulesText, workspaceRulesLoaded, activeLoadedSkills, activeLoadedSkillsBytes]);
+    if (!client || Boolean(activeRunId)) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      const convText = messages.map((m) => m.content).join('\n');
+      const attText = attachments
+        .map((a) => (a.kind === 'image' ? `[Image: ${a.name}]` : a.content.slice(0, 6000)))
+        .join('\n');
+      const skillsPlaceholderLen = Math.max(
+        activeLoadedSkillsBytes,
+        activeLoadedSkills.length * 160,
+      );
+      client
+        .req<{ breakdown: ContextBreakdown }>('/api/context/breakdown', {
+          method: 'POST',
+          signal: controller.signal,
+          body: JSON.stringify({
+            model_id: selectedModelId,
+            context_limit: activeModelMeta?.context_length ?? 1048576,
+            reserved_output_tokens: 8000,
+            system_prompt: `${globalSystemPrompt}\n${workspaceSystemPrompt}`,
+            workspace_root: workspaceRoot || undefined,
+            rules_text: workspaceRulesLoaded ? workspaceRulesText : undefined,
+            conversation_text: convText,
+            skill_metadata_text: 'x'.repeat(skillsPlaceholderLen),
+            tool_schemas_text: '20 agent tools',
+            attachments_text: attText,
+            tool_results_text: '',
+          }),
+        })
+        .then((r) => {
+          if (!controller.signal.aborted) setContextBreakdown(r.breakdown);
+        })
+        .catch(() => {});
+    }, 1000);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [client, activeRunId, messages, attachments, selectedModelId, activeModelMeta, globalSystemPrompt, workspaceSystemPrompt, workspaceRoot, workspaceRulesText, workspaceRulesLoaded, activeLoadedSkills, activeLoadedSkillsBytes]);
 
   const syncConvMeta = async (
     api: RuntimeApiClient,
@@ -3444,6 +3502,17 @@ export function App() {
           ...cur,
           state: 'running',
           text: String(ev.summary || cur.text || 'Working in Cloud...'),
+        }));
+      } else if (ev.kind === 'model_switched') {
+        const effModel = String(ev.payload?.effective_model || ev.payload?.to_model || '').trim();
+        const reqModel = String(ev.payload?.requested_model || '').trim();
+        const reason = String(ev.payload?.reason || 'vision fallback').trim();
+        const notice = effModel
+          ? `Model switched${reqModel ? ` from ${reqModel}` : ''} to ${effModel} (${reason})`
+          : String(ev.summary || 'Model switched for this turn');
+        setRunStatusForConv(targetConvId, (cur) => ({
+          ...cur,
+          text: notice,
         }));
       } else if (ev.kind === 'run_resumed') {
         setRunStatusForConv(targetConvId, (cur) => ({
@@ -4777,6 +4846,7 @@ export function App() {
             user_prompt: promptText,
             attachments: sentAtts,
             async_mode: true,
+            idempotency_key: `idem_${sendingConvId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
             temperature: pref?.temperature ?? null,
             max_tokens: pref?.max_tokens ?? getDefaultMaxOutputForModel(selectedModelId, activeModelMeta),
             reasoning_effort:
@@ -4822,6 +4892,10 @@ export function App() {
             const filtered = prev.filter((c) => c.id !== sendingConvId && c.id !== resolvedConvId);
             return [res.conversation, ...filtered];
           });
+        }
+        // Attach stream immediately before awaiting conversation list refresh so early deltas never drop.
+        if (!res.queued && String(res.status || '').toLowerCase() !== 'queued' && res.run_id) {
+          attachRunStream(client, res.run_id, resolvedConvId, streamMsgId, 0, wsRootSnapshot, 0);
         }
         await refreshConversations(client);
 
@@ -4871,7 +4945,7 @@ export function App() {
                 client,
                 activeServerRun.id,
                 resolvedConvId,
-                `a_stream_${activeServerRun.id}`,
+                `a_stream_${resolvedConvId}_${activeServerRun.id}`,
                 0,
                 wsRootSnapshot,
                 0,
@@ -4926,7 +5000,9 @@ export function App() {
 
         setActiveRunIdForConv(resolvedConvId, res.run_id);
         setLastRunIdForConv(resolvedConvId, res.run_id);
-        attachRunStream(client, res.run_id, resolvedConvId, streamMsgId, 0, wsRootSnapshot, 0);
+        if (!sseRunIdByConvRef.current.has(resolvedConvId) || sseRunIdByConvRef.current.get(resolvedConvId) !== res.run_id) {
+          attachRunStream(client, res.run_id, resolvedConvId, streamMsgId, 0, wsRootSnapshot, 0);
+        }
 
         if (convSelectionSeqRef.current !== sendSeq || activeConvIdRef.current !== resolvedConvId) {
           backgroundRunsRef.current.set(resolvedConvId, {
@@ -5470,7 +5546,7 @@ export function App() {
         });
         const streamMsgId = reuseTrailingAssistant
           ? lastLoadedMsg!.id
-          : `a_stream_${runningRun.id}`;
+          : `a_stream_${c.id}_${runningRun.id}`;
         const effectiveBotId = runningRun.bot_id || selectedBotId;
         const isDirectRun = effectiveBotId === 'direct_model';
         const activeBotObj = isDirectRun
@@ -5907,6 +5983,8 @@ export function App() {
 
   const handleContextTrim = async () => {
     if (!client || trimBusy) return;
+    const targetConvId = activeConvId;
+    const targetMessages = messages;
     setTrimBusy(true);
     try {
       const res = await client.req<{
@@ -5929,8 +6007,8 @@ export function App() {
       }>('/api/context/compact', {
         method: 'POST',
         body: JSON.stringify({
-          conversation_id: activeConvId,
-          turns: messages.map((m) => ({
+          conversation_id: targetConvId,
+          turns: targetMessages.map((m) => ({
             id: m.id,
             role: m.role,
             content: m.content,
@@ -5954,10 +6032,10 @@ export function App() {
       const summaryText =
         res.compaction?.summary_markdown ||
         res.compaction?.summary ||
-        (checkpointLines.length > 0 ? checkpointLines.join('\n') : `Compacted ${messages.length} turns cleanly.`);
-      if (messages.length > 3) {
-        const tail = messages.slice(-2);
-        setMessages([
+        (checkpointLines.length > 0 ? checkpointLines.join('\n') : `Compacted ${targetMessages.length} turns cleanly.`);
+      if (targetMessages.length > 3) {
+        const tail = targetMessages.slice(-2);
+        setMessagesForConv(targetConvId, () => [
           {
             id: `compact_${Date.now()}`,
             role: 'assistant',
@@ -5968,17 +6046,20 @@ export function App() {
           ...tail,
         ]);
       }
-      setRunStatusState('idle');
-      const tb = res.compaction?.tokens_before;
-      const ta = res.compaction?.tokens_after;
-      setRunStatusText(
-        tb !== undefined && ta !== undefined
-          ? `Context compacted cleanly (${tb} -> ${ta} tok)`
-          : 'Context compacted cleanly',
-      );
+      setRunStatusForConv(targetConvId, (cur) => ({
+        ...cur,
+        state: 'idle',
+        text:
+          res.compaction?.tokens_before !== undefined && res.compaction?.tokens_after !== undefined
+            ? `Context compacted cleanly (${res.compaction.tokens_before} -> ${res.compaction.tokens_after} tok)`
+            : 'Context compacted cleanly',
+      }));
     } catch (err: any) {
-      setRunStatusState('error');
-      setRunStatusText(`Context trim error: ${err?.message || 'Failed'}`);
+      setRunStatusForConv(targetConvId, (cur) => ({
+        ...cur,
+        state: 'error',
+        text: `Context trim error: ${err?.message || 'Failed'}`,
+      }));
     } finally {
       setTrimBusy(false);
     }
@@ -6463,6 +6544,129 @@ export function App() {
     });
   }, [currentDraft, installedSkills, bots, workspaceTree, workspacePrompts]);
 
+  const computeComposerPalette = useCallback(
+    (draft: string) => {
+      const slashRes = buildSlashPaletteItems({
+        draft,
+        workspacePrompts,
+      });
+      if (slashRes) return slashRes;
+      return buildMentionPaletteItems({
+        draft,
+        bots,
+        installedSkills,
+        workspaceTree,
+      });
+    },
+    [bots, installedSkills, workspaceTree, workspacePrompts],
+  );
+
+  const handleSelectComposerPaletteItem = useCallback(
+    (item: ChatComposerPaletteItem, token: string, draftNow: string) => {
+      const suffixStrip = (d: string, tk: string) =>
+        tk && d.endsWith(tk) ? d.slice(0, d.length - tk.length) : d;
+      if (item.kind === 'slash') {
+        const cleaned = suffixStrip(draftNow, token).trimStart();
+        if (item.label === '/plan') {
+          handleChangeExecutionMode('plan_only');
+          setRunStatusText('Plan Mode active — describe what to plan');
+          return cleaned;
+        }
+        if (item.label === '/goal') {
+          setGoalMode(true);
+          handleChangeExecutionMode('execute');
+          setRunStatusText('Goal Mode active — autonomous checklist & verification');
+          return cleaned;
+        }
+        if (item.label === '/boost') {
+          setBoostMode(true);
+          handleChangeExecutionMode('execute');
+          setRunStatusText('Boost Mode active — deep reasoning & verification');
+          return cleaned;
+        }
+        if (item.label === '/teamwork') {
+          setTeamworkMode(true);
+          handleChangeExecutionMode('execute');
+          setRunStatusText('Teamwork Mode active — Studio bots collaborate & report');
+          return cleaned;
+        }
+        if (item.label === '/swarm') {
+          setSwarmMode(true);
+          handleChangeExecutionMode('execute');
+          setRunStatusText('Swarm Mode active — parallel worker lanes');
+          return cleaned;
+        }
+        if (item.label === '/verify') {
+          setAutoVerify(true);
+          setRunStatusText('Auto-Verify active — Playwright/test self-verification enabled');
+          return cleaned;
+        }
+        if (item.label === '/council') {
+          setCouncilMode(true);
+          handleChangeExecutionMode('execute');
+          setRunStatusText('Council Mode active — peer bot debate & final verdict');
+          return cleaned;
+        }
+        if (item.label === '/nightshift') {
+          setNightshiftMode(true);
+          handleChangeExecutionMode('execute');
+          setRunStatusText('Nightshift Mode active — unattended verification sweep');
+          return cleaned;
+        }
+        if (item.label === '/browser' || item.label === '/computer') {
+          void handleOpenSkydiveApp(cleaned);
+          return '';
+        }
+        if (item.label === '/learn') {
+          setRunStatusText('Enter a persistent rule after /learn to save to Memory Brain');
+          return '/learn ';
+        }
+        if (item.label === '/execute') {
+          handleChangeExecutionMode('execute');
+          return cleaned;
+        }
+        if (item.label === '/full') {
+          handleChangePermissionProfile('full_access');
+          return cleaned;
+        }
+        if (item.label === '/auto') {
+          handleChangePermissionProfile('auto_approve');
+          return cleaned;
+        }
+        if (item.label === '/ask') {
+          handleChangePermissionProfile('ask_every_time');
+          return cleaned;
+        }
+        if (item.label === '/cloud') {
+          setCloudMode(true);
+          handleChangeExecutionMode('execute');
+          setRunStatusText('Cloud Mode active — combines cleanly with Goal, Boost, Teamwork, Swarm & Council');
+          return cleaned;
+        }
+        if (item.label === '/image') {
+          setImageMode(true);
+          handleChangeExecutionMode('execute');
+          setRunStatusText('Image Mode active — describe the image you want to create');
+          return cleaned;
+        }
+        const matchedPrompt = workspacePrompts.find((p) => `/${p.slug}` === item.label);
+        if (matchedPrompt?.argument_hint) {
+          setRunStatusText(`${item.label} ${matchedPrompt.argument_hint}`);
+        }
+        return `${suffixStrip(draftNow, token)}${item.label} `;
+      }
+      if (item.kind === 'context' && item.label === '@file') {
+        return `${suffixStrip(draftNow, token)}@file `;
+      }
+      return `${suffixStrip(draftNow, token)}${item.label} `;
+    },
+    [workspacePrompts],
+  );
+
+  const handleComposerSubmit = useCallback((draftNow: string) => {
+    void handleSendRef.current(undefined, draftNow);
+  }, []);
+
   const botNamesList = useMemo(() => bots.map((b) => b.name), [bots]);
 
   useEffect(() => {
@@ -6560,6 +6764,7 @@ export function App() {
   };
 
   const globalCommandItems = useMemo(() => {
+    if (!commandPaletteOpen) return [];
     const items: {
       id: string;
       group: string;
@@ -6642,7 +6847,7 @@ export function App() {
         id: 'action:check-updates',
         group: 'Workspace Actions',
         label: 'Check for App Updates',
-        desc: `Current version v${APP_VERSION}`,
+        desc: `Current version v${updateInfo?.latest_version || updateInfo?.current_version || APP_VERSION}`,
         keywords: 'update upgrade version release',
         action: () => {
           if (client) void runUpdateCheck(client);
@@ -6749,6 +6954,8 @@ export function App() {
 
     return items;
   }, [
+    commandPaletteOpen,
+    updateInfo,
     bots,
     models,
     gemini4Models,
@@ -6917,7 +7124,7 @@ export function App() {
                 closeSidebarOnMobile();
               }}
             >
-              <GeminiBot3D shape="spark" finish="gemini_spark" mood="idle" size={26} animateSmall={selectedBotId === 'direct_model'} />
+              <GeminiBot3D shape="spark" finish="gemini_spark" mood="idle" size={26} animateSmall={false} />
               {sidebarOpen && (
                 <>
                   <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -8360,24 +8567,6 @@ export function App() {
                         </div>
                       )}
 
-                      {paletteState.items.length > 0 && (
-                        <div className="slash-menu" role="listbox" data-testid="slash-command-menu">
-                          {paletteState.items.map((item, idx) => (
-                            <button
-                              key={item.key}
-                              type="button"
-                              role="option"
-                              aria-selected={idx === paletteIndex}
-                              className={`slash-menu-item ${idx === paletteIndex ? 'active' : ''}`}
-                              onClick={() => applyPaletteSelection(item)}
-                            >
-                              <strong>{item.label}</strong>
-                              <span className="slash-menu-desc">{item.subtitle}</span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
                       <div className="composer-mode-switches" data-testid="composer-mode-switches" role="group" aria-label="Execution Mode Switches">
                         <div className="composer-chat-task-toggle" data-testid="composer-chat-task-toggle" role="group" aria-label="Chat or Task Mode">
                           <button
@@ -8480,49 +8669,19 @@ export function App() {
                         </button>
                       </div>
 
-                      <ComposerInput key={activeConvId} ref={composerInputRef}
-                        data-testid="composer-input"
+                      <ChatComposer
+                        key={activeConvId}
+                        ref={composerInputRef}
+                        convId={activeConvId}
+                        initialDraft={currentDraft}
+                        draftStoreRef={drafts}
                         className="composer-textarea"
                         placeholder={goalMode ? t('composer.taskPlaceholder') : t('composer.placeholder')}
-                        value={currentDraft}
-                    onChange={(e) => {
-                      const value = e.target.value;
-                      const old = drafts.current[activeConvId] || '';
-                      drafts.current[activeConvId] = value;
-                      if (!!old.trim() !== !!value.trim() || /(^|\s)[@/]/.test(old) || /(^|\s)[@/]/.test(value)) refreshDraft();
-                    }}
+                        computePalette={computeComposerPalette}
+                        onSelectPaletteItem={handleSelectComposerPaletteItem}
+                        onDraftPresenceChange={refreshDraft}
+                        onSubmitDraft={handleComposerSubmit}
                         onPaste={handleComposerPaste}
-                        onCompositionStart={() => setIsComposingIme(true)}
-                        onCompositionEnd={() => setIsComposingIme(false)}
-                        onKeyDown={(e) => {
-                      if (isComposingIme || e.nativeEvent.isComposing || e.keyCode === 229) return;
-                      if (paletteState.items.length > 0) {
-                            if (e.key === 'ArrowDown') {
-                              e.preventDefault();
-                              setPaletteIndex((prev) => (prev + 1) % paletteState.items.length);
-                              return;
-                            }
-                            if (e.key === 'ArrowUp') {
-                              e.preventDefault();
-                              setPaletteIndex((prev) => (prev - 1 + paletteState.items.length) % paletteState.items.length);
-                              return;
-                            }
-                            if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !isComposingIme)) {
-                              e.preventDefault();
-                              applyPaletteSelection(paletteState.items[paletteIndex] || paletteState.items[0]);
-                              return;
-                            }
-                            if (e.key === 'Escape') {
-                              e.preventDefault();
-                              setCurrentDraft(currentDraft.slice(0, currentDraft.length - paletteState.token.length));
-                              return;
-                            }
-                          }
-                          if (e.key === 'Enter' && !e.shiftKey && !isComposingIme) {
-                            e.preventDefault();
-                            handleSend();
-                          }
-                        }}
                       />
 
                       <div className="composer-footer">
@@ -8856,11 +9015,23 @@ export function App() {
                       messages={messages}
                       scrollContainerRef={messagesScrollRef}
                       reducedMotion={reducedMotion}
+                      isStreaming={Boolean(activeRunId)}
                     />
                   )}
                 </div>
               </>
             )}
+
+        {view !== 'chat' && !client && (
+          <div className="view-scroll" data-testid="view-connecting-fallback">
+            <div className="view-container">
+              <div className="panel-card" style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13.5 }}>
+                <RefreshCw size={15} className="studio-spin" />
+                <span>Connecting to local runtime…</span>
+              </div>
+            </div>
+          </div>
+        )}
 
         {view === 'models' && client && (
           <ModelsStudioView
@@ -8959,8 +9130,13 @@ export function App() {
             workspaceSystemPrompt={workspaceSystemPrompt}
             fontMode={fontMode}
             fontSize={fontSize}
-                reducedMotion={reducedMotion}
-                winter={winter}
+            reducedMotion={reducedMotion}
+            themePref={themePref}
+            onChangeTheme={(next) => {
+              persistTheme(next);
+              setThemePref(next);
+            }}
+            winter={winter}
                 onWinter={enabled => { localStorage.setItem('minis.winter', enabled ? 'on' : 'off'); setWinter(enabled); }}
             googleAuthStatus={googleAuthStatus}
             cloudAccount={cloudAccount}
@@ -9279,6 +9455,7 @@ export function App() {
         <div
           className="modal-backdrop"
           role="dialog"
+          aria-modal="true"
           aria-label="Capture Open Desktop Window"
           onClick={(e) => {
             if (e.target === e.currentTarget) setWindowSnapOpen(false);
@@ -9585,6 +9762,7 @@ export function App() {
         <div
           className="modal-backdrop command-palette-backdrop"
           role="dialog"
+          aria-modal="true"
           aria-label="Command Palette"
           data-testid="global-command-palette"
           onClick={(e) => {
@@ -9606,9 +9784,14 @@ export function App() {
                   setCommandPaletteIdx(0);
                 }}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.defaultPrevented) return;
                   if (e.key === 'Escape') {
                     e.preventDefault();
                     setCommandPaletteOpen(false);
+                    window.setTimeout(() => {
+                      lastFocusedBeforeModalRef.current?.focus();
+                      lastFocusedBeforeModalRef.current = null;
+                    }, 0);
                     return;
                   }
                   if (filteredCommandItems.length === 0) return;

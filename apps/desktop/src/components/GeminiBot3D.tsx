@@ -195,7 +195,7 @@ export const BOT_SHAPES: { id: BotShape; label: string; path: string }[] = [
   },
   {
     id: 'star',
-    label: 'Spark',
+    label: 'Star',
     path: 'M60 13 C68 33 78 44 103 56 C78 68 68 79 60 99 C52 79 42 68 17 56 C42 44 52 33 60 13 Z',
   },
   {

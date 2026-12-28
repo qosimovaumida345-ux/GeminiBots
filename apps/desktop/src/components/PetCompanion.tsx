@@ -1,5 +1,5 @@
 import { useCharacter, characterSize, readCharacter } from './CharacterStudio';
-import { useCompanionSurface } from './companionSurface';
+import { useCompanionSurface, computeSeatMetrics } from './companionSurface';
 import { stopActiveAudio } from '../lib/voiceRecorder';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { listen as tauriListen } from '@tauri-apps/api/event';
@@ -27,6 +27,7 @@ import {
   PetStatusInfo,
   RuntimeApiClient,
   detectRuntimeConnection,
+  getPetWindowVisible,
   isTauriEnvironment,
   openMainWindowFromPet,
   setPetWindowVisible,
@@ -105,15 +106,20 @@ function getPetStatusLabel(mood: BotMood, celebrating: boolean, computerActive?:
   }
 }
 
-async function startPetWindowDrag(auto: boolean) {
-  if (!isTauriEnvironment()) return;
-  if (auto) {
-    await invoke('drag_pet_window');
-    return;
-  }
-  const { getCurrentWindow } = await import('@tauri-apps/api/window');
-  await getCurrentWindow().startDragging();
-  await invoke('finish_pet_drag');
+type PetDragResult = { snapped?: boolean; walk?: number | null; x?: number; y?: number };
+
+async function startPetWindowDrag(
+  auto: boolean,
+  snapAnchor = 0,
+  snapHeadroom = 0,
+): Promise<PetDragResult | null> {
+  if (!isTauriEnvironment()) return null;
+  // Both AUTO and Spark use the borderless native drag command (never startDragging/HTCAPTION).
+  return await invoke<PetDragResult>('drag_pet_window', {
+    snapEnabled: auto,
+    snapAnchor: auto ? snapAnchor : 0,
+    snapHeadroom: auto ? snapHeadroom : 0,
+  });
 }
 
 function redactClipboardFallback(raw: string): string {
@@ -195,12 +201,40 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     channel.postMessage('query');
     return () => { window.clearTimeout(expires); channel.close(); };
   }, []);
-  const [dragging,setDragging] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  // Start hidden in Tauri to match .visible(false) so hidden pet has zero GLB/WebGL/poll/IPC drain.
+  const [petVisible, setPetVisible] = useState<boolean>(() => !isTauriEnvironment());
+  const [hasBeenShown, setHasBeenShown] = useState<boolean>(() => !isTauriEnvironment());
   useEffect(() => {
-    if (!isTauriEnvironment() || dragging) return;
-    const timer=window.setTimeout(()=>void invoke('resize_pet_window',{size:config.size,auto}).catch(()=>undefined),90);
-    return ()=>window.clearTimeout(timer);
-  }, [config.size,auto,dragging]);
+    if (!isTauriEnvironment()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void tauriListen<{ visible?: boolean }>('pet-visibility-changed', ({ payload }) => {
+      if (disposed || typeof payload?.visible !== 'boolean') return;
+      setPetVisible(payload.visible);
+      if (payload.visible) setHasBeenShown(true);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    }).catch(() => undefined);
+    void getPetWindowVisible().then((vis) => {
+      if (disposed) return;
+      setPetVisible(vis);
+      if (vis) setHasBeenShown(true);
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+  useEffect(() => {
+    if (!isTauriEnvironment() || !petVisible || dragging) return;
+    const timer = window.setTimeout(
+      () => void invoke('resize_pet_window', { size: config.size, auto }).catch(() => undefined),
+      90,
+    );
+    return () => window.clearTimeout(timer);
+  }, [config.size, auto, dragging, petVisible]);
   const [speaking,setSpeaking] = useState(false);
   const [viseme,setViseme] = useState('');
   const mouthLevel = useRef<number | null>(null);
@@ -343,6 +377,15 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
 
   const dragTiltWrapRef = useRef<HTMLDivElement | null>(null);
   const lastDownAtRef = useRef<number>(0);
+  const pendingDragRef = useRef<{
+    active: boolean;
+    started: boolean;
+    startX: number;
+    startY: number;
+  }>({ active: false, started: false, startX: 0, startY: 0 });
+  const seatRatio = config.seat === 'crossed' ? 0.846 : 0.758;
+  const seatRatioRef = useRef(seatRatio);
+  seatRatioRef.current = seatRatio;
   const dragPhysRef = useRef({
     dragging: false,
     lastX: 0,
@@ -358,12 +401,14 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   }, []);
 
   useEffect(() => {
+    if (!petVisible) return;
     let active = true;
     let timer: number | undefined;
 
     const poll = async () => {
+      if (!active) return;
       if (document.hidden) {
-        if (active) timer = window.setTimeout(poll, 2000);
+        timer = window.setTimeout(poll, 2000);
         return;
       }
       try {
@@ -385,9 +430,12 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     return () => {
       active = false;
       if (timer) window.clearTimeout(timer);
-      if (celebrateTimerRef.current) window.clearTimeout(celebrateTimerRef.current);
-      if (settleHappyTimerRef.current) window.clearTimeout(settleHappyTimerRef.current);
     };
+  }, [petVisible]);
+
+  useEffect(() => () => {
+    if (celebrateTimerRef.current) window.clearTimeout(celebrateTimerRef.current);
+    if (settleHappyTimerRef.current) window.clearTimeout(settleHappyTimerRef.current);
   }, []);
 
   // Track reduced motion preference for drag inertia tilt
@@ -478,8 +526,63 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     dp.rafId = requestAnimationFrame(step);
   }, []);
 
+  const autoRef = useRef(auto);
+  autoRef.current = auto;
+  const saveConfigRef = useRef(saveConfig);
+  saveConfigRef.current = saveConfig;
+  const configPosRef = useRef(config.position);
+  configPosRef.current = config.position;
+
+  const beginNativeDrag = useCallback((clientX: number) => {
+    const dp = dragPhysRef.current;
+    if (dp.dragging) return;
+    markActivity();
+    const isAuto = autoRef.current;
+    setDragging(true);
+    dp.dragging = true;
+    dp.lastX = clientX;
+    if (!dp.reducedMotion) {
+      dp.targetTilt = -2.4;
+      ensureDragLoop();
+    }
+    const canvas = document.querySelector<HTMLCanvasElement>('.pet-stage canvas');
+    const { anchor, headroom } = isAuto
+      ? computeSeatMetrics(canvas, seatRatioRef.current)
+      : { anchor: 0, headroom: 0 };
+    void startPetWindowDrag(isAuto, anchor, headroom)
+      .then((res) => {
+        if (!isAuto) return;
+        if (res?.snapped) {
+          if (configPosRef.current !== 'window') saveConfigRef.current({ position: 'window' });
+        } else if (configPosRef.current !== 'free') {
+          saveConfigRef.current({ position: 'free' });
+        }
+      })
+      .catch(() => setMacroError('Could not move desktop companion.'))
+      .finally(() => {
+        dp.dragging = false;
+        dp.targetTilt = 0;
+        pendingDragRef.current.active = false;
+        pendingDragRef.current.started = false;
+        setDragging(false);
+      });
+  }, [ensureDragLoop, markActivity]);
+
   useEffect(() => {
     const onPointerMove = (e: PointerEvent) => {
+      const pending = pendingDragRef.current;
+      if (pending.active && !pending.started && !dragPhysRef.current.dragging) {
+        if ((e.buttons & 1) === 0 && isTauriEnvironment()) {
+          pending.active = false;
+          return;
+        }
+        const dist = Math.hypot(e.clientX - pending.startX, e.clientY - pending.startY);
+        if (dist >= 5) {
+          pending.started = true;
+          beginNativeDrag(e.clientX);
+        }
+        return;
+      }
       const dp = dragPhysRef.current;
       if (!dp.dragging || dp.reducedMotion) return;
       const dx = e.clientX - dp.lastX;
@@ -488,6 +591,8 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       ensureDragLoop();
     };
     const endDrag = () => {
+      pendingDragRef.current.active = false;
+      pendingDragRef.current.started = false;
       if (isTauriEnvironment()) return;
       const dp = dragPhysRef.current;
       if (!dp.dragging) return;
@@ -510,7 +615,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
         dragPhysRef.current.rafId = 0;
       }
     };
-  }, [ensureDragLoop]);
+  }, [beginNativeDrag, ensureDragLoop]);
 
   const rawBackendMood = useMemo(() => mapPetMood(pet), [pet]);
   const replyStamp = pet?.latest_reply
@@ -1047,7 +1152,13 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     }
   };
 
-  const startDragInteraction = (clientX: number, target: EventTarget | null, button: number, preventDefault?: () => void) => {
+  const startDragInteraction = (
+    clientX: number,
+    clientY: number,
+    target: EventTarget | null,
+    button: number,
+    preventDefault?: () => void,
+  ) => {
     if (button !== 0 || dragPhysRef.current.dragging) return;
     if ((target as HTMLElement | null)?.closest('button, a')) return;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -1055,29 +1166,22 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     lastDownAtRef.current = now;
     preventDefault?.();
     markActivity();
-    const dp = dragPhysRef.current;
-    if (auto && config.position !== 'free') saveConfig({position:'free'});
-    setDragging(true);
-    dp.dragging = true;
-    dp.lastX = clientX;
-    if (!dp.reducedMotion) {
-      dp.targetTilt = -2.4;
-      ensureDragLoop();
-    }
-    void startPetWindowDrag(auto).catch(() => setMacroError('Could not move desktop companion.')).finally(() => {
-      dp.dragging = false;
-      dp.targetTilt = 0;
-      setDragging(false);
-    });
+    // Require >= 5px drag movement before switching position or starting native drag.
+    pendingDragRef.current = {
+      active: true,
+      started: false,
+      startX: clientX,
+      startY: clientY,
+    };
   };
 
   const handleDragMouseDown = (e: React.MouseEvent) => {
-    startDragInteraction(e.clientX, e.target, e.button, () => e.preventDefault());
+    startDragInteraction(e.clientX, e.clientY, e.target, e.button, () => e.preventDefault());
   };
 
   const handleDragPointerDown = (e: React.PointerEvent) => {
     // Do not capture the pointer on the WebView before native window movement.
-    startDragInteraction(e.clientX, e.target, e.button);
+    startDragInteraction(e.clientX, e.clientY, e.target, e.button);
   };
 
   const statusLabel = getPetStatusLabel(effectiveMood, celebrating, pet?.computer_active);
@@ -1088,8 +1192,17 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       : pet?.run?.status === 'retrying'
         ? 'Retrying current step...'
         : 'Executing current task...';
-  const surface = useCompanionSurface(auto,config,dragging,!hovering && effectiveMood==='idle' && !speaking);
-  useEffect(() => { if (surface.hidden) stopVoice(); }, [surface.hidden,stopVoice]);
+  const surface = useCompanionSurface(
+    auto,
+    config,
+    dragging,
+    !hovering && effectiveMood === 'idle' && !speaking,
+    petVisible,
+    seatRatio,
+  );
+  useEffect(() => {
+    if (!petVisible || surface.hidden) stopVoice();
+  }, [petVisible, surface.hidden, stopVoice]);
   const avatarNode = (
     <GeminiBot3D shape={avatar.shape} finish={avatar.finish} mood={effectiveMood}
       size={104} interactive celebrating={celebrating} label={pet?.bot_name || 'Gemini'} />
@@ -1283,10 +1396,24 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
         <div className={auto ? 'auto-body' : `pet-float-motion ${effectiveMood}`}>
           <div ref={dragTiltWrapRef} className="pet-drag-tilt">
             {auto ? <React.Suspense fallback={<span role="status">Loading AUTO…</span>}>
-              {!surface.hidden && <AutoCharacter key={config.model+config.revision} config={config} mood={effectiveMood}
-                celebrating={celebrating} dragging={dragging} speaking={speaking} viseme={viseme} mouthLevel={mouthLevel}
-                seated={surface.seated} walking={surface.walking} reply={pet?.latest_reply?.preview || ''}
-                fallback={avatarNode}/>}
+              {hasBeenShown && (
+                <AutoCharacter
+                  key={config.model + config.revision}
+                  config={config}
+                  mood={effectiveMood}
+                  celebrating={celebrating}
+                  dragging={dragging}
+                  speaking={speaking}
+                  viseme={viseme}
+                  mouthLevel={mouthLevel}
+                  seated={surface.seated}
+                  walking={surface.walking}
+                  walkDir={surface.walkDir}
+                  hidden={!petVisible || surface.hidden}
+                  reply={pet?.latest_reply?.preview || ''}
+                  fallback={avatarNode}
+                />
+              )}
             </React.Suspense> : avatarNode}
           </div>
         </div>

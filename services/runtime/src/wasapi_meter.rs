@@ -8,7 +8,7 @@ use std::time::Instant;
 
 const PEAK_HISTORY_CAP: usize = 500; // 10s @ 20ms
 const LOOPBACK_HISTORY_CAP: usize = 1000; // 10s @ 10ms (~20 KB for [f32; 5])
-const DEFAULT_MAX_LAG_FRAMES: usize = 35; // 350ms @ 10ms
+const DEFAULT_MAX_LAG_FRAMES: usize = 90; // 900ms @ 10ms
 const ENV_WEIGHTS: [f32; 5] = [0.35, 0.15, 0.20, 0.20, 0.10];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -360,8 +360,24 @@ pub(crate) fn is_echo_detected(loopback_rms: f32, echo_corr: f32, comm_active: b
 
 /// Evaluates a microphone 5-channel envelope against the buffered WASAPI loopback history.
 pub fn evaluate_mic_against_loopback(mic_env: &[[f32; 5]], window_ms: u64) -> EchoCorrelationResult {
+    evaluate_mic_against_loopback_with_timing(mic_env, window_ms, None, None)
+}
+
+/// Evaluates a microphone 5-channel envelope against buffered WASAPI loopback history,
+/// optionally shifting backward by `ended_age_ms` and `trailing_trim_ms` when evaluated
+/// after endpointing/VAD trimming so delayed clips still align against the real render audio.
+pub fn evaluate_mic_against_loopback_with_timing(
+    mic_env: &[[f32; 5]],
+    window_ms: u64,
+    ended_age_ms: Option<u64>,
+    trailing_trim_ms: Option<u64>,
+) -> EchoCorrelationResult {
     let win = window_ms.clamp(100, 10_000);
-    let stats = query_window_audio_state(win);
+    let end_shift_ms = ended_age_ms
+        .unwrap_or(0)
+        .saturating_add(trailing_trim_ms.unwrap_or(0))
+        .min(9_500);
+    let stats = query_window_audio_state(win.saturating_add(end_shift_ms).min(10_000));
     if mic_env.is_empty() {
         return EchoCorrelationResult {
             echo_corr: 0.0,
@@ -373,12 +389,14 @@ pub fn evaluate_mic_against_loopback(mic_env: &[[f32; 5]], window_ms: u64) -> Ec
     }
 
     let now = now_ms();
+    let lb_end = now.saturating_sub(end_shift_ms);
     let lb_window = win.saturating_add(DEFAULT_MAX_LAG_FRAMES as u64 * 10).min(10_000);
+    let lb_start = lb_end.saturating_sub(lb_window);
     let loopback_env: Vec<[f32; 5]> = {
         let hist = history_guard();
         hist.loopback
             .iter()
-            .filter(|f| now.saturating_sub(f.ts_ms) <= lb_window)
+            .filter(|f| f.ts_ms >= lb_start && f.ts_ms <= lb_end)
             .map(|f| f.env)
             .collect()
     };
@@ -394,6 +412,12 @@ pub fn evaluate_mic_against_loopback(mic_env: &[[f32; 5]], window_ms: u64) -> Ec
         echo_detected,
         stats,
     }
+}
+
+/// Decodes a signed 24-bit little-endian PCM sample (3 bytes) to normalized `[-1.0, 1.0]` f32.
+pub(crate) fn pcm24_le_to_f32(b0: u8, b1: u8, b2: u8) -> f32 {
+    let raw = (b0 as i32) | ((b1 as i32) << 8) | ((b2 as i8 as i32) << 16);
+    (raw as f32 / 8_388_608.0).clamp(-1.0, 1.0)
 }
 
 #[cfg(windows)]
@@ -624,6 +648,8 @@ mod win32 {
     enum SampleKind {
         Float32,
         Int16,
+        Int24Packed,
+        Int24In32,
     }
 
     #[derive(Clone, Copy)]
@@ -742,9 +768,16 @@ mod win32 {
 
     impl LoopbackCapture {
         fn open(enumerator: &IMMDeviceEnumerator) -> Option<Self> {
+            Self::open_role(enumerator, eConsole).or_else(|| Self::open_role(enumerator, eCommunications))
+        }
+
+        fn open_role(
+            enumerator: &IMMDeviceEnumerator,
+            role: windows::Win32::Media::Audio::ERole,
+        ) -> Option<Self> {
             unsafe {
                 let dev = enumerator
-                    .GetDefaultAudioEndpoint(eRender, eConsole)
+                    .GetDefaultAudioEndpoint(eRender, role)
                     .ok()?;
                 let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
                 let pwfx_raw = client.GetMixFormat().ok()?;
@@ -762,6 +795,8 @@ mod win32 {
                     SampleKind::Float32
                 } else if wfx.wFormatTag == WAVE_FORMAT_PCM as u16 && bits == 16 {
                     SampleKind::Int16
+                } else if wfx.wFormatTag == WAVE_FORMAT_PCM as u16 && bits == 24 {
+                    SampleKind::Int24Packed
                 } else if wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG
                     && (wfx.cbSize as usize) >= 22
                 {
@@ -771,6 +806,10 @@ mod win32 {
                         SampleKind::Float32
                     } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
                         SampleKind::Int16
+                    } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM && bits == 24 {
+                        SampleKind::Int24Packed
+                    } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM && bits == 32 {
+                        SampleKind::Int24In32
                     } else {
                         return None;
                     }
@@ -862,6 +901,32 @@ mod win32 {
                                         if off + 2 <= bytes.len() {
                                             let s = i16::from_le_bytes([bytes[off], bytes[off + 1]]);
                                             sum += s as f32 / 32768.0;
+                                        }
+                                    }
+                                }
+                                SampleKind::Int24Packed => {
+                                    for ch in 0..self.channels {
+                                        let off = base + ch * 3;
+                                        if off + 3 <= bytes.len() {
+                                            sum += super::pcm24_le_to_f32(
+                                                bytes[off],
+                                                bytes[off + 1],
+                                                bytes[off + 2],
+                                            );
+                                        }
+                                    }
+                                }
+                                SampleKind::Int24In32 => {
+                                    for ch in 0..self.channels {
+                                        let off = base + ch * 4;
+                                        if off + 4 <= bytes.len() {
+                                            let s = i32::from_le_bytes([
+                                                bytes[off],
+                                                bytes[off + 1],
+                                                bytes[off + 2],
+                                                bytes[off + 3],
+                                            ]);
+                                            sum += (s as f32 / 2_147_483_648.0).clamp(-1.0, 1.0);
                                         }
                                     }
                                 }
@@ -1110,5 +1175,35 @@ mod tests {
             "stop_background_monitor took too long: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn detects_550ms_delayed_echo_and_decodes_24bit_pcm() {
+        assert_eq!(DEFAULT_MAX_LAG_FRAMES, 90);
+        let loopback = synthetic_speech_envelope(240, 99, 8, 0.31, 0.2);
+        let delay_frames = 55usize; // 550ms
+        let mut echo_mic = vec![[0.001, 0.0005, 0.0005, 0.0004, 0.0002]; 240];
+        for i in delay_frames..240 {
+            let src = loopback[i - delay_frames];
+            echo_mic[i] = [
+                src[0] * 0.45 + 0.001,
+                src[1] * 0.40 + 0.0005,
+                src[2] * 0.50 + 0.0004,
+                src[3] * 0.35 + 0.0003,
+                src[4] * 0.30 + 0.0002,
+            ];
+        }
+        let (corr, lag_ms, lb_rms) =
+            compute_envelope_correlation(&echo_mic, &loopback, DEFAULT_MAX_LAG_FRAMES);
+        assert!(lb_rms > 0.01);
+        assert!(corr > 0.75, "expected high 550ms lag correlation, got {corr}");
+        assert!(
+            (lag_ms as i32 - 550).abs() <= 20,
+            "expected lag_ms near 550ms (±20ms), got {lag_ms}ms"
+        );
+
+        assert!((pcm24_le_to_f32(0x00, 0x00, 0x40) - 0.5).abs() < 1e-5);
+        assert!((pcm24_le_to_f32(0x00, 0x00, 0x80) - (-1.0)).abs() < 1e-5);
+        assert!((pcm24_le_to_f32(0x00, 0x00, 0x00)).abs() < 1e-5);
     }
 }

@@ -226,19 +226,17 @@ pub async fn synthesize_speech(
     let candidates: Vec<(&str, &str, &str)> = if primary_model.contains("fish-audio") {
         vec![
             (primary_model, primary_voice, "mp3"),
-            ("heygen/heygen-voice-1-turbo", "noelle", "pcm"),
+            ("heygen/heygen-voice-1-turbo", "noelle", "mp3"),
         ]
     } else {
         vec![
-            (primary_model, primary_voice, "pcm"),
+            (primary_model, primary_voice, "mp3"),
             ("fish-audio/s2.1-pro", "default", "mp3"),
         ]
     };
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(95))
-        .build()?;
+    let client = crate::providers::SHARED_LLM_CLIENT.clone();
+    let tts_timeout = Duration::from_secs(20);
 
     let mut last_err = String::new();
 
@@ -261,12 +259,15 @@ pub async fn synthesize_speech(
                         }
                     }
 
+                    let trace_id = format!("tts_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
                     let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
                     let proof_headers =
                         build_cloud_proof_headers(db, "POST", "/v1/voice/tts", &payload_bytes);
                     let mut resp_res = client
                         .post(&cloud_tts_url)
+                        .timeout(tts_timeout)
                         .headers(proof_headers)
+                        .header("x-correlation-id", &trace_id)
                         .header(AUTHORIZATION, format!("Bearer {jwt}"))
                         .header(CONTENT_TYPE, "application/json")
                         .body(payload_bytes.clone())
@@ -284,7 +285,9 @@ pub async fn synthesize_speech(
                                 );
                                 resp_res = client
                                     .post(&cloud_tts_url)
+                                    .timeout(tts_timeout)
                                     .headers(proof_headers_retry)
+                                    .header("x-correlation-id", &trace_id)
                                     .header(AUTHORIZATION, format!("Bearer {jwt}"))
                                     .header(CONTENT_TYPE, "application/json")
                                     .body(payload_bytes.clone())
@@ -303,21 +306,28 @@ pub async fn synthesize_speech(
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("")
                                 .to_ascii_lowercase();
+                            let sample_rate_hz =
+                                resolve_pcm_sample_rate(resp.headers(), 24_000);
                             if !st.is_success() {
                                 let err_txt = resp.text().await.unwrap_or_default();
                                 if st.as_u16() == 429 {
                                     let (is_quota, msg) = format_cloud_429_message(&err_txt);
                                     if is_quota {
-                                        return Err(anyhow!("{msg}"));
+                                        return Err(anyhow!("TTS unavailable (quota): {msg}"));
                                     }
                                     last_err = format!("{m_id} HTTP {st}: {msg}");
                                     continue;
                                 }
                                 let cleaned = extract_cloud_error_message(&err_txt);
-                                last_err = format!(
-                                    "{m_id} HTTP {st}: {}",
-                                    if cleaned.is_empty() { err_txt } else { cleaned }
-                                );
+                                let summary = if cleaned.is_empty() {
+                                    crate::providers::summarize_html_or_http_error(
+                                        Some(st.as_u16()),
+                                        &err_txt,
+                                    )
+                                } else {
+                                    cleaned
+                                };
+                                last_err = format!("{m_id} HTTP {st}: {summary}");
                                 continue;
                             }
 
@@ -359,10 +369,12 @@ pub async fn synthesize_speech(
                                     ("audio/mpeg".to_string(), raw_bytes)
                                 } else if ct.contains("wav") || raw_bytes.starts_with(b"RIFF") {
                                     ("audio/wav".to_string(), raw_bytes)
+                                } else if ct.contains("pcm") || ct.contains("octet-stream") {
+                                    ("audio/wav".to_string(), wrap_pcm16_as_wav(&raw_bytes, sample_rate_hz, 1))
                                 } else if *fmt == "mp3" {
                                     ("audio/mpeg".to_string(), raw_bytes)
                                 } else {
-                                    ("audio/wav".to_string(), wrap_pcm16_as_wav(&raw_bytes, 44_100, 1))
+                                    ("audio/wav".to_string(), wrap_pcm16_as_wav(&raw_bytes, sample_rate_hz, 1))
                                 };
 
                             let encoded = B64.encode(&final_bytes);
@@ -407,6 +419,7 @@ pub async fn synthesize_speech(
 
             match client
                 .post("https://openrouter.ai/api/v1/audio/speech")
+                .timeout(tts_timeout)
                 .header(AUTHORIZATION, format!("Bearer {or_key}"))
                 .header("X-Title", "Gemini Bots Studio")
                 .json(&payload)
@@ -421,9 +434,14 @@ pub async fn synthesize_speech(
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .to_ascii_lowercase();
+                    let sample_rate_hz = resolve_pcm_sample_rate(resp.headers(), 24_000);
                     if !st.is_success() {
                         let err_txt = resp.text().await.unwrap_or_default();
-                        last_err = format!("{m_id} HTTP {st}: {err_txt}");
+                        let summary = crate::providers::summarize_html_or_http_error(
+                            Some(st.as_u16()),
+                            &err_txt,
+                        );
+                        last_err = format!("{m_id} HTTP {st}: {summary}");
                         continue;
                     }
                     let raw_bytes = resp.bytes().await?.to_vec();
@@ -436,10 +454,12 @@ pub async fn synthesize_speech(
                             ("audio/mpeg".to_string(), raw_bytes)
                         } else if ct.contains("wav") || raw_bytes.starts_with(b"RIFF") {
                             ("audio/wav".to_string(), raw_bytes)
+                        } else if ct.contains("pcm") || ct.contains("octet-stream") {
+                            ("audio/wav".to_string(), wrap_pcm16_as_wav(&raw_bytes, sample_rate_hz, 1))
                         } else if *fmt == "mp3" {
                             ("audio/mpeg".to_string(), raw_bytes)
                         } else {
-                            ("audio/wav".to_string(), wrap_pcm16_as_wav(&raw_bytes, 44_100, 1))
+                            ("audio/wav".to_string(), wrap_pcm16_as_wav(&raw_bytes, sample_rate_hz, 1))
                         };
 
                     let encoded = B64.encode(&final_bytes);
@@ -461,7 +481,20 @@ pub async fn synthesize_speech(
         }
     }
 
-    Err(anyhow!("Speech synthesis failed: {last_err}"))
+    Err(anyhow!("Speech synthesis failed (use local speechSynthesis fallback): {last_err}"))
+}
+
+pub(crate) fn resolve_pcm_sample_rate(
+    headers: &reqwest::header::HeaderMap,
+    fallback_hz: u32,
+) -> u32 {
+    headers
+        .get("x-audio-sample-rate")
+        .or_else(|| headers.get("x-sample-rate"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|hz| (8_000..=96_000).contains(hz))
+        .unwrap_or(fallback_hz)
 }
 
 pub async fn transcribe_audio(
@@ -570,16 +603,18 @@ pub(crate) async fn transcribe_with_languages(
                     "mime_format": fmt,
                     "hint_lang": hint_lang, "deepdive":deepdive,
                 });
-                if deepdive && !spoken_languages.is_empty() {
+                if !spoken_languages.is_empty() {
                     body["spoken_languages"] = json!(spoken_languages);
                 }
+                let trace_id = format!("stt_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
                 let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
                 let proof_headers =
                     build_cloud_proof_headers(db, "POST", "/v1/voice/transcribe", &body_bytes);
                 let mut resp_res = client
                     .post(&cloud_stt_url)
-                    .timeout(Duration::from_secs(if deepdive { 8 } else { 95 }))
+                    .timeout(Duration::from_secs(if deepdive { 8 } else { 30 }))
                     .headers(proof_headers)
+                    .header("x-correlation-id", &trace_id)
                     .header(AUTHORIZATION, format!("Bearer {jwt}"))
                     .header(CONTENT_TYPE, "application/json")
                     .body(body_bytes.clone())
@@ -597,8 +632,9 @@ pub(crate) async fn transcribe_with_languages(
                             );
                             resp_res = client
                                 .post(&cloud_stt_url)
-                                .timeout(Duration::from_secs(if deepdive { 8 } else { 95 }))
+                                .timeout(Duration::from_secs(if deepdive { 8 } else { 30 }))
                                 .headers(proof_headers_retry)
+                                .header("x-correlation-id", &trace_id)
                                 .header(AUTHORIZATION, format!("Bearer {jwt}"))
                                 .header(CONTENT_TYPE, "application/json")
                                 .body(body_bytes.clone())
@@ -913,5 +949,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("401"), "expected 401 when unauthenticated, got {err}");
+    }
+
+    #[test]
+    fn resolves_pcm_sample_rate_header_with_safe_bounds() {
+        let mut hm = reqwest::header::HeaderMap::new();
+        assert_eq!(resolve_pcm_sample_rate(&hm, 24_000), 24_000);
+        hm.insert(
+            "x-audio-sample-rate",
+            reqwest::header::HeaderValue::from_static("48000"),
+        );
+        assert_eq!(resolve_pcm_sample_rate(&hm, 24_000), 48_000);
+        hm.insert(
+            "x-audio-sample-rate",
+            reqwest::header::HeaderValue::from_static("100"),
+        );
+        assert_eq!(resolve_pcm_sample_rate(&hm, 24_000), 24_000);
+        hm.remove("x-audio-sample-rate");
+        hm.insert(
+            "x-sample-rate",
+            reqwest::header::HeaderValue::from_static("16000"),
+        );
+        assert_eq!(resolve_pcm_sample_rate(&hm, 24_000), 16_000);
     }
 }

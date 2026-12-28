@@ -556,27 +556,35 @@ export const BotStudioView: React.FC<Props> = ({
           <div className="mini-starters-grid">
             {STARTER_MINI_TEMPLATES.map((tpl) => (
               <div key={tpl.id} className="mini-starter-card" data-testid={`starter-mini-${tpl.id}`}>
-                <GeminiBot3D shape={tpl.shape} finish={tpl.finish} mood="happy" size={44} />
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <strong style={{ fontSize: 13 }}>{tpl.name}</strong>
-                    <span className={`mini-scope-badge ${tpl.mini_scope === 'team' ? 'team' : ''}`}>
-                      {tpl.mini_scope === 'team' ? t('minis.team') : t('minis.personal')}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-                    {tpl.mini_handle} · {tpl.standing_responsibilities}
+                <div className="mini-starter-head">
+                  <GeminiBot3D shape={tpl.shape} finish={tpl.finish} mood="happy" size={40} />
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 13 }}>{tpl.name}</strong>
+                      <span className={`mini-scope-badge ${tpl.mini_scope === 'team' ? 'team' : ''}`}>
+                        {tpl.mini_scope === 'team' ? t('minis.team') : t('minis.personal')}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-subtle)', marginTop: 1 }}>
+                      {tpl.mini_handle}
+                    </div>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="pill-btn"
-                  data-testid={`create-starter-mini-${tpl.id}`}
-                  disabled={starterBusyId !== null}
-                  onClick={() => void handleCreateStarterMini(tpl)}
-                >
-                  {starterBusyId === tpl.id ? '...' : '+ Add'}
-                </button>
+                <div className="mini-starter-desc">
+                  {tpl.standing_responsibilities}
+                </div>
+                <div className="mini-starter-footer">
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    style={{ minHeight: 28, fontSize: 12 }}
+                    data-testid={`create-starter-mini-${tpl.id}`}
+                    disabled={starterBusyId !== null}
+                    onClick={() => void handleCreateStarterMini(tpl)}
+                  >
+                    {starterBusyId === tpl.id ? '...' : '+ Add'}
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -594,17 +602,22 @@ export const BotStudioView: React.FC<Props> = ({
           </div>
           <div className="squad-presets-grid">
             {SQUAD_PRESETS.map((preset) => (
-              <div key={preset.id} className="preset-card" data-testid={`squad-preset-${preset.id}`}>
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <strong>{preset.name}</strong>
-                    <span className="badge blue">{preset.roles}</span>
+              <div key={preset.id} className="preset-card squad-preset-card" data-testid={`squad-preset-${preset.id}`}>
+                <div style={{ minWidth: 0, flex: 1, display: 'grid', gap: 6 }}>
+                  <strong style={{ fontSize: 13.5 }}>{preset.name}</strong>
+                  <div className="squad-roles-row">
+                    {preset.roles.split('·').map((role) => (
+                      <span key={role.trim()} className="badge blue squad-role-pill">
+                        {role.trim()}
+                      </span>
+                    ))}
                   </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{preset.desc}</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.4 }}>{preset.desc}</div>
                 </div>
                 <button
                   type="button"
                   className="pill-btn primary"
+                  style={{ alignSelf: 'flex-start' }}
                   data-testid={`deploy-squad-${preset.id}`}
                   disabled={squadBusyId !== null}
                   onClick={() => void handleDeploySquad(preset)}

@@ -42,12 +42,14 @@ interface Props {
   messages: ChatMessage[];
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   reducedMotion: boolean;
+  isStreaming?: boolean;
 }
 
-export const ChatMinimapRail: React.FC<Props> = ({
+export const ChatMinimapRail: React.FC<Props> = React.memo(({
   messages,
   scrollContainerRef,
   reducedMotion,
+  isStreaming = false,
 }) => {
   const userMessages = useMemo(
     () => messages.filter((m) => m.role === 'user'),
@@ -89,7 +91,9 @@ export const ChatMinimapRail: React.FC<Props> = ({
     const schedule = () => { if (!frame) frame = requestAnimationFrame(update); };
     const observer = new ResizeObserver(() => { dirty = true; schedule(); });
     observer.observe(container);
-    container.querySelectorAll('.msg-user, .msg-assistant, :scope > *').forEach(el => observer.observe(el));
+    // Avoid observing streaming .msg-assistant nodes which resize on every token delta.
+    const observeSelector = isStreaming ? '.msg-user' : '.msg-user, .msg-assistant, :scope > *';
+    container.querySelectorAll(observeSelector).forEach(el => observer.observe(el));
     schedule();
     container.addEventListener('scroll', schedule, { passive: true });
     return () => {
@@ -97,7 +101,7 @@ export const ChatMinimapRail: React.FC<Props> = ({
       observer.disconnect();
       container.removeEventListener('scroll', schedule);
     };
-  }, [scrollContainerRef, ids, messages.length]);
+  }, [scrollContainerRef, ids, messages.length, isStreaming]);
 
   if (groups.length === 0) return null;
 
@@ -187,4 +191,4 @@ export const ChatMinimapRail: React.FC<Props> = ({
       })}
     </nav>
   );
-};
+});

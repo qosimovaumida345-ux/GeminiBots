@@ -29,6 +29,24 @@ export function shouldUsePostgresSsl(
   );
 }
 
+const TRACE_COLUMN_MIGRATIONS = [
+  'ALTER TABLE cloud_chat_audit ADD COLUMN IF NOT EXISTS trace_id TEXT',
+  'ALTER TABLE cloud_chat_audit ADD COLUMN IF NOT EXISTS resolved_provider TEXT',
+  'ALTER TABLE cloud_chat_audit ADD COLUMN IF NOT EXISTS resolved_model TEXT',
+  'ALTER TABLE cloud_chat_audit ADD COLUMN IF NOT EXISTS failover_count INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE cloud_chat_audit ADD COLUMN IF NOT EXISTS ttft_ms INTEGER',
+  'ALTER TABLE cloud_chat_audit ADD COLUMN IF NOT EXISTS routing_ms INTEGER',
+  'ALTER TABLE cloud_chat_audit ADD COLUMN IF NOT EXISTS total_ms INTEGER',
+  'ALTER TABLE cloud_chat_audit ADD COLUMN IF NOT EXISTS error_code TEXT',
+  'CREATE INDEX IF NOT EXISTS idx_cloud_chat_audit_trace_id ON cloud_chat_audit(trace_id)',
+] as const;
+
+export async function ensureCloudChatAuditTraceColumns(db: DbAdapter): Promise<void> {
+  for (const stmt of TRACE_COLUMN_MIGRATIONS) {
+    await db.query(stmt);
+  }
+}
+
 export function loadSortedMigrations(migrationsDir: string): Array<{ file: string; sql: string }> {
   const files = fs
     .readdirSync(migrationsDir)
@@ -89,7 +107,7 @@ export async function createDatabase(databaseUrl?: string): Promise<DbAdapter> {
       await migClient.query('SELECT pg_advisory_unlock(84291042)').catch(() => {});
       migClient.release();
     }
-    return {
+    const adapter: DbAdapter = {
       query: (sql, params = []) => pool.query(sql, params) as any,
       withTransaction: async (fn) => {
         const client = await pool.connect();
@@ -117,6 +135,8 @@ export async function createDatabase(databaseUrl?: string): Promise<DbAdapter> {
       },
       close: () => pool.end(),
     };
+    await ensureCloudChatAuditTraceColumns(adapter);
+    return adapter;
   }
 
   // In-memory PostgreSQL fallback for local tests without external PG server.
@@ -170,5 +190,6 @@ export async function createDatabase(databaseUrl?: string): Promise<DbAdapter> {
     },
     close: () => pool.end(),
   };
+  await ensureCloudChatAuditTraceColumns(adapter);
   return adapter;
 }

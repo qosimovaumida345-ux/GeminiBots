@@ -45,6 +45,7 @@ export interface PendingBrowserHandover {
 export interface BrowserDockBarProps {
   client: RuntimeApiClient;
   workspaceRoot: string | null;
+  activeBotId?: string | null;
   activeRunId?: string | null;
   selectedProfileId?: string;
   onSelectProfileId?: (profileId: string) => void;
@@ -62,6 +63,7 @@ export interface BrowserDockBarProps {
 export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
   client,
   workspaceRoot,
+  activeBotId = null,
   activeRunId = null,
   selectedProfileId,
   onSelectProfileId,
@@ -261,6 +263,8 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
     };
   }, [pickerActive, client, workspaceRoot]);
 
+  const resolvedBotId = (activeBotId || '').trim() || 'direct_model';
+
   const handleOpenBrowser = async (confirmed = false) => {
     setBusy(true);
     setErrorMsg('');
@@ -268,10 +272,11 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
     try {
       const res = await client.openBrowserSession({
         profile_id: activeProfileId,
+        bot_id: resolvedBotId,
         url: urlInput.trim() || undefined,
         side_by_side: sideBySide,
         confirmed,
-      });
+      } as any);
       setSession(res.session);
       const nextUrl = res.session?.url || res.session?.current_url;
       if (nextUrl) {
@@ -346,6 +351,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
       const targetProf = overrideProfileId !== undefined ? overrideProfileId : activeProfileId || undefined;
       const res = await client.smartConnectBrowser({
         profile_id: targetProf || undefined,
+        bot_id: resolvedBotId,
         url: urlInput.trim() || undefined,
         side_by_side: sideBySide,
         grant_session_allow: grantSessionAllow,
@@ -405,7 +411,11 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
     setBusy(true);
     setErrorMsg('');
     try {
-      await client.allowBrowserSession({ profile_id: profile.id, persist: false });
+      await client.allowBrowserSession({
+        profile_id: profile.id,
+        bot_id: resolvedBotId,
+        persist: false,
+      });
       setSessionAllowedIds((prev) => ({ ...prev, [profile.id]: true }));
       setPendingAllowProfile(null);
       await handleSmartConnect(profile.id, true);
@@ -421,7 +431,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
     try {
       await client.allowBrowserSession({
         profile_id: profile.id,
-        bot_id: 'direct_model',
+        bot_id: resolvedBotId,
         persist: true,
       });
       setSessionAllowedIds((prev) => ({ ...prev, [profile.id]: true }));

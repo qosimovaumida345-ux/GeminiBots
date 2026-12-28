@@ -225,37 +225,36 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(crossRes.reason).toBe('ok');
   });
 
-  it('enforces relaxed F0 pitch variation thresholds (±55 Hz balanced, ±40 Hz strict) without loosening spoof gates', () => {
+  it('enforces widened F0 pitch variation thresholds (±80 Hz balanced, ±68 Hz strict) without loosening spoof gates', () => {
     const base = extractVoiceFeatures(synthVoice({ f0Hz: 130, amplitude: 0.09, tilt: 0.66 }));
     const profile = buildVoiceProfile(0.0028, [base]);
     const refF0 = profile.f0MedianHz;
 
-    // +35 Hz prosody shift: accepted in both balanced and strict.
-    const shift35 = { ...base, f0MedianHz: refF0 + 35 };
-    expect(verifySpeakerAgainstProfile(shift35, profile, { strictness: 'balanced' }).accepted).toBe(true);
-    expect(verifySpeakerAgainstProfile(shift35, profile, { strictness: 'strict' }).accepted).toBe(true);
-
-    // +48 Hz prosody shift: accepted in balanced (<= 55 Hz), rejected in strict (> 40 Hz).
+    // +48 Hz prosody shift: accepted in both balanced and strict (<= 68 Hz).
     const shift48 = { ...base, f0MedianHz: refF0 + 48 };
     expect(verifySpeakerAgainstProfile(shift48, profile, { strictness: 'balanced' }).accepted).toBe(true);
-    const strict48 = verifySpeakerAgainstProfile(shift48, profile, { strictness: 'strict' });
-    expect(strict48.accepted).toBe(false);
-    expect(strict48.reason).toBe('speaker_mismatch');
+    expect(verifySpeakerAgainstProfile(shift48, profile, { strictness: 'strict' }).accepted).toBe(true);
 
-    // +60 Hz pitch jump: rejected in both balanced (> 55 Hz) and strict (> 40 Hz).
-    const shift60 = { ...base, f0MedianHz: refF0 + 60 };
-    expect(verifySpeakerAgainstProfile(shift60, profile, { strictness: 'balanced' }).accepted).toBe(false);
-    expect(verifySpeakerAgainstProfile(shift60, profile, { strictness: 'strict' }).accepted).toBe(false);
+    // +74 Hz pitch jump: accepted in balanced (<= 80 Hz), rejected in strict (> 68 Hz).
+    const shift74 = { ...base, f0MedianHz: refF0 + 74 };
+    expect(verifySpeakerAgainstProfile(shift74, profile, { strictness: 'balanced' }).accepted).toBe(true);
+    const strict74 = verifySpeakerAgainstProfile(shift74, profile, { strictness: 'strict' });
+    expect(strict74.accepted).toBe(false);
+    expect(strict74.reason).toBe('speaker_mismatch');
+
+    // +92 Hz pitch jump: rejected in both balanced (> 80 Hz) and strict (> 68 Hz).
+    const shift92 = { ...base, f0MedianHz: refF0 + 92 };
+    expect(verifySpeakerAgainstProfile(shift92, profile, { strictness: 'balanced' }).accepted).toBe(false);
+    expect(verifySpeakerAgainstProfile(shift92, profile, { strictness: 'strict' }).accepted).toBe(false);
 
     // Natural ±48 Hz extracted harmonic shift in balanced remains accepted.
     const shiftedSynth = extractVoiceFeatures(synthVoice({ f0Hz: 178, amplitude: 0.09, tilt: 0.66 }));
     expect(verifySpeakerAgainstProfile(shiftedSynth, profile, { strictness: 'balanced' }).accepted).toBe(true);
-    expect(verifySpeakerAgainstProfile(shiftedSynth, profile, { strictness: 'strict' }).accepted).toBe(false);
   });
 
   it('rejects synthetic telephony-band phone speaker audio only when calibrated profile has real low-end', () => {
     // Harmonics strictly inside 300-3400 Hz (450, 900, 1350, 1800, 2250, 2700 Hz).
-    const len = Math.round(SAMPLE_RATE * 0.55);
+    const len = Math.round(SAMPLE_RATE * 0.7);
     const phoneClip = new Float32Array(len);
     for (let i = 0; i < len; i += 1) {
       const t = i / SAMPLE_RATE;
@@ -274,14 +273,17 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(phoneFeat.lowBandRatio).toBeLessThan(0.02);
     expect(phoneFeat.highBandRatio).toBeLessThan(0.02);
 
-    const uncal = verifySpeakerAgainstProfile(phoneFeat, null, { durationMs: 550 });
+    const uncal = verifySpeakerAgainstProfile(phoneFeat, null, { durationMs: 700 });
     expect(uncal.accepted).toBe(true);
 
     const profile = buildVoiceProfile(0.0028, [
       extractVoiceFeatures(synthVoice({ f0Hz: 130, amplitude: 0.09, tilt: 0.66 })),
     ]);
-    const cal = verifySpeakerAgainstProfile(phoneFeat, profile, { durationMs: 550 });
+    const cal = verifySpeakerAgainstProfile(phoneFeat, profile, { durationMs: 700 });
     expect(cal).toEqual({ accepted: false, score: 0.15, reason: 'external_speaker' });
+    // Short (<600ms) command is exempted from harsh external_speaker rejection.
+    const shortRes = verifySpeakerAgainstProfile(phoneFeat, profile, { durationMs: 420 });
+    expect(shortRes.reason).not.toBe('external_speaker');
   });
 
   it('maintains 100% backward compatibility with saved v1 12-dim voice profiles', () => {

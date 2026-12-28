@@ -1,4 +1,7 @@
-export const APP_VERSION = '1.5.8';
+declare const __APP_VERSION__: string | undefined;
+
+export const APP_VERSION =
+  typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__ ? __APP_VERSION__ : '1.7.0';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -2298,6 +2301,7 @@ export class RuntimeApiClient {
 
   async openBrowserSession(payload?: {
     profile_id?: string;
+    bot_id?: string;
     url?: string;
     side_by_side?: boolean;
     confirmed?: boolean;
@@ -2310,6 +2314,7 @@ export class RuntimeApiClient {
 
   async smartConnectBrowser(payload?: {
     profile_id?: string;
+    bot_id?: string;
     url?: string;
     side_by_side?: boolean;
     grant_session_allow?: boolean;
@@ -3013,6 +3018,25 @@ export class RuntimeApiClient {
       qs.set('workspace_root', params.workspace_root);
     }
     return this.req(`/api/analytics?${qs.toString()}`);
+  }
+
+  async getDiagnosticsTraces(params?: {
+    trace_id?: string;
+    stage?: string;
+    min_ms?: number;
+    limit?: number;
+  }): Promise<{ traces: DiagnosticTraceItem[]; total?: number }> {
+    const qs = new URLSearchParams();
+    if (params?.trace_id && params.trace_id.trim()) qs.set('trace_id', params.trace_id.trim());
+    if (params?.stage && params.stage.trim()) qs.set('stage', params.stage.trim());
+    if (typeof params?.min_ms === 'number' && Number.isFinite(params.min_ms) && params.min_ms > 0) {
+      qs.set('min_ms', String(Math.round(params.min_ms)));
+    }
+    if (typeof params?.limit === 'number' && Number.isFinite(params.limit) && params.limit > 0) {
+      qs.set('limit', String(Math.round(params.limit)));
+    }
+    const query = qs.toString();
+    return this.req(`/api/diagnostics/traces${query ? `?${query}` : ''}`);
   }
 
   async listWorktrees(
@@ -4036,8 +4060,24 @@ export async function checkForUpdateUnified(client: RuntimeApiClient): Promise<U
           },
         };
       }
+      // Tauri updater returned null: already up-to-date. Do NOT fall through to unauthenticated GitHub API rate limits.
+      let installedVersion = APP_VERSION;
+      try {
+        const { getVersion } = await import('@tauri-apps/api/app');
+        const v = await getVersion();
+        if (v && typeof v === 'string') {
+          installedVersion = v.replace(/^[vV]+/, '') || APP_VERSION;
+        }
+      } catch {
+        // Fallback cleanly to compile-time APP_VERSION.
+      }
+      return {
+        current_version: installedVersion,
+        latest_version: installedVersion,
+        has_update: false,
+      };
     } catch {
-      // Fallback cleanly to HTTP runtime endpoint
+      // Fallback cleanly to HTTP runtime endpoint only when Tauri updater check throws.
     }
   }
   try {
@@ -4157,6 +4197,9 @@ export interface BotBrowserPermissionRecord {
   bot_id: string;
   profile_id: string;
   permission: BotBrowserPermissionValue | string;
+  desired?: BotBrowserPermissionValue | string;
+  effective?: BotBrowserPermissionValue | string;
+  status?: 'active' | 'pending' | 'denied' | 'disconnected' | string;
   granted_by: string;
   created_at: string;
   updated_at: string;
@@ -4868,6 +4911,34 @@ export interface AnalyticsSummary {
   estimated_cost_usd?: number;
 }
 
+export interface DiagnosticTraceSpan {
+  stage?: string;
+  duration_ms?: number | null;
+  ms?: number | null;
+}
+
+export interface DiagnosticTraceItem {
+  trace_id: string;
+  component?: string | null;
+  requested_model?: string | null;
+  effective_model_id?: string | null;
+  resolved_provider?: string | null;
+  resolved_model?: string | null;
+  context_build_ms?: number | null;
+  ipc_ms?: number | null;
+  routing_ms?: number | null;
+  provider_ttft_ms?: number | null;
+  total_ms?: number | null;
+  failover_count?: number | null;
+  retry_count?: number | null;
+  prompt_chars?: number | null;
+  active_tool_count?: number | null;
+  status?: string | null;
+  error_code?: string | null;
+  spans?: DiagnosticTraceSpan[];
+  created_at?: string | null;
+}
+
 export interface AnalyticsResponse {
   days: number;
   workspace_root?: string | null;
@@ -4878,7 +4949,15 @@ export interface AnalyticsResponse {
   avg_tok_per_sec?: number;
   avg_tokens_per_sec?: number;
   avg_latency_ms?: number;
+  p50_ttft_ms?: number | null;
+  p95_ttft_ms?: number | null;
+  p50_latency_ms?: number | null;
+  p95_latency_ms?: number | null;
+  avg_ttft_ms?: number | null;
+  avg_llm_ms?: number | null;
+  avg_tool_ms?: number | null;
   error_rate?: number;
+  error_breakdown?: Record<string, number>;
   daily_series: AnalyticsDailyPoint[];
   by_model: AnalyticsByModelRow[];
   by_project: AnalyticsByProjectRow[];

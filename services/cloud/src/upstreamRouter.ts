@@ -510,6 +510,7 @@ interface BreakerRecord {
   lastStatus: number | null;
   lastError: string | null;
   failCount: number;
+  consecutiveFailures: number;
   successCount: number;
   lastLatencyMs: number | null;
 }
@@ -564,6 +565,7 @@ export class ProviderCircuitBreaker {
         lastStatus: null,
         lastError: null,
         failCount: 0,
+        consecutiveFailures: 0,
         successCount: 0,
         lastLatencyMs: null,
       };
@@ -583,6 +585,7 @@ export class ProviderCircuitBreaker {
     rec.openedUntilMs = 0;
     rec.lastStatus = 200;
     rec.lastError = null;
+    rec.consecutiveFailures = 0;
     rec.successCount += 1;
     rec.lastLatencyMs = Math.max(0, Math.round(latencyMs));
   }
@@ -594,8 +597,8 @@ export class ProviderCircuitBreaker {
     nowMs = Date.now(),
   ): void {
     const rec = this.getOrCreate(provider);
-    const consecutive = rec.lastStatus === 200 ? 1 : (((rec as any).consecutiveFailures || 0) + 1);
-    (rec as any).consecutiveFailures = consecutive;
+    const consecutive = rec.lastStatus === 200 ? 1 : rec.consecutiveFailures + 1;
+    rec.consecutiveFailures = consecutive;
     rec.lastStatus = status;
     rec.lastError = providerFailureMessage(status, errorText);
     rec.failCount += 1;
@@ -604,7 +607,7 @@ export class ProviderCircuitBreaker {
       rec.openedUntilMs = nowMs + 15 * 60 * 1000;
     } else if (status === 429) {
       rec.openedUntilMs = nowMs + 45_000;
-    } else if ((status >= 500 || status === 0) && consecutive >= 3) {
+    } else if ((status >= 500 || status === 0 || status === 404) && consecutive >= 2) {
       rec.openedUntilMs = nowMs + 90_000;
     } else if (status >= 400 && status < 500 && consecutive >= 4) {
       rec.openedUntilMs = nowMs + 60_000;
@@ -618,6 +621,7 @@ export class ProviderCircuitBreaker {
         rec.openedUntilMs = 0;
         rec.lastError = null;
         rec.lastStatus = null;
+        rec.consecutiveFailures = 0;
       }
       if (provider === 'nvidia_nim') nimKeyPool.reset();
       if (provider === 'gemini_free') geminiKeyPool.reset();
@@ -629,6 +633,7 @@ export class ProviderCircuitBreaker {
       rec.openedUntilMs = 0;
       rec.lastError = null;
       rec.lastStatus = null;
+      rec.consecutiveFailures = 0;
     }
     nimKeyPool.reset();
     geminiKeyPool.reset();
@@ -1151,7 +1156,12 @@ async function checkFirstOutput(
       signal.removeEventListener('abort', cancel);
       reader.releaseLock();
     }
-    const json = JSON.parse(text);
+    let json: any;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      return invalid('Invalid JSON response from AI provider');
+    }
     const error = responseError(json);
     if (error) return error;
     const choice = json?.choices?.[0];
@@ -1189,7 +1199,13 @@ async function checkFirstOutput(
         const data = raw.replace(/^data:\s*/, '');
         if (!data) continue;
         if (data === '[DONE]') return invalid('AI stream ended before generation');
-        const obj = JSON.parse(data);
+        let obj: any;
+        try {
+          obj = JSON.parse(data);
+        } catch {
+          // Skip SSE keepalive/comment or non-JSON lines without triggering false failover.
+          continue;
+        }
         const error = responseError(obj);
         if (error) return error;
         const delta = obj?.choices?.[0]?.delta;
@@ -1329,7 +1345,7 @@ export async function dispatchMultiProviderChat(params: {
   let rateLimitSpillCount = 0;
   if (!isPinned && candidateProviders.length > 1) {
     const withTokens = candidateProviders.filter((p) => {
-      const keyCount = deepdive ? 1 : Math.max(1, getProviderApiKeysAndPool(p, env).keys.length);
+      const keyCount = Math.max(1, getProviderApiKeysAndPool(p, env).keys.length);
       return rateLimiter.getAvailableTokens(p, nowMs, keyCount) >= 1;
     });
     if (withTokens.length > 0) {
@@ -1372,7 +1388,7 @@ export async function dispatchMultiProviderChat(params: {
     }
   }
   const dispatchStartMs = Date.now();
-  const deadline = dispatchStartMs + (rapid ? 15_000 : deep ? 65_000 : 30_000);
+  const deadline = dispatchStartMs + (rapid ? 15_000 : deep ? 40_000 : 25_000);
   let lastWafBlocked = false;
 
   for (let pIdx = 0; pIdx < candidateProviders.length; pIdx++) {
@@ -1380,7 +1396,7 @@ export async function dispatchMultiProviderChat(params: {
     const hasMoreProviders = pIdx + 1 < candidateProviders.length;
     const { keys: allKeys, pool } = getProviderApiKeysAndPool(provider, env);
     if (allKeys.length === 0) continue;
-    const keyMultiplier = deepdive ? 1 : Math.max(1, allKeys.length);
+    const keyMultiplier = Math.max(1, allKeys.length);
     const candidateKeys = pool ? pool.getCandidateKeys(allKeys, nowMs) : allKeys;
     if (candidateKeys.length === 0) continue;
     const baseUrl = getProviderBaseUrl(provider, env);
@@ -1445,7 +1461,7 @@ export async function dispatchMultiProviderChat(params: {
       const remainingAtModel = deadline - Date.now();
       if (remainingAtModel <= 0) break;
       const allowedKeys = candidateKeys.filter(k => !authFailedKeys.has(k));
-      const usableKeys = deepdive ? allowedKeys.slice(0,1) : allowedKeys;
+      const usableKeys = deepdive ? allowedKeys.slice(0, 2) : allowedKeys;
       if (usableKeys.length === 0) break;
       if (!rateLimiter.tryConsume(provider, params.nowMs ?? Date.now(), 1, keyMultiplier)) {
         rateLimitSpillCount++;
@@ -1484,7 +1500,7 @@ export async function dispatchMultiProviderChat(params: {
           }
           params.signal.addEventListener('abort', onOuterAbort, { once: true });
         }
-        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, rapid ? 5500 : deep ? 18_000 : 12_000);
+        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, rapid ? 5500 : deep ? 12_000 : 8_000);
         const attemptTimer = setTimeout(() => {
           attemptController.abort(new Error(`Upstream attempt timed out after ${attemptTimeoutMs}ms`));
         }, attemptTimeoutMs);
@@ -1515,33 +1531,33 @@ export async function dispatchMultiProviderChat(params: {
               modelId,
               ...VERTEX_EXPRESS_FALLBACK_MODELS.filter((m) => m !== modelId),
             ];
-            const nativeGeminiBody = openAiChatBodyToGeminiGenerateContent(
-              {
-                ...providerBody,
-                ...(deepdive ? { deepdive: true } : {}),
-                reasoning_effort: rapid ? 'off' : params.effectiveEffort,
-              },
-              { model: activeModel },
-            );
-            const vertexBody = JSON.stringify(nativeGeminiBody);
-            let vertexBodyNoThinking: string | null = null;
-            const getBodyWithoutThinking = () => {
-              if (vertexBodyNoThinking === null) {
-                const clone: Record<string, unknown> = { ...nativeGeminiBody };
-                const gc = clone.generationConfig;
-                if (gc && typeof gc === 'object') {
-                  const { thinkingConfig: _drop, ...restCfg } = gc as Record<string, unknown>;
-                  if (Object.keys(restCfg).length > 0) clone.generationConfig = restCfg;
-                  else delete clone.generationConfig;
-                }
-                vertexBodyNoThinking = JSON.stringify(clone);
-              }
-              return vertexBodyNoThinking;
-            };
             resp = new Response('Vertex Express model unavailable', { status: 404 });
             for (const vModel of vertexCandidates) {
               activeModel = vModel;
               effortPlan = resolveProviderEffortPlan(provider, activeModel, params.effectiveEffort, { rapid });
+              const nativeGeminiBody = openAiChatBodyToGeminiGenerateContent(
+                {
+                  ...providerBody,
+                  ...(deepdive ? { deepdive: true } : {}),
+                  reasoning_effort: rapid ? 'off' : params.effectiveEffort,
+                },
+                { model: vModel },
+              );
+              const vertexBody = JSON.stringify(nativeGeminiBody);
+              let vertexBodyNoThinking: string | null = null;
+              const getBodyWithoutThinking = () => {
+                if (vertexBodyNoThinking === null) {
+                  const clone: Record<string, unknown> = { ...nativeGeminiBody };
+                  const gc = clone.generationConfig;
+                  if (gc && typeof gc === 'object') {
+                    const { thinkingConfig: _drop, ...restCfg } = gc as Record<string, unknown>;
+                    if (Object.keys(restCfg).length > 0) clone.generationConfig = restCfg;
+                    else delete clone.generationConfig;
+                  }
+                  vertexBodyNoThinking = JSON.stringify(clone);
+                }
+                return vertexBodyNoThinking;
+              };
               const vertexUrl = buildGeminiGenerateContentUrl(vModel, apiKey, {
                 stream: wantsStream,
                 env,
@@ -1699,7 +1715,7 @@ export async function dispatchMultiProviderChat(params: {
           if ([401, 402, 403].includes(resp.status)) {
             pool?.recordFailure(apiKey, resp.status, null, Date.now());
             authFailedKeys.add(apiKey);
-            if (hasMoreKeys) continue;
+            if (hasMoreKeys && !deepdive) continue;
             breakModelLoop = true;
             break;
           }
@@ -1794,14 +1810,14 @@ export async function dispatchMultiProviderChat(params: {
             pool?.recordFailure(apiKey, 0, null, Date.now());
             providerErroredStatus = 504;
             providerErrSummary = 'First output timed out';
-            if (hasMoreKeys) continue;
             breakModelLoop = true;
             break;
           }
           pool?.recordFailure(apiKey, 0, null, Date.now());
           providerErroredStatus = 0;
           providerErrSummary = String((err as any)?.message || err);
-          continue;
+          breakModelLoop = true;
+          break;
         } finally {
           clearTimeout(attemptTimer);
           if (!keepAbortWired) {

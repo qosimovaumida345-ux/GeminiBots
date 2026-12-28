@@ -25,6 +25,7 @@ import {
 } from '../lib/voiceProfile';
 import {
   captureAmbientNoiseFloor,
+  compressVoiceClip,
   startLiveVadCapture,
   type LiveVadController,
   type RecordedVoiceClip,
@@ -241,10 +242,10 @@ function readShowcasePreviewParam(): boolean {
 function DeepDiveShowcaseBoard() {
   const sizes = [160, 54, 28, 22] as const;
   const states = [
-    { key: 'idle', label: 'Idle', detail: 'Calm sapphire-cyan glass glow' },
-    { key: 'listening', label: 'Listening', detail: 'Aqua-emerald acoustic pulse' },
-    { key: 'model', label: 'Thinking', detail: 'Orbital sonar rotation' },
-    { key: 'action', label: 'Action', detail: 'Electric-cyan precision beacon' },
+    { key: 'idle', label: 'Idle', detail: 'Calm mint/seafoam cloud glow' },
+    { key: 'listening', label: 'Listening', detail: 'Emerald acoustic wave pulse' },
+    { key: 'model', label: 'Thinking', detail: 'Seafoam shimmer rotation' },
+    { key: 'action', label: 'Action', detail: 'Emerald precision beacon' },
   ] as const;
 
   return (
@@ -254,7 +255,7 @@ function DeepDiveShowcaseBoard() {
           <SkydiveEmblem size={44} active animated state="model" />
           <div>
             <h1>DeepDive</h1>
-            <p>Original abyssal-glass depth-lens &amp; sonar prism identity</p>
+            <p>Approved mint/seafoam cloud &amp; dark inward chevron identity</p>
           </div>
         </header>
 
@@ -536,6 +537,9 @@ export async function runDeepDiveVoiceTurn(params: {
     gate_ms: number;
     encode_ms: number;
     prepare_ms?: number;
+    ended_age_ms?: number;
+    trailing_trim_ms?: number;
+    skip_echo_check?: boolean;
     mic_envelope?: number[][];
   };
   durationMs?: number;
@@ -568,19 +572,6 @@ export async function runDeepDiveVoiceTurn(params: {
     screen_consent: !!params.consent,
     spoken_languages: params.consent?.languages,
   };
-  if (params.packet) {
-    const next = await client.deepDive('voice_turn', {
-      id, lang, hwnd, profile, ...params.packet, ...permissions, duration_ms: Math.round(durationMs ?? 0),
-    }, signal);
-    if (signal?.aborted || (isCurrent && !isCurrent())) return {kind:'noise'};
-    if (next.reason === 'noise') return {kind:'noise'};
-    if (!next.id) {
-      const reason=next.reason || 'unverified';
-      return isFatalVoiceReason(reason)?{kind:'fatal',reason}:{kind:'error',reason};
-    }
-    if(next.heard_text)onTranscript?.(next.heard_text);
-    return {kind:'submitted',state:next};
-  }
   let activeId = id;
   let refreshedStale = false;
 
@@ -596,6 +587,30 @@ export async function runDeepDiveVoiceTurn(params: {
     }
     return null;
   };
+
+  if (params.packet) {
+    let next = await client.deepDive('voice_turn', {
+      id: activeId, lang, hwnd, profile, ...params.packet, ...permissions, duration_ms: Math.round(durationMs ?? 0),
+    }, signal);
+    if (signal?.aborted || (isCurrent && !isCurrent())) return {kind:'noise'};
+    if (next.reason === 'stale') {
+      const freshId = await refreshTurnId();
+      if (signal?.aborted || (isCurrent && !isCurrent())) return { kind: 'noise' };
+      if (freshId) {
+        next = await client.deepDive('voice_turn', {
+          id: freshId, lang, hwnd, profile, ...params.packet, ...permissions, duration_ms: Math.round(durationMs ?? 0),
+        }, signal);
+        if (signal?.aborted || (isCurrent && !isCurrent())) return { kind: 'noise' };
+      }
+    }
+    if (next.reason === 'noise') return {kind:'noise'};
+    if (!next.id) {
+      const reason=next.reason || 'unverified';
+      return isFatalVoiceReason(reason)?{kind:'fatal',reason}:{kind:'error',reason};
+    }
+    if(next.heard_text)onTranscript?.(next.heard_text);
+    return {kind:'submitted',state:next};
+  }
 
   let res = await client.deepDive('audio', { id: activeId, lang, audio: wavBase64, ...permissions }, signal);
   if (isCurrent && !isCurrent()) return { kind: 'noise' };
@@ -1003,7 +1018,12 @@ function DeepDiveWindowInner({
     const read = async () => {
       try {
         const r = await client.deepDive('status', {id:state.id,after_revision:revision},pending.signal);
-        if (!live || tag !== epoch.current || r.id !== state.id) return;
+        if (!live || tag !== epoch.current) return;
+        if (r.id && r.id !== state.id) {
+          stateIdRef.current = r.id;
+          setState(r);
+          return;
+        }
         const next = revisionOf(r);
         if (next === undefined || next !== revision || r.phase !== state.phase) setState(r);
         revision = next;
@@ -1401,8 +1421,25 @@ function DeepDiveWindowInner({
     } catch (err) {
       if (epoch.current === tag) {
         const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError' || /timed out|timeout/i.test(err.message));
-        setHint(isTimeout ? 'timeout' : 'unverified');
+        const errReason = isTimeout ? 'timeout' : 'unverified';
+        setHint(errReason);
+        setState((prev) => ({
+          ...prev,
+          phase: 'error',
+          orb_state: 'idle',
+          status_label: null,
+          reason: errReason,
+        }));
         expand(true);
+        void client
+          .deepDive('status')
+          .then((status) => {
+            if (epoch.current === tag && status?.id) {
+              stateIdRef.current = status.id;
+              setState(status);
+            }
+          })
+          .catch(() => {});
       }
     } finally {
       if (epoch.current === tag) setSending(false);
@@ -1530,6 +1567,11 @@ function DeepDiveWindowInner({
         expand(true);
         return;
       }
+      const localModelCached = Boolean(
+        (prepared as any)?.local_cached ||
+          (prepared as any)?.models_cached ||
+          (prepared as any)?.engine === 'local',
+      );
       setHint(current => current === 'stt_loading' ? '' : current);
       const ctrl = await startLiveVadCapture({
         oneTurn: false,
@@ -1639,6 +1681,7 @@ function DeepDiveWindowInner({
           }
           if (myCommit !== committedSeq || session !== stateIdRef.current) return;
           const gate_ms = Math.round(performance.now() - gateStart);
+          const ended_age_ms = Math.max(0, Math.round((clip.vadMs ?? 0) + gate_ms));
           voiceRef.current = 'audio';
           setVoice('audio');
           let nextPhaseAfterCommit = phaseRef.current;
@@ -1647,12 +1690,22 @@ function DeepDiveWindowInner({
           audio.current = abort;
           try {
             const activeConsent = consentRef.current;
+            const encStart = performance.now();
+            // Preserve lossless 16 kHz WAV for cached local sherpa-onnx; compress to Ogg Opus for Cloud STT uploads.
+            const encoded = localModelCached
+              ? { audio: clip.wavBase64, format: 'wav' }
+              : await compressVoiceClip(clip);
+            const encode_ms = Math.round(performance.now() - encStart);
             const outcome = await runDeepDiveVoiceTurn({
               packet: {
-                // Lossless mono 16 kHz PCM, sent only to the local sidecar.
-                audio: clip.wavBase64, format: 'wav', encode_ms: 0,
+                audio: encoded.audio,
+                format: encoded.format,
+                encode_ms,
                 vad_ms: clip.vadMs ?? 0,
                 gate_ms,
+                ended_age_ms,
+                trailing_trim_ms: Math.max(0, Math.round((clip as any).trailingTrimMs ?? 0)),
+                skip_echo_check: Boolean(verdict.accepted && verdict.echoDetected === false && ended_age_ms < 900),
                 prepare_ms: Math.round(performance.now() - gateStart),
                 mic_envelope: micEnvelope,
               },
@@ -1747,8 +1800,25 @@ function DeepDiveWindowInner({
             turnFailed = true;
             if (myMicEpoch === micEpoch.current && turnEpoch === epoch.current && !micMutedRef.current) {
               const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError' || /timed out|timeout/i.test(err.message));
-              setHint(isTimeout ? 'timeout' : 'unverified');
+              const errReason = isTimeout ? 'timeout' : 'unverified';
+              setHint(errReason);
+              setState((prev) => ({
+                ...prev,
+                phase: 'error',
+                orb_state: 'idle',
+                status_label: null,
+                reason: errReason,
+              }));
               expand(true);
+              void activeClient
+                .deepDive('status')
+                .then((status) => {
+                  if (myMicEpoch === micEpoch.current && turnEpoch === epoch.current && status?.id) {
+                    stateIdRef.current = status.id;
+                    setState(status);
+                  }
+                })
+                .catch(() => {});
             }
           } finally {
             if (audio.current === abort) audio.current = null;

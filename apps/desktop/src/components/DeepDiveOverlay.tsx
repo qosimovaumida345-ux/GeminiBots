@@ -746,7 +746,7 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
       const isArrow = kind === 'arrow';
       const markerId = isArrow ? `dd-arrow-head-${idx}` : '';
       if (isArrow) {
-        arrowDefs.push({ id: markerId, color: safeColor || '#38BDF8' });
+        arrowDefs.push({ id: markerId, color: safeColor || '#10B981' });
       }
       svgElements.push(
         <g key={key} className="dd-svg-mark-group">

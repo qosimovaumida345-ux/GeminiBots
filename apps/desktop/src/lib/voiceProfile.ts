@@ -690,34 +690,19 @@ export function verifySpeakerAgainstProfile(
     return { accepted: false, score: 0, reason: 'pc_audio_echo' };
   }
 
-  if (!features || (features.voicedRatio < 0.12 && features.spectralFlatness > 0.55)) {
+  const durationMs = opts?.durationMs ?? features?.durationMs ?? 0;
+  const isShortCommand = durationMs > 0 && durationMs < 600;
+  if (
+    !features ||
+    (features.voicedRatio < 0.12 &&
+      features.spectralFlatness > 0.55 &&
+      !(isShortCommand && (features.speechRms ?? 0) >= 0.008))
+  ) {
     return { accepted: false, score: 0, reason: 'non_speech' };
   }
 
   if (strictness === 'off') {
     return { accepted: true, score: 1, reason: 'ok' };
-  }
-
-  // 2. External phone speakerphone forensics (band-limited 300-3400 Hz telephony energy).
-  const durationMs = opts?.durationMs ?? features.durationMs ?? 0;
-  const telRatio = Number.isFinite(features.telephonyBandRatio) ? features.telephonyBandRatio : 0;
-  const lowRatio = Number.isFinite(features.lowBandRatio) ? features.lowBandRatio : 1;
-  const highRatio = Number.isFinite(features.highBandRatio) ? features.highBandRatio : 1;
-  // Detect band-limited telephony playback relative to the calibrated mic's real low end.
-  const classicNarrowband =
-    profile?.lowBandRatio &&
-    profile.lowBandRatio >= 0.08 &&
-    telRatio >= 0.95 &&
-    lowRatio < Math.min(0.02, profile.lowBandRatio * 0.25) &&
-    highRatio < 0.02;
-  const relativeBandpassSpoof =
-    profile?.lowBandRatio &&
-    profile.lowBandRatio >= 0.12 &&
-    telRatio >= 0.88 &&
-    lowRatio < profile.lowBandRatio * 0.55 &&
-    highRatio < 0.025;
-  if ((classicNarrowband || relativeBandpassSpoof) && durationMs >= 450) {
-    return { accepted: false, score: 0.15, reason: 'external_speaker' };
   }
 
   const effectivePeak = Math.max(systemAudioPeak, windowMaxPeak);
@@ -727,6 +712,29 @@ export function verifySpeakerAgainstProfile(
       : echoCorr >= 0.25 || (commActive && echoCorr >= 0.20);
   const speakerActive =
     hasEchoEvidence && (effectivePeak >= 0.14 || (commActive && effectivePeak >= 0.06));
+
+  // 2. External phone speakerphone forensics (band-limited 300-3400 Hz telephony energy).
+  // Exempt short (<600 ms) commands ("stop", "bos", "och") and only apply soft relative
+  // bandpass heuristic when speaker energy is high to avoid rejecting normal headset speech.
+  const telRatio = Number.isFinite(features.telephonyBandRatio) ? features.telephonyBandRatio : 0;
+  const lowRatio = Number.isFinite(features.lowBandRatio) ? features.lowBandRatio : 1;
+  const highRatio = Number.isFinite(features.highBandRatio) ? features.highBandRatio : 1;
+  const classicNarrowband =
+    profile?.lowBandRatio &&
+    profile.lowBandRatio >= 0.08 &&
+    telRatio >= 0.95 &&
+    lowRatio < Math.min(0.02, profile.lowBandRatio * 0.25) &&
+    highRatio < 0.02;
+  const relativeBandpassSpoof =
+    speakerActive &&
+    profile?.lowBandRatio &&
+    profile.lowBandRatio >= 0.12 &&
+    telRatio >= 0.88 &&
+    lowRatio < profile.lowBandRatio * 0.55 &&
+    highRatio < 0.025;
+  if ((classicNarrowband || relativeBandpassSpoof) && durationMs >= 600) {
+    return { accepted: false, score: 0.15, reason: 'external_speaker' };
+  }
 
   if (profile === null) {
     if (hasEchoEvidence && Math.max(systemAudioPeak, windowMaxPeak) >= 0.12) {
@@ -786,8 +794,17 @@ export function verifySpeakerAgainstProfile(
   let pitchCompat = 0.72;
   let f0DiffHz = 0;
   if (hasPitch) {
-    const effectiveTol = clamp(profile.f0ToleranceHz || 42, 36, 60);
-    f0DiffHz = Math.abs(features.f0MedianHz - profile.f0MedianHz);
+    const effectiveTol = clamp(profile.f0ToleranceHz || 48, 40, 72);
+    const rawDiff = Math.abs(features.f0MedianHz - profile.f0MedianHz);
+    const doubledDiff = Math.abs(features.f0MedianHz - profile.f0MedianHz * 2);
+    const halvedDiff = Math.abs(features.f0MedianHz - profile.f0MedianHz * 0.5);
+    // Treat clean octave-doubling / halving pitch-tracker artifacts as equivalent to the fundamental.
+    const octaveTolerance = Math.max(24, profile.f0MedianHz * 0.12);
+    if (doubledDiff <= octaveTolerance || halvedDiff <= octaveTolerance * 0.6) {
+      f0DiffHz = Math.min(rawDiff, doubledDiff, halvedDiff);
+    } else {
+      f0DiffHz = rawDiff;
+    }
     pitchCompat = Math.exp(-0.5 * ((f0DiffHz / effectiveTol) ** 2));
   }
 
@@ -820,17 +837,19 @@ export function verifySpeakerAgainstProfile(
 
   const minScore =
     strictness === 'strict'
-      ? (speakerActive ? 0.80 : 0.72)
-      : (speakerActive ? 0.70 : 0.60);
-  const maxF0DiffHz = strictness === 'strict' ? 40 : 55;
-  const minCep = strictness === 'strict' ? 0.30 : 0.20;
-  const rejected = speakerActive
-    ? score < minScore ||
-      features.speechRms < profile.startThreshold * 1.15 ||
-      (hasPitch && f0DiffHz > maxF0DiffHz)
-    : score < minScore ||
-      cepstralSim < minCep ||
-      (hasPitch && f0DiffHz > maxF0DiffHz);
+      ? (speakerActive ? 0.76 : 0.66)
+      : (speakerActive ? 0.68 : 0.58);
+  const maxF0DiffHz = strictness === 'strict' ? 68 : 80;
+  const minCep = strictness === 'strict' ? 0.26 : 0.20;
+  const rejected = isShortCommand && !speakerActive
+    ? score < Math.min(minScore, 0.45) && cepstralSim < 0.15
+    : speakerActive
+      ? score < minScore ||
+        features.speechRms < profile.startThreshold * 1.15 ||
+        (hasPitch && f0DiffHz > maxF0DiffHz)
+      : score < minScore ||
+        cepstralSim < minCep ||
+        (hasPitch && f0DiffHz > maxF0DiffHz);
 
   if (rejected) {
     return {

@@ -47,15 +47,30 @@ export async function recordCloudChatAudit(
     totalTokens?: number;
     latencyMs?: number;
     status?: string;
+    traceId?: string | null;
+    resolvedProvider?: string | null;
+    resolvedModel?: string | null;
+    failoverCount?: number;
+    ttftMs?: number | null;
+    routingMs?: number | null;
+    totalMs?: number | null;
+    errorCode?: string | null;
   },
 ): Promise<void> {
   try {
+    const latencyRounded = Math.max(0, Math.round(entry.latencyMs ?? entry.totalMs ?? 0));
+    const totalRounded =
+      entry.totalMs !== undefined && entry.totalMs !== null
+        ? Math.max(0, Math.round(entry.totalMs))
+        : latencyRounded;
     await db.query(
       `INSERT INTO cloud_chat_audit(
          id, user_id, user_email, conversation_id, device_id, client_app,
          model_id, provider_tier, user_message, assistant_response, reasoning_summary,
-         prompt_tokens, completion_tokens, total_tokens, latency_ms, status
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+         prompt_tokens, completion_tokens, total_tokens, latency_ms, status,
+         trace_id, resolved_provider, resolved_model, failover_count,
+         ttft_ms, routing_ms, total_ms, error_code
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
       [
         `caud_${crypto.randomUUID()}`,
         entry.userId,
@@ -71,14 +86,123 @@ export async function recordCloudChatAudit(
         Math.max(0, Math.round(entry.promptTokens ?? 0)),
         Math.max(0, Math.round(entry.completionTokens ?? 0)),
         Math.max(0, Math.round(entry.totalTokens ?? 0)),
-        Math.max(0, Math.round(entry.latencyMs ?? 0)),
+        latencyRounded,
         entry.status || 'completed',
+        entry.traceId ?? null,
+        entry.resolvedProvider ?? null,
+        entry.resolvedModel ?? null,
+        Math.max(0, Math.round(entry.failoverCount ?? 0)),
+        entry.ttftMs !== undefined && entry.ttftMs !== null
+          ? Math.max(0, Math.round(entry.ttftMs))
+          : null,
+        entry.routingMs !== undefined && entry.routingMs !== null
+          ? Math.max(0, Math.round(entry.routingMs))
+          : null,
+        totalRounded,
+        entry.errorCode ?? null,
       ],
     );
   } catch (err) {
     // Audit persistence must never fail a user chat completion.
     console.error('[chatAudit] failed to persist chat audit:', err);
   }
+}
+
+export interface RedactedTraceRow {
+  id: string;
+  trace_id: string | null;
+  user_id: string;
+  model_id: string;
+  provider_tier: string;
+  resolved_provider: string | null;
+  resolved_model: string | null;
+  failover_count: number;
+  ttft_ms: number | null;
+  routing_ms: number | null;
+  total_ms: number;
+  status: string;
+  error_code: string | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  created_at: string;
+}
+
+export async function queryCloudTraces(
+  db: DbAdapter,
+  opts: {
+    userId?: string;
+    traceId?: string;
+    stage?: 'routing' | 'ttft' | 'total';
+    minMs?: number;
+    limit?: number;
+  } = {},
+): Promise<RedactedTraceRow[]> {
+  const limit = Math.min(200, Math.max(1, Number(opts.limit || 50)));
+  const params: any[] = [];
+  const clauses: string[] = [];
+
+  if (opts.userId) {
+    params.push(opts.userId);
+    clauses.push(`user_id = $${params.length}`);
+  }
+  if (opts.traceId && opts.traceId.trim()) {
+    params.push(opts.traceId.trim());
+    clauses.push(`trace_id = $${params.length}`);
+  }
+
+  const stageColumn =
+    opts.stage === 'routing'
+      ? 'routing_ms'
+      : opts.stage === 'ttft'
+        ? 'ttft_ms'
+        : opts.stage === 'total'
+          ? 'COALESCE(total_ms, latency_ms, 0)'
+          : null;
+
+  if (stageColumn && opts.stage !== 'total') {
+    clauses.push(`${stageColumn} IS NOT NULL`);
+  }
+  if (typeof opts.minMs === 'number' && Number.isFinite(opts.minMs) && opts.minMs >= 0) {
+    params.push(Math.round(opts.minMs));
+    clauses.push(`${stageColumn ?? 'COALESCE(total_ms, latency_ms, 0)'} >= $${params.length}`);
+  }
+
+  params.push(limit);
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const res = await db.query<any>(
+    `SELECT id, trace_id, user_id, model_id, provider_tier, resolved_provider, resolved_model,
+            failover_count, ttft_ms, routing_ms, total_ms, latency_ms, status, error_code,
+            prompt_tokens, completion_tokens, total_tokens, created_at
+     FROM cloud_chat_audit
+     ${whereSql}
+     ORDER BY created_at DESC
+     LIMIT $${params.length}`,
+    params,
+  );
+
+  return res.rows.map((r) => ({
+    id: String(r.id),
+    trace_id: r.trace_id ? String(r.trace_id) : null,
+    user_id: String(r.user_id),
+    model_id: String(r.model_id || 'gemini-4-neon'),
+    provider_tier: String(r.provider_tier || 'none'),
+    resolved_provider: r.resolved_provider ? String(r.resolved_provider) : null,
+    resolved_model: r.resolved_model ? String(r.resolved_model) : null,
+    failover_count: Number(r.failover_count ?? 0),
+    ttft_ms: r.ttft_ms === null || r.ttft_ms === undefined ? null : Number(r.ttft_ms),
+    routing_ms: r.routing_ms === null || r.routing_ms === undefined ? null : Number(r.routing_ms),
+    total_ms:
+      r.total_ms === null || r.total_ms === undefined
+        ? Number(r.latency_ms ?? 0)
+        : Number(r.total_ms),
+    status: String(r.status || 'completed'),
+    error_code: r.error_code ? String(r.error_code) : null,
+    prompt_tokens: Number(r.prompt_tokens ?? 0),
+    completion_tokens: Number(r.completion_tokens ?? 0),
+    total_tokens: Number(r.total_tokens ?? 0),
+    created_at: toIsoString(r.created_at),
+  }));
 }
 
 export interface UnifiedAuditChatRow {

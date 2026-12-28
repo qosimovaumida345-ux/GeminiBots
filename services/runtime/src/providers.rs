@@ -499,6 +499,14 @@ pub struct CompletionResult {
     pub route_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -820,6 +828,46 @@ pub fn gemini_4_studio_catalog(now: &str) -> Vec<ModelMetadata> {
         .collect()
 }
 
+pub fn normalize_byok_provider_kind(provider_id: &str, kind: &str, base_url: &str) -> String {
+    let pid = provider_id.trim().to_ascii_lowercase();
+    let k = kind.trim().to_ascii_lowercase();
+    let url = base_url.trim().to_ascii_lowercase();
+    if k == "openai_compat" || k.is_empty() {
+        if pid == "openai" || url.contains("api.openai.com") {
+            return "openai".to_string();
+        }
+        if pid == "groq" || url.contains("api.groq.com") {
+            return "groq".to_string();
+        }
+        if pid == "cloudflare_ai" || url.contains("api.cloudflare.com") {
+            return "cloudflare_workers_ai".to_string();
+        }
+    }
+    kind.to_string()
+}
+
+pub fn sanitize_json_schema_for_gemini(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "$schema" | "additionalProperties" | "$defs" | "definitions" | "default" | "const"
+                ) {
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_json_schema_for_gemini(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(sanitize_json_schema_for_gemini).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 pub fn list_providers(db: &Database) -> Result<Vec<ProviderConfig>> {
     let mut out = {
         let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
@@ -856,6 +904,7 @@ pub fn list_providers(db: &Database) -> Result<Vec<ProviderConfig>> {
 
     let has_cloud_session = crate::google_auth::has_cloud_or_google_auth(db);
     for p in &mut out {
+        p.kind = normalize_byok_provider_kind(&p.id, &p.kind, &p.base_url);
         if p.id == "gemini_studio" {
             let ready = p.has_key || has_cloud_session;
             p.has_key = ready;
@@ -2222,6 +2271,49 @@ fn apply_studio_reasoning_params(
                 body["reasoning"] = json!({ "effort": mapped, "exclude": false });
             }
         }
+    } else if effective_kind == "groq" {
+        let requested = if opts.disable_thinking {
+            Some("off".to_string())
+        } else {
+            opts.reasoning_effort
+                .map(|r| r.trim().to_ascii_lowercase())
+                .filter(|r| matches!(r.as_str(), "off" | "low" | "medium" | "high" | "xhigh" | "max" | "adaptive"))
+        };
+        if let Some(explicit) = requested {
+            let lower_m = effective_model_id.to_ascii_lowercase();
+            let (supports_r, _, _) = infer_model_reasoning_capabilities("groq", effective_model_id);
+            if lower_m.contains("qwen3") || lower_m.contains("qwen/") {
+                body["reasoning_effort"] = json!(if explicit == "off" { "none" } else { "default" });
+            } else if supports_r || lower_m.contains("gpt-oss") || lower_m.contains("deepseek-r1") {
+                let mapped = match explicit.as_str() {
+                    "off" => "none",
+                    "max" | "adaptive" | "xhigh" => "high",
+                    other => other,
+                };
+                body["reasoning_effort"] = json!(mapped);
+            }
+        }
+    } else if effective_kind == "cloudflare_workers_ai" {
+        let requested = if opts.disable_thinking {
+            Some("off".to_string())
+        } else {
+            opts.reasoning_effort
+                .map(|r| r.trim().to_ascii_lowercase())
+                .filter(|r| matches!(r.as_str(), "off" | "low" | "medium" | "high" | "xhigh" | "max" | "adaptive"))
+        };
+        if let Some(explicit) = requested {
+            let lower_m = effective_model_id.to_ascii_lowercase();
+            if explicit == "off"
+                && (lower_m.contains("gemma-4")
+                    || lower_m.contains("qwen")
+                    || lower_m.contains("deepseek")
+                    || lower_m.contains("glm"))
+            {
+                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            } else if lower_m.contains("gemma-4") || lower_m.contains("qwen3") || lower_m.contains("deepseek") {
+                body["chat_template_kwargs"] = json!({ "enable_thinking": explicit != "off" });
+            }
+        }
     } else if matches!(
         effective_kind,
         "openai" | "openai_compat" | "azure_openai" | "deepseek" | "xai" | "ollama" | "ollama_local" | "lmstudio" | "lmstudio_local"
@@ -2369,7 +2461,7 @@ fn apply_safe_studio_sampling(
         let rounded = (clamped * 1000.0).round() / 1000.0;
         body["temperature"] = json!(rounded);
     } else {
-        body["temperature"] = json!(0.92);
+        body["temperature"] = json!(0.4);
     }
     if is_studio_cloud {
         let clamped_top_p = body
@@ -2588,6 +2680,71 @@ where
     }
 }
 
+pub(crate) fn build_openai_compat_request_body(
+    effective_kind: &str,
+    effective_base_url: &str,
+    effective_model_id: &str,
+    oai_msgs: Vec<Value>,
+    tools: &[ToolDefinition],
+    max_tokens: u64,
+    temperature: Option<f32>,
+    opts: &CompletionRequestOptions<'_>,
+    deepdive: bool,
+) -> Value {
+    let is_cerebras = effective_base_url.to_ascii_lowercase().contains("api.cerebras.ai");
+    let is_ollama_url = effective_base_url.contains(":11434");
+    let lower_m = effective_model_id.to_ascii_lowercase();
+    let short_m = lower_m.rsplit('/').next().unwrap_or(&lower_m);
+    let use_max_completion_tokens = is_cerebras
+        || (matches!(effective_kind, "openai" | "azure_openai")
+            && (short_m.starts_with("o1")
+                || short_m.starts_with("o3")
+                || short_m.starts_with("o4")
+                || short_m.starts_with("gpt-5")));
+    let effective_max_tokens = if is_cerebras {
+        max_tokens.clamp(1, 4_096)
+    } else {
+        effective_min_max_tokens(effective_model_id, max_tokens)
+    };
+    let mut body = json!({
+        "model": effective_model_id,
+        "messages": oai_msgs,
+        "stream": true,
+    });
+    if matches!(
+        effective_kind,
+        "gemini_cloud" | "openai" | "groq" | "openrouter" | "cloudflare_workers_ai"
+    ) {
+        body["stream_options"] = json!({ "include_usage": true });
+    }
+    if use_max_completion_tokens {
+        body["max_completion_tokens"] = json!(effective_max_tokens);
+    } else {
+        body["max_tokens"] = json!(effective_max_tokens);
+    }
+    let eff_kind_for_params = if is_ollama_url { "ollama_local" } else { effective_kind };
+    apply_studio_reasoning_params(&mut body, eff_kind_for_params, effective_model_id, opts);
+    apply_safe_studio_sampling(&mut body, effective_kind, effective_model_id, temperature.map(f64::from));
+    if !tools.is_empty() {
+        body["tools"] = json!(tools
+            .iter()
+            .map(|t| json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters
+                }
+            }))
+            .collect::<Vec<_>>());
+        body["tool_choice"] = json!("auto");
+    }
+    if deepdive {
+        body["deepdive"] = json!(true);
+    }
+    body
+}
+
 pub async fn chat_completion_stream_with_options<F>(
     db: &Database,
     provider_id: &str,
@@ -2597,15 +2754,53 @@ pub async fn chat_completion_stream_with_options<F>(
     max_tokens: u64,
     temperature: Option<f32>,
     opts: CompletionRequestOptions<'_>,
+    on_delta: F,
+) -> Result<CompletionResult>
+where
+    F: FnMut(StreamDelta) + Send,
+{
+    chat_completion_stream_with_options_and_trace(
+        db,
+        provider_id,
+        model_id,
+        messages,
+        tools,
+        max_tokens,
+        temperature,
+        opts,
+        None,
+        on_delta,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tool_arguments_value_to_string(val: Option<&Value>) -> Option<String> {
+    match val {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Null) | None => None,
+        Some(other) => Some(other.to_string()),
+    }
+}
+
+pub async fn chat_completion_stream_with_options_and_trace<F>(
+    db: &Database,
+    provider_id: &str,
+    model_id: &str,
+    messages: &[ChatMessagePayload],
+    tools: &[ToolDefinition],
+    max_tokens: u64,
+    temperature: Option<f32>,
+    opts: CompletionRequestOptions<'_>,
+    trace_id: Option<&str>,
     mut on_delta: F,
 ) -> Result<CompletionResult>
 where
     F: FnMut(StreamDelta) + Send,
 {
-    use futures::StreamExt;
-
     let provider = get_provider(db, provider_id)?;
-    let deepdive = provider_id == "gemini_studio" && tools.iter().any(|t| t.name == "deepdive_propose");
+    let deepdive = provider_id == "gemini_studio"
+        && (model_id == "skydive-auto" || tools.iter().any(|t| t.name == "deepdive_propose"));
     let key = if deepdive { None } else { load_provider_key(db, provider_id)? };
 
     let (
@@ -2653,8 +2848,9 @@ where
         if provider.requires_key && key.is_none() {
             return Err(anyhow!("API key is missing for {}", provider.name));
         }
+        let norm_kind = normalize_byok_provider_kind(&provider.id, &provider.kind, &provider.base_url);
         (
-            provider.kind.clone(),
+            norm_kind,
             provider.base_url.clone(),
             provider.azure_deployment.clone(),
             provider.azure_api_version.clone(),
@@ -2662,6 +2858,20 @@ where
             model_id.to_string(),
         )
     };
+
+    let req_header_timeout_secs: u64 = if deepdive {
+        20
+    } else if opts.disable_thinking
+        || matches!(
+            opts.reasoning_effort.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("off") | Some("low")
+        )
+    {
+        60
+    } else {
+        90
+    };
+    let stream_idle_timeout = Duration::from_secs(if deepdive { 12 } else { 45 });
 
     let start = Instant::now();
     // Connection-pooled HTTP client: avoids per-turn TLS + DNS + socket setup latency
@@ -2803,7 +3013,7 @@ where
                 let resolved_temp = temperature
                     .filter(|t| t.is_finite())
                     .map(|t| (f64::from(t).clamp(0.0, 1.0) * 1000.0).round() / 1000.0)
-                    .unwrap_or(0.92);
+                    .unwrap_or(0.4);
                 body["temperature"] = json!(resolved_temp);
             }
             if !system_parts.is_empty() {
@@ -2812,17 +3022,43 @@ where
             if !anth_tools.is_empty() {
                 body["tools"] = json!(anth_tools);
             }
+            let key_ring = key
+                .as_deref()
+                .map(parse_byok_key_ring)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_default();
+            let mut key_idx = 0usize;
             let mut attempt = 0u32;
+            let max_attempts = (key_ring.len().saturating_sub(1)).max(2).min(5) as u32;
             let resp = loop {
                 let mut req = client
                     .post(format!("{}/v1/messages", provider.base_url.trim_end_matches('/')))
                     .header("anthropic-version", "2023-06-01")
                     .header(CONTENT_TYPE, "application/json");
-                if let Some(k) = &key {
+                if let Some(k) = key_ring.get(key_idx) {
                     req = req.header("x-api-key", k);
                 }
-                let r = req.json(&body).send().await?;
+                let r = match tokio::time::timeout(
+                    Duration::from_secs(req_header_timeout_secs),
+                    req.json(&body).send(),
+                )
+                .await
+                {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        return Err(anyhow!(
+                            "Anthropic timed out waiting for response headers after {req_header_timeout_secs}s ({model_id})"
+                        ));
+                    }
+                };
                 let code_u16 = r.status().as_u16();
+                let should_rotate_key = key_idx + 1 < key_ring.len()
+                    && (code_u16 == 401 || code_u16 == 429 || (500..=599).contains(&code_u16));
+                if should_rotate_key && attempt < max_attempts {
+                    key_idx += 1;
+                    attempt += 1;
+                    continue;
+                }
                 if is_retryable_http_status(code_u16) && attempt < 2 {
                     let wait = retry_backoff_delay(attempt, parse_retry_after_secs(r.headers()));
                     attempt += 1;
@@ -2903,6 +3139,10 @@ where
                     effort_applied: if thinking_budget.is_some() { opts.reasoning_effort.map(str::to_string) } else { None },
                     route_ms: None,
                     upstream_latency_ms: None,
+                    resolved_provider: Some("anthropic".to_string()),
+                    resolved_model: Some(model_id.to_string()),
+                    failover_count: None,
+                    retry_count: Some(attempt),
                 });
             }
 
@@ -2917,8 +3157,13 @@ where
             let mut buf = String::new();
             let mut byte_stream = resp.bytes_stream();
 
-            while let Some(chunk) = byte_stream.next().await {
-                let bytes = chunk?;
+            while let Some(bytes) = next_sse_chunk_with_timeout(
+                &mut byte_stream,
+                stream_idle_timeout,
+                model_id,
+            )
+            .await?
+            {
                 buf.push_str(&String::from_utf8_lossy(&bytes));
                 while let Some(nl) = buf.find('\n') {
                     let line = buf[..nl].trim().to_string();
@@ -3011,10 +3256,18 @@ where
                 effort_applied: if thinking_budget.is_some() { opts.reasoning_effort.map(str::to_string) } else { None },
                 route_ms: None,
                 upstream_latency_ms: None,
+                resolved_provider: Some("anthropic".to_string()),
+                resolved_model: Some(model_id.to_string()),
+                failover_count: None,
+                retry_count: Some(attempt),
             })
         }
         "gemini_native" => {
-            let k = key.as_deref().unwrap_or_default();
+            let gem_keys = key
+                .as_deref()
+                .map(parse_byok_key_ring)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_default();
             let url = format!(
                 "{}/models/{}:streamGenerateContent?alt=sse",
                 provider.base_url.trim_end_matches('/'),
@@ -3124,7 +3377,7 @@ where
             let resolved_gem_temp = temperature
                 .filter(|t| t.is_finite())
                 .map(|t| (f64::from(t).clamp(0.0, 2.0) * 1000.0).round() / 1000.0)
-                .unwrap_or(0.92);
+                .unwrap_or(0.4);
             gen_cfg["temperature"] = json!(resolved_gem_temp);
             let (gem_supports_r, _, _) = infer_model_reasoning_capabilities("gemini_native", model_id);
             if gem_supports_r {
@@ -3161,21 +3414,42 @@ where
                         json!({
                             "name": t.name,
                             "description": t.description,
-                            "parameters": t.parameters
+                            "parameters": sanitize_json_schema_for_gemini(&t.parameters)
                         })
                     })
                     .collect();
                 body["tools"] = json!([{ "functionDeclarations": decls }]);
             }
+            let mut key_idx = 0usize;
             let mut attempt = 0u32;
+            let max_attempts = (gem_keys.len().saturating_sub(1)).max(2).min(5) as u32;
             let resp = loop {
-                let r = client
-                    .post(&url)
-                    .header("x-goog-api-key", k)
-                    .json(&body)
-                    .send()
-                    .await?;
+                let cur_key = gem_keys.get(key_idx).map(String::as_str).unwrap_or_default();
+                let r = match tokio::time::timeout(
+                    Duration::from_secs(req_header_timeout_secs),
+                    client
+                        .post(&url)
+                        .header("x-goog-api-key", cur_key)
+                        .json(&body)
+                        .send(),
+                )
+                .await
+                {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        return Err(anyhow!(
+                            "Gemini Native timed out waiting for response headers after {req_header_timeout_secs}s ({model_id})"
+                        ));
+                    }
+                };
                 let code_u16 = r.status().as_u16();
+                let should_rotate_key = key_idx + 1 < gem_keys.len()
+                    && (code_u16 == 401 || code_u16 == 429 || (500..=599).contains(&code_u16));
+                if should_rotate_key && attempt < max_attempts {
+                    key_idx += 1;
+                    attempt += 1;
+                    continue;
+                }
                 if is_retryable_http_status(code_u16) && attempt < 2 {
                     let wait = retry_backoff_delay(attempt, parse_retry_after_secs(r.headers()));
                     attempt += 1;
@@ -3206,8 +3480,13 @@ where
             if ct.contains("text/event-stream") {
                 let mut buf = String::new();
                 let mut byte_stream = resp.bytes_stream();
-                while let Some(chunk) = byte_stream.next().await {
-                    let bytes = chunk?;
+                while let Some(bytes) = next_sse_chunk_with_timeout(
+                    &mut byte_stream,
+                    stream_idle_timeout,
+                    model_id,
+                )
+                .await?
+                {
                     buf.push_str(&String::from_utf8_lossy(&bytes));
                     while let Some(nl) = buf.find('\n') {
                         let line = buf[..nl].trim().to_string();
@@ -3296,40 +3575,48 @@ where
                 effort_applied: if gem_supports_r { opts.reasoning_effort.map(str::to_string) } else { None },
                 route_ms: None,
                 upstream_latency_ms: None,
+                resolved_provider: Some("gemini_native".to_string()),
+                resolved_model: Some(model_id.to_string()),
+                failover_count: None,
+                retry_count: Some(attempt),
             })
         }
         _ => {
             // OpenAI-compatible SSE streaming (Gemini Bots Cloud, OpenRouter, OpenAI, Groq, Mistral, Together, Fireworks, DeepSeek, xAI, Ollama, LM Studio, Azure)
             enforce_inkling_image_limit(&effective_model_id, messages)?;
-            let is_cerebras = effective_base_url.to_ascii_lowercase().contains("api.cerebras.ai");
-            let is_ollama_url = effective_base_url.contains(":11434");
-            let (resolved_base_url, resolved_api_key) = if effective_kind == "cloudflare_workers_ai" {
-                if let Some(ref raw_k) = effective_key {
-                    let first_key = parse_byok_key_ring(raw_k).into_iter().next().unwrap_or_default();
-                    let (u, tok) = normalize_cloudflare_account_base_url(&effective_base_url, &first_key);
-                    (u, Some(tok))
+            let byok_key_ring: Vec<String> = effective_key
+                .as_deref()
+                .map(parse_byok_key_ring)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_default();
+            let mut key_idx = 0usize;
+            let resolve_endpoint_and_key = |idx: usize| -> (String, Option<String>) {
+                let raw_k = byok_key_ring.get(idx).map(String::as_str);
+                let (base, api_k) = if effective_kind == "cloudflare_workers_ai" {
+                    if let Some(rk) = raw_k {
+                        let (u, tok) = normalize_cloudflare_account_base_url(&effective_base_url, rk);
+                        (u, Some(tok))
+                    } else {
+                        (effective_base_url.clone(), None)
+                    }
                 } else {
-                    (effective_base_url.clone(), None)
-                }
-            } else {
-                let first_key = effective_key
-                    .as_deref()
-                    .and_then(|rk| parse_byok_key_ring(rk).into_iter().next());
-                (effective_base_url.clone(), first_key)
-            };
-            let url = if effective_kind == "gemini_cloud" {
-                format!("{}/v1/ai/chat/completions", resolved_base_url.trim_end_matches('/'))
-            } else if effective_kind == "azure_openai" {
-                let dep = effective_azure_dep.as_deref().unwrap_or(&effective_model_id);
-                let ver = effective_azure_ver.as_deref().unwrap_or("2024-10-21");
-                format!(
-                    "{}/openai/deployments/{}/chat/completions?api-version={}",
-                    resolved_base_url.trim_end_matches('/'),
-                    dep,
-                    ver
-                )
-            } else {
-                format!("{}/chat/completions", resolved_base_url.trim_end_matches('/'))
+                    (effective_base_url.clone(), raw_k.map(String::from))
+                };
+                let target_url = if effective_kind == "gemini_cloud" {
+                    format!("{}/v1/ai/chat/completions", base.trim_end_matches('/'))
+                } else if effective_kind == "azure_openai" {
+                    let dep = effective_azure_dep.as_deref().unwrap_or(&effective_model_id);
+                    let ver = effective_azure_ver.as_deref().unwrap_or("2024-10-21");
+                    format!(
+                        "{}/openai/deployments/{}/chat/completions?api-version={}",
+                        base.trim_end_matches('/'),
+                        dep,
+                        ver
+                    )
+                } else {
+                    format!("{}/chat/completions", base.trim_end_matches('/'))
+                };
+                (target_url, api_k)
             };
 
             let allowed_prompt_scripts = messages
@@ -3368,165 +3655,101 @@ where
                 })
                 .collect();
 
-            let lower_m = effective_model_id.to_ascii_lowercase();
-            let short_m = lower_m.rsplit('/').next().unwrap_or(&lower_m);
-            let use_max_completion_tokens = is_cerebras
-                || (matches!(effective_kind.as_str(), "openai" | "azure_openai")
-                    && (short_m.starts_with("o1")
-                        || short_m.starts_with("o3")
-                        || short_m.starts_with("o4")
-                        || short_m.starts_with("gpt-5")));
-            let effective_max_tokens = if is_cerebras {
-                max_tokens.clamp(1, 4_096)
-            } else {
-                effective_min_max_tokens(&effective_model_id, max_tokens)
-            };
-            let mut body = json!({
-                "model": effective_model_id,
-                "messages": oai_msgs,
-                "stream": true,
-            });
-            if matches!(
-                effective_kind.as_str(),
-                "gemini_cloud" | "openai" | "groq" | "openrouter"
-            ) {
-                body["stream_options"] = json!({ "include_usage": true });
-            }
-            if use_max_completion_tokens {
-                body["max_completion_tokens"] = json!(effective_max_tokens);
-            } else {
-                body["max_tokens"] = json!(effective_max_tokens);
-            }
-            let eff_kind_for_params = if is_ollama_url { "ollama_local" } else { effective_kind.as_str() };
-            apply_studio_reasoning_params(&mut body, eff_kind_for_params, &effective_model_id, &opts);
-            apply_safe_studio_sampling(&mut body, &effective_kind, &effective_model_id, temperature.map(f64::from));
-            if !tools.is_empty() {
-                body["tools"] = json!(tools
-                    .iter()
-                    .map(|t| json!({
-                        "type": "function",
-                        "function": {
-                            "name": t.name,
-                            "description": t.description,
-                            "parameters": t.parameters
-                        }
-                    }))
-                    .collect::<Vec<_>>());
-                body["tool_choice"] = json!("auto");
-            }
-
-            if deepdive {
-                body["deepdive"] = json!(true);
-            }
+            let body = build_openai_compat_request_body(
+                &effective_kind,
+                &effective_base_url,
+                &effective_model_id,
+                oai_msgs,
+                tools,
+                max_tokens,
+                temperature,
+                &opts,
+                deepdive,
+            );
             let body_bytes = serde_json::to_vec(&body)?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            if effective_kind == "azure_openai" {
-                if let Some(k) = &resolved_api_key {
-                    headers.insert(HeaderName::from_static("api-key"), HeaderValue::from_str(k)?);
-                }
-            } else if let Some(k) = &resolved_api_key {
-                headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {k}"))?);
-            }
-            if effective_kind == "gemini_cloud" {
-                let proof_headers = crate::google_auth::build_cloud_proof_headers(
-                    db,
-                    "POST",
-                    "/v1/ai/chat/completions",
-                    &body_bytes,
-                );
-                for (k, v) in proof_headers.iter() {
-                    headers.insert(k, v.clone());
-                }
-            }
-            if effective_kind == "openrouter" {
-                headers.insert(
-                    HeaderName::from_static("x-title"),
-                    HeaderValue::from_static("Gemini Bots Studio"),
-                );
-            }
-
-            // Bounded retry for HTTP 401 (Cloud JWT refresh), 403 client proof upgrade, and HTTP 429
-            let req_header_timeout_secs: u64 = if deepdive {
-                20
-            } else if opts.disable_thinking
-                || matches!(
-                    opts.reasoning_effort.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-                    Some("off") | Some("low")
-                )
-            {
-                35
-            } else {
-                75
-            };
+            let mut cloud_jwt_override: Option<String> = None;
             let mut attempt = 0u32;
             let mut refreshed_cloud_auth = false;
+            let max_key_attempts = (byok_key_ring.len().saturating_sub(1)).max(2).min(5) as u32;
             let resp = loop {
+                let (url, resolved_api_key) = resolve_endpoint_and_key(key_idx);
+                let mut headers = HeaderMap::new();
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                if effective_kind == "azure_openai" {
+                    if let Some(k) = &resolved_api_key {
+                        headers.insert(HeaderName::from_static("api-key"), HeaderValue::from_str(k)?);
+                    }
+                } else if let Some(k) = cloud_jwt_override.as_ref().or(resolved_api_key.as_ref()) {
+                    headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {k}"))?);
+                }
+                if let Some(tid) = trace_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(hv) = HeaderValue::from_str(tid) {
+                        headers.insert(HeaderName::from_static("x-correlation-id"), hv);
+                    }
+                }
+                // Always generate a fresh X-Studio-Nonce and X-Studio-Timestamp on EVERY attempt.
+                if effective_kind == "gemini_cloud" {
+                    let proof_headers = crate::google_auth::build_cloud_proof_headers(
+                        db,
+                        "POST",
+                        "/v1/ai/chat/completions",
+                        &body_bytes,
+                    );
+                    for (k, v) in proof_headers.iter() {
+                        headers.insert(k, v.clone());
+                    }
+                }
+                if effective_kind == "openrouter" {
+                    headers.insert(
+                        HeaderName::from_static("x-title"),
+                        HeaderValue::from_static("Gemini Bots Studio"),
+                    );
+                }
+
                 let send_fut = client
                     .post(&url)
-                    .headers(headers.clone())
+                    .headers(headers)
                     .body(body_bytes.clone())
                     .send();
-                let send_res = if effective_kind == "gemini_cloud" {
-                    match tokio::time::timeout(
-                        Duration::from_secs(req_header_timeout_secs),
-                        send_fut,
-                    )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(_) => {
-                            return Err(anyhow!(
-                                "Gemini Bots Cloud timed out waiting for first response after {req_header_timeout_secs}s ({model_id}). Retry or check cloud status."
-                            ));
-                        }
+                let send_res = match tokio::time::timeout(
+                    Duration::from_secs(req_header_timeout_secs),
+                    send_fut,
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err(anyhow!(
+                            "{} timed out waiting for first response after {req_header_timeout_secs}s ({model_id}). Retry or check provider status.",
+                            if effective_kind == "gemini_cloud" { "Gemini Bots Cloud" } else { provider.name.as_str() }
+                        ));
                     }
-                } else {
-                    send_fut.await
                 };
                 let r = send_res.map_err(|e| {
-                        if provider.kind == "gemini_studio" {
-                            anyhow!(
-                                "Gemini Bots Cloud connection error ({model_id}): {}",
-                                sanitize_studio_error(&e.to_string())
-                            )
-                        } else {
-                            anyhow!(e)
-                        }
-                    })?;
+                    if provider.kind == "gemini_studio" {
+                        anyhow!(
+                            "Gemini Bots Cloud connection error ({model_id}): {}",
+                            sanitize_studio_error(&e.to_string())
+                        )
+                    } else {
+                        anyhow!(e)
+                    }
+                })?;
 
+                let code_u16 = r.status().as_u16();
                 if effective_kind == "gemini_cloud" && !refreshed_cloud_auth {
-                    let code_u16 = r.status().as_u16();
                     if code_u16 == 401 {
                         refreshed_cloud_auth = true;
-                        let new_jwt = crate::google_auth::force_refresh_cloud_access_token(db).await?;
-                        headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {new_jwt}"))?);
-                        let proof_headers = crate::google_auth::build_cloud_proof_headers(
-                            db,
-                            "POST",
-                            "/v1/ai/chat/completions",
-                            &body_bytes,
-                        );
-                        for (k, v) in proof_headers.iter() {
-                            headers.insert(k, v.clone());
-                        }
+                        attempt += 1;
+                        cloud_jwt_override = Some(crate::google_auth::force_refresh_cloud_access_token(db).await?);
                         continue;
                     }
                     if code_u16 == 403 {
                         let txt = r.text().await.unwrap_or_default();
                         if crate::google_auth::is_retryable_cloud_proof_error(403, &txt) {
                             refreshed_cloud_auth = true;
-                            let new_jwt = crate::google_auth::force_refresh_cloud_access_token(db).await?;
-                            headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {new_jwt}"))?);
-                            let proof_headers = crate::google_auth::build_cloud_proof_headers(
-                                db,
-                                "POST",
-                                "/v1/ai/chat/completions",
-                                &body_bytes,
-                            );
-                            for (k, v) in proof_headers.iter() {
-                                headers.insert(k, v.clone());
-                            }
+                            attempt += 1;
+                            cloud_jwt_override = Some(crate::google_auth::force_refresh_cloud_access_token(db).await?);
                             continue;
                         }
                         let parsed = extract_cloud_error_message(&txt);
@@ -3541,7 +3764,39 @@ where
                     }
                 }
 
-                let code_u16 = r.status().as_u16();
+                // Fail fast on Cloud 502/503/504 when Cloud already ran upstream failovers.
+                if effective_kind == "gemini_cloud" && matches!(code_u16, 502 | 503 | 504) {
+                    let cloud_fo = r
+                        .headers()
+                        .get("x-studio-failover-count")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    if cloud_fo > 0 {
+                        let txt = r.text().await.unwrap_or_default();
+                        let parsed = extract_cloud_error_message(&txt);
+                        let detail = if parsed.is_empty() {
+                            summarize_html_or_http_error(Some(code_u16), &txt)
+                        } else {
+                            parsed
+                        };
+                        return Err(anyhow!(
+                            "Cloud AI (HTTP {code_u16}, failovers={cloud_fo}): {detail}"
+                        ));
+                    }
+                }
+
+                // Rotate BYOK key ring on 401/429/5xx when backup keys are available.
+                if effective_kind != "gemini_cloud"
+                    && key_idx + 1 < byok_key_ring.len()
+                    && (code_u16 == 401 || code_u16 == 429 || (500..=599).contains(&code_u16))
+                    && attempt < max_key_attempts
+                {
+                    key_idx += 1;
+                    attempt += 1;
+                    continue;
+                }
+
                 if is_retryable_http_status(code_u16) {
                     let retry_after_secs = parse_retry_after_secs(r.headers());
                     if effective_kind == "gemini_cloud" && code_u16 == 429 {
@@ -3564,8 +3819,23 @@ where
                 }
                 break r;
             };
+            let (url, _) = resolve_endpoint_and_key(key_idx);
 
             let status = resp.status();
+            let resolved_provider_hdr = resp
+                .headers()
+                .get("x-studio-provider")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| effective_kind.clone());
+            let resolved_model_hdr = resp
+                .headers()
+                .get("x-studio-model")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| effective_model_id.clone());
             let route = if deepdive {
                 let label = |key: &str| resp.headers().get(key)?.to_str().ok()
                     .filter(|s| s.len() <= 96 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/:@".contains(&b)))
@@ -3688,7 +3958,8 @@ where
                         let id = tc.get("id").and_then(|x| x.as_str()).unwrap_or("call_1").to_string();
                         let func = tc.get("function").unwrap_or(&Value::Null);
                         let name = func.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
-                        let args = func.get("arguments").and_then(|x| x.as_str()).unwrap_or("{}").to_string();
+                        let args = tool_arguments_value_to_string(func.get("arguments"))
+                            .unwrap_or_else(|| "{}".to_string());
                         out_tools.push(ToolCallSpec { id, name, arguments_json: args });
                     }
                 }
@@ -3730,6 +4001,10 @@ where
                     effort_applied: cloud_effort_applied.clone(),
                     route_ms: cloud_route_ms,
                     upstream_latency_ms: cloud_upstream_latency_ms,
+                    resolved_provider: Some(resolved_provider_hdr.clone()),
+                    resolved_model: Some(resolved_model_hdr.clone()),
+                    failover_count: cloud_failover_count,
+                    retry_count: Some(attempt),
                 });
             }
 
@@ -3816,8 +4091,13 @@ where
                                         if let Some(n) = f.get("name").and_then(|x| x.as_str()) {
                                             entry.1.push_str(n);
                                         }
-                                        if let Some(a) = f.get("arguments").and_then(|x| x.as_str()) {
-                                            entry.2.push_str(a);
+                                        let raw_arg = f.get("arguments");
+                                        if let Some(a) = tool_arguments_value_to_string(raw_arg) {
+                                            if matches!(raw_arg, Some(Value::String(_))) {
+                                                entry.2.push_str(&a);
+                                            } else {
+                                                entry.2 = a.clone();
+                                            }
                                             if !a.is_empty() && !entry.1.is_empty() {
                                                 on_delta(StreamDelta::ToolCallProgress {
                                                     index: idx,
@@ -3836,7 +4116,6 @@ where
                 collapsed
             };
 
-            let stream_idle_timeout = Duration::from_secs(if deepdive { 12 } else { 45 });
             loop {
                 let Some(bytes) = next_sse_chunk_with_timeout(
                     &mut byte_stream,
@@ -3899,6 +4178,10 @@ where
                 effort_applied: cloud_effort_applied,
                 route_ms: cloud_route_ms,
                 upstream_latency_ms: cloud_upstream_latency_ms,
+                resolved_provider: Some(resolved_provider_hdr),
+                resolved_model: Some(resolved_model_hdr),
+                failover_count: cloud_failover_count,
+                retry_count: Some(attempt),
             })
         }
     }
@@ -4140,7 +4423,7 @@ mod tests {
     fn prevents_multilingual_token_collapse_and_clamps_sampling() {
         let mut cloud_body = json!({ "model": "gemini-4-kripton" });
         apply_safe_studio_sampling(&mut cloud_body, "gemini_cloud", "gemini-4-kripton", None);
-        assert_eq!(cloud_body["temperature"], json!(0.92));
+        assert_eq!(cloud_body["temperature"], json!(0.4));
         assert_eq!(cloud_body["top_p"], json!(0.95));
 
         let mut high_body = json!({ "model": "gemini-4-kripton", "top_p": 1.0 });
@@ -4376,5 +4659,323 @@ mod tests {
             },
         );
         assert_eq!(ollama_body["think"], false);
+    }
+
+    #[test]
+    fn normalizes_byok_kinds_payloads_and_gemini_schemas() {
+        assert_eq!(
+            normalize_byok_provider_kind("openai", "openai_compat", "https://api.openai.com/v1"),
+            "openai"
+        );
+        assert_eq!(
+            normalize_byok_provider_kind("custom_1", "openai_compat", "https://api.groq.com/openai/v1"),
+            "groq"
+        );
+        assert_eq!(
+            normalize_byok_provider_kind(
+                "custom_2",
+                "openai_compat",
+                "https://api.cloudflare.com/client/v4/accounts/abc/ai/v1"
+            ),
+            "cloudflare_workers_ai"
+        );
+
+        let oai_body = build_openai_compat_request_body(
+            "openai",
+            "https://api.openai.com/v1",
+            "o3-mini",
+            vec![json!({"role": "user", "content": "hi"})],
+            &[],
+            1024,
+            None,
+            &CompletionRequestOptions {
+                reasoning_effort: Some("medium"),
+                disable_thinking: false,
+            },
+            false,
+        );
+        assert_eq!(oai_body["max_completion_tokens"], 1024);
+        assert!(oai_body.get("max_tokens").is_none());
+        assert!(oai_body.get("temperature").is_none());
+        assert_eq!(oai_body["stream_options"]["include_usage"], true);
+
+        let gpt5_body = build_openai_compat_request_body(
+            "openai",
+            "https://api.openai.com/v1",
+            "gpt-5",
+            vec![json!({"role": "user", "content": "hi"})],
+            &[],
+            1024,
+            Some(0.7),
+            &CompletionRequestOptions {
+                reasoning_effort: Some("low"),
+                disable_thinking: false,
+            },
+            false,
+        );
+        assert_eq!(gpt5_body["max_completion_tokens"], 1024);
+        assert!(gpt5_body.get("temperature").is_none());
+
+        let coding_body = build_openai_compat_request_body(
+            "openai",
+            "https://api.openai.com/v1",
+            "gpt-4.1",
+            vec![json!({"role": "user", "content": "fix"})],
+            &[],
+            1024,
+            None,
+            &CompletionRequestOptions::default(),
+            false,
+        );
+        assert_eq!(coding_body["temperature"], 0.4);
+
+        let groq_body = build_openai_compat_request_body(
+            "groq",
+            "https://api.groq.com/openai/v1",
+            "qwen/qwen3-32b",
+            vec![json!({"role": "user", "content": "hi"})],
+            &[],
+            1024,
+            None,
+            &CompletionRequestOptions {
+                reasoning_effort: Some("low"),
+                disable_thinking: false,
+            },
+            false,
+        );
+        assert_eq!(groq_body["reasoning_effort"], "default");
+        assert_eq!(groq_body["stream_options"]["include_usage"], true);
+
+        let cf_body = build_openai_compat_request_body(
+            "cloudflare_workers_ai",
+            "https://api.cloudflare.com/client/v4/accounts/abc/ai/v1",
+            "@cf/google/gemma-4-26b-a4b-it",
+            vec![json!({"role": "user", "content": "hi"})],
+            &[],
+            1024,
+            None,
+            &CompletionRequestOptions {
+                reasoning_effort: Some("off"),
+                disable_thinking: true,
+            },
+            false,
+        );
+        assert_eq!(cf_body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(cf_body["stream_options"]["include_usage"], true);
+
+        let dirty = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$defs": { "sub": { "type": "string" } },
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "mode": { "type": "string", "default": "auto", "const": "auto" },
+                "nested": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": { "x": { "type": "number", "default": 1 } }
+                }
+            }
+        });
+        let clean = sanitize_json_schema_for_gemini(&dirty);
+        assert!(clean.get("$schema").is_none());
+        assert!(clean.get("$defs").is_none());
+        assert!(clean.get("additionalProperties").is_none());
+        assert!(clean["properties"]["mode"].get("default").is_none());
+        assert!(clean["properties"]["mode"].get("const").is_none());
+        assert!(clean["properties"]["nested"].get("additionalProperties").is_none());
+        assert!(clean["properties"]["nested"]["properties"]["x"].get("default").is_none());
+    }
+
+    #[tokio::test]
+    async fn cloud_retry_refreshes_nonce_and_failover_count_fails_fast() {
+        use axum::{body::Bytes, extract::State, http::StatusCode, response::IntoResponse, routing::post, Router};
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let tok = crate::google_auth::GoogleTokenBundle {
+            access_token: "google_tok".into(),
+            cloud_access_token: Some("cloud_jwt_1".into()),
+            cloud_expires_at: Some(Utc::now().timestamp() + 3600),
+            cloud_device_id: Some("dev_test_1".into()),
+            cloud_client_secret: Some("secret_test_1".into()),
+            ..Default::default()
+        };
+        crate::google_auth::save_stored_tokens(&db, &tok).unwrap();
+
+        #[derive(Clone, Default)]
+        struct MockState {
+            nonces: Arc<Mutex<Vec<String>>>,
+            timestamps: Arc<Mutex<Vec<String>>>,
+            corr_ids: Arc<Mutex<Vec<String>>>,
+            calls: Arc<Mutex<usize>>,
+        }
+
+        async fn retry_handler(
+            State(st): State<MockState>,
+            headers: HeaderMap,
+            _body: Bytes,
+        ) -> impl IntoResponse {
+            let n = {
+                let mut c = st.calls.lock().unwrap();
+                *c += 1;
+                *c
+            };
+            st.nonces.lock().unwrap().push(
+                headers.get("x-studio-nonce").and_then(|v| v.to_str().ok()).unwrap_or("").to_string(),
+            );
+            st.timestamps.lock().unwrap().push(
+                headers.get("x-studio-timestamp").and_then(|v| v.to_str().ok()).unwrap_or("").to_string(),
+            );
+            st.corr_ids.lock().unwrap().push(
+                headers.get("x-correlation-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string(),
+            );
+            if n == 1 {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "0")],
+                    r#"{"error":{"message":"rate limited transiently"}}"#,
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::OK,
+                    [
+                        ("content-type", "text/event-stream"),
+                        ("x-studio-provider", "mock-prov"),
+                        ("x-studio-model", "mock-mod"),
+                    ],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+                    .into_response()
+            }
+        }
+
+        async fn failover_handler(State(st): State<MockState>, _body: Bytes) -> impl IntoResponse {
+            *st.calls.lock().unwrap() += 1;
+            (
+                StatusCode::BAD_GATEWAY,
+                [("x-studio-failover-count", "2")],
+                r#"{"error":{"message":"all upstreams failed"}}"#,
+            )
+        }
+
+        let st_retry = MockState::default();
+        let st_fo = MockState::default();
+        let app = Router::new()
+            .route("/retry/v1/ai/chat/completions", post(retry_handler).with_state(st_retry.clone()))
+            .route("/fo/v1/ai/chat/completions", post(failover_handler).with_state(st_fo.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Register custom provider pointing to mock cloud endpoints using env var
+        std::env::set_var("GEMINI_BOTS_CLOUD_URL", format!("http://{addr}/retry"));
+        let msgs = vec![ChatMessagePayload {
+            role: "user".into(),
+            content: "hello".into(),
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        let res = chat_completion_stream_with_options_and_trace(
+            &db,
+            "gemini_studio",
+            "gemini-4-neon",
+            &msgs,
+            &[],
+            128,
+            Some(0.2),
+            CompletionRequestOptions {
+                reasoning_effort: Some("off"),
+                disable_thinking: true,
+            },
+            Some("trace_retry_123"),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.content, "ok");
+        assert_eq!(res.resolved_provider.as_deref(), Some("mock-prov"));
+        assert_eq!(res.resolved_model.as_deref(), Some("mock-mod"));
+        assert_eq!(res.retry_count, Some(1));
+        {
+            let nonces = st_retry.nonces.lock().unwrap();
+            let timestamps = st_retry.timestamps.lock().unwrap();
+            let corr = st_retry.corr_ids.lock().unwrap();
+            assert_eq!(nonces.len(), 2);
+            assert!(!nonces[0].is_empty() && !nonces[1].is_empty());
+            assert_ne!(nonces[0], nonces[1], "retry must generate a fresh X-Studio-Nonce");
+            assert_eq!(timestamps.len(), 2);
+            assert_eq!(corr[0], "trace_retry_123");
+            assert_eq!(corr[1], "trace_retry_123");
+        }
+
+        // Now verify X-Studio-Failover-Count > 0 on 502 fails fast without outer retry!
+        std::env::set_var("GEMINI_BOTS_CLOUD_URL", format!("http://{addr}/fo"));
+        let err = chat_completion_stream_with_options_and_trace(
+            &db,
+            "gemini_studio",
+            "gemini-4-neon",
+            &msgs,
+            &[],
+            128,
+            Some(0.2),
+            CompletionRequestOptions {
+                reasoning_effort: Some("off"),
+                disable_thinking: true,
+            },
+            Some("trace_fo_1"),
+            |_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("failovers=2"), "unexpected error: {err}");
+        assert_eq!(*st_fo.calls.lock().unwrap(), 1, "must fail fast with zero outer retries");
+        std::env::remove_var("GEMINI_BOTS_CLOUD_URL");
+        srv.abort();
+    }
+
+    #[test]
+    fn providers_parses_object_tool_arguments_and_keeps_skydive_auto_deepdive() {
+        assert_eq!(
+            tool_arguments_value_to_string(Some(&json!(r#"{"action":"done","text":"Salom"}"#))),
+            Some(r#"{"action":"done","text":"Salom"}"#.to_string())
+        );
+        let obj_arg = json!({"action": "done", "text": "Salom!"});
+        let obj_str = tool_arguments_value_to_string(Some(&obj_arg)).expect("object args serialized");
+        let parsed: Value = serde_json::from_str(&obj_str).expect("valid JSON object string");
+        assert_eq!(parsed["action"], "done");
+        assert_eq!(parsed["text"], "Salom!");
+        assert_eq!(tool_arguments_value_to_string(Some(&Value::Null)), None);
+        assert_eq!(tool_arguments_value_to_string(None), None);
+
+        let is_dd = |provider_id: &str, model_id: &str, tools: &[ToolDefinition]| {
+            provider_id == "gemini_studio"
+                && (model_id == "skydive-auto" || tools.iter().any(|t| t.name == "deepdive_propose"))
+        };
+        let dd_flag = is_dd("gemini_studio", "skydive-auto", &[]);
+        assert!(dd_flag);
+        let body = build_openai_compat_request_body(
+            "gemini_cloud",
+            "https://example.test",
+            "skydive-auto",
+            vec![json!({"role": "user", "content": "salom"})],
+            &[],
+            384,
+            Some(0.1),
+            &CompletionRequestOptions {
+                reasoning_effort: Some("off"),
+                disable_thinking: true,
+            },
+            dd_flag,
+        );
+        assert_eq!(body["deepdive"], json!(true));
+        assert!(body.get("tools").is_none());
     }
 }

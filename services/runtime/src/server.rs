@@ -145,6 +145,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/recovery", get(get_recovery))
         .route("/api/settings", get(get_settings).put(put_setting))
         .route("/api/diagnostics/export", get(export_diagnostics))
+        .route("/api/diagnostics/traces", get(get_diagnostics_traces))
         .route("/api/system/shutdown", post(api_system_shutdown))
         .route("/api/cloud-runs/handoff", post(api_cloud_runs_handoff))
         .route("/api/auth/google/status", get(api_google_auth_status))
@@ -575,14 +576,9 @@ async fn put_setting(
     Ok(Json(json!({ "ok": true, "updated_at": now })))
 }
 
-async fn export_diagnostics(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_auth(&state, &headers)?;
+fn collect_known_secrets_for_redaction(db: &Database) -> Vec<String> {
     let mut known_secrets = Vec::new();
-    {
-        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    if let Ok(conn) = db.conn.lock() {
         if let Ok(mut stmt) = conn.prepare("SELECT encrypted_value FROM secrets") {
             if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                 for enc in rows.flatten() {
@@ -591,10 +587,14 @@ async fn export_diagnostics(
                     }
                 }
             }
-        };
+        }
     }
-    for key in ["google_oauth_client_secret", "google_oauth_tokens"] {
-        if let Ok(Some(enc)) = crate::google_auth::read_global_setting(&state.db, key) {
+    for key in [
+        "google_oauth_client_secret",
+        "google_oauth_tokens",
+        "chrome_extension_token",
+    ] {
+        if let Ok(Some(enc)) = crate::google_auth::read_global_setting(db, key) {
             if let Ok(plain) = crate::security::DpapiSecretStore::unprotect(&enc) {
                 if let Ok(val) = serde_json::from_str::<Value>(&plain) {
                     for field in [
@@ -615,12 +615,196 @@ async fn export_diagnostics(
             }
         }
     }
-    known_secrets.extend(crate::connectors::collect_all_connector_secrets(&state.db));
+    known_secrets.extend(crate::connectors::collect_all_connector_secrets(db));
+    known_secrets
+}
+
+fn read_jsonl_tail_values(
+    path: &Path,
+    max_lines: usize,
+    known_secrets: &[String],
+) -> Vec<Value> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..]
+        .iter()
+        .map(|line| {
+            let safe = redact_sensitive_text(line, known_secrets);
+            serde_json::from_str::<Value>(&safe).unwrap_or_else(|_| json!({ "raw": safe }))
+        })
+        .collect()
+}
+
+#[derive(Deserialize, Default)]
+struct DiagnosticsTracesQuery {
+    trace_id: Option<String>,
+    stage: Option<String>,
+    min_ms: Option<u64>,
+    limit: Option<usize>,
+}
+
+async fn get_diagnostics_traces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DiagnosticsTracesQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let known_secrets = collect_known_secrets_for_redaction(&state.db);
+    let raw_rows = crate::db::query_request_traces(
+        &state.db,
+        q.trace_id.as_deref(),
+        q.stage.as_deref(),
+        q.min_ms,
+        limit,
+    )
+    .map_err(err_resp)?;
+    let traces_redacted_str = redact_sensitive_text(
+        &serde_json::to_string(&raw_rows).unwrap_or_else(|_| "[]".into()),
+        &known_secrets,
+    );
+    let traces: Value =
+        serde_json::from_str(&traces_redacted_str).unwrap_or_else(|_| json!([]));
+
+    let dd_log_path = app_data_dir(&state).join("logs").join("deepdive.jsonl");
+    let mut deepdive_events = read_jsonl_tail_values(&dd_log_path, limit * 2, &known_secrets);
+    if let Some(tid) = q.trace_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        deepdive_events.retain(|ev| {
+            ev.get("trace_id").and_then(|v| v.as_str()) == Some(tid)
+                || ev.get("turn_id").and_then(|v| v.as_str()) == Some(tid)
+        });
+    }
+    if let Some(stage) = q.stage.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let stage_l = stage.to_ascii_lowercase();
+        deepdive_events.retain(|ev| {
+            ev.get("stage")
+                .or_else(|| ev.get("component"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.to_ascii_lowercase().contains(&stage_l))
+        });
+    }
+    if let Some(min_ms) = q.min_ms {
+        deepdive_events.retain(|ev| {
+            ev.get("duration_ms")
+                .or_else(|| ev.get("total_ms"))
+                .or_else(|| ev.get("ms"))
+                .and_then(|v| v.as_u64())
+                .is_some_and(|ms| ms >= min_ms)
+        });
+    }
+    if deepdive_events.len() > limit {
+        let start = deepdive_events.len() - limit;
+        deepdive_events = deepdive_events.split_off(start);
+    }
+
+    Ok(Json(json!({
+        "traces": traces,
+        "deepdive_events": deepdive_events,
+        "secrets_redacted": true,
+    })))
+}
+
+async fn export_diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let known_secrets = collect_known_secrets_for_redaction(&state.db);
     let providers = list_providers(&state.db).map_err(err_resp)?;
+
+    let (recent_metrics, recent_errors): (Vec<Value>, Vec<Value>) = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        let metrics = conn
+            .prepare(
+                "SELECT run_id, provider_id, model_id, COALESCE(effective_model_id, model_id),
+                        resolved_provider, resolved_model, status, ttft_ms, llm_ms, tool_ms,
+                        total_ms, context_build_ms, routing_ms, failover_count, retry_count,
+                        error_code, error_message, created_at
+                 FROM run_metrics ORDER BY created_at DESC, rowid DESC LIMIT 50",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok(json!({
+                        "run_id": r.get::<_, String>(0)?,
+                        "provider_id": r.get::<_, String>(1)?,
+                        "model_id": r.get::<_, String>(2)?,
+                        "effective_model_id": r.get::<_, String>(3)?,
+                        "resolved_provider": r.get::<_, Option<String>>(4)?,
+                        "resolved_model": r.get::<_, Option<String>>(5)?,
+                        "status": r.get::<_, String>(6)?,
+                        "ttft_ms": r.get::<_, i64>(7).unwrap_or(0),
+                        "llm_ms": r.get::<_, i64>(8).unwrap_or(0),
+                        "tool_ms": r.get::<_, i64>(9).unwrap_or(0),
+                        "total_ms": r.get::<_, i64>(10).unwrap_or(0),
+                        "context_build_ms": r.get::<_, i64>(11).unwrap_or(0),
+                        "routing_ms": r.get::<_, i64>(12).unwrap_or(0),
+                        "failover_count": r.get::<_, i64>(13).unwrap_or(0),
+                        "retry_count": r.get::<_, i64>(14).unwrap_or(0),
+                        "error_code": r.get::<_, Option<String>>(15)?,
+                        "error_message": r.get::<_, Option<String>>(16)?,
+                        "created_at": r.get::<_, String>(17)?,
+                    }))
+                })
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
+            })
+            .unwrap_or_default();
+        let errors = conn
+            .prepare(
+                "SELECT id, provider_id, model_id, status, error_message, started_at, ended_at
+                 FROM runs WHERE status = 'failed' ORDER BY started_at DESC, rowid DESC LIMIT 50",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok(json!({
+                        "run_id": r.get::<_, String>(0)?,
+                        "provider_id": r.get::<_, String>(1)?,
+                        "model_id": r.get::<_, String>(2)?,
+                        "status": r.get::<_, String>(3)?,
+                        "error_message": r.get::<_, Option<String>>(4)?,
+                        "started_at": r.get::<_, String>(5)?,
+                        "ended_at": r.get::<_, Option<String>>(6)?,
+                    }))
+                })
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
+            })
+            .unwrap_or_default();
+        (metrics, errors)
+    };
+
+    let recent_traces = crate::db::query_request_traces(&state.db, None, None, None, 100)
+        .unwrap_or_default();
+    let logs_dir = app_data_dir(&state).join("logs");
+    let deepdive_timings = read_jsonl_tail_values(&logs_dir.join("deepdive.jsonl"), 100, &known_secrets);
+    let runtime_log_tail = read_jsonl_tail_values(&logs_dir.join("runtime.jsonl"), 120, &known_secrets);
+    let remote_debugging = crate::browser_cdp::get_native_devtools_status_passive().await;
+    let chrome_state = json!({
+        "bridge": state.runs.chrome_bridge.status(),
+        "remote_debugging": remote_debugging,
+        "session_allowed_entries": state.runs.browser_cdp.list_session_allowed_entries(),
+    });
+    let voice_state = json!({
+        "audio_window": crate::wasapi_meter::query_window_audio_state(500),
+    });
+
     let raw_dump = serde_json::to_string_pretty(&json!({
         "generated_at": Utc::now().to_rfc3339(),
+        "version": env!("CARGO_PKG_VERSION"),
         "degraded_readonly": state.db.degraded_readonly,
         "providers": providers,
+        "recent_metrics": recent_metrics,
+        "recent_traces": recent_traces,
+        "recent_errors": recent_errors,
+        "deepdive_timings": deepdive_timings,
+        "chrome_state": chrome_state,
+        "voice_state": voice_state,
+        "runtime_log_tail": runtime_log_tail,
     }))
     .map_err(|e| err_resp(e.into()))?;
     let redacted = redact_sensitive_text(&raw_dump, &known_secrets);
@@ -1504,6 +1688,8 @@ struct ApiStartRunBody {
     worktree_path: Option<String>,
     #[serde(default)]
     cloud_mode: bool,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 fn query_conversation_summary(conn: &rusqlite::Connection, conv_id: &str) -> anyhow::Result<Value> {
@@ -1732,6 +1918,40 @@ async fn start_run(
     Json(body): Json<ApiStartRunBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    let idempotency_key = body
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 160)
+        .map(String::from);
+    if let Some(ref idem_key) = idempotency_key {
+        let existing: Option<(String, String, String)> = state.db.conn.lock().ok().and_then(|conn| {
+            conn.query_row(
+                "SELECT id, conversation_id, status FROM runs WHERE idempotency_key = ?1 LIMIT 1",
+                params![idem_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok()
+        });
+        if let Some((existing_run_id, existing_conv_id, existing_status)) = existing {
+            let conv_summary = state
+                .db
+                .conn
+                .lock()
+                .ok()
+                .and_then(|conn| query_conversation_summary(&conn, &existing_conv_id).ok())
+                .unwrap_or(Value::Null);
+            return Ok(Json(json!({
+                "run_id": existing_run_id,
+                "conversation_id": existing_conv_id,
+                "status": existing_status,
+                "deduplicated": true,
+                "queued": existing_status == "queued",
+                "conversation": conv_summary,
+            })));
+        }
+    }
+
     let is_slash_learn = has_slash_cmd(&body.user_prompt, "/learn");
     if body.provider_id == "gemini_studio" && !is_slash_learn {
         let auth_st = state.google_auth.get_status(&state.db).map_err(err_resp)?;
@@ -1951,8 +2171,8 @@ async fn start_run(
         if is_async || queue_pos_opt.is_some() {
             let init_status = if queue_pos_opt.is_some() { "queued" } else { "running" };
             conn.execute(
-                "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, started_at)
-                 VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?9,'Verify with evidence',?10,?11,?12,?13)",
+                "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, idempotency_key, started_at)
+                 VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?9,'Verify with evidence',?10,?11,?12,?13,?14)",
                 params![
                     run_id,
                     req.conversation_id,
@@ -1966,6 +2186,28 @@ async fn start_run(
                     req.max_cost_usd,
                     req.max_steps.unwrap_or(10) as i64,
                     init_status,
+                    idempotency_key,
+                    now
+                ],
+            )
+            .map_err(|e| err_resp(e.into()))?;
+        } else if let Some(ref idem_key) = idempotency_key {
+            conn.execute(
+                "INSERT OR IGNORE INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, idempotency_key, started_at)
+                 VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?9,'Verify with evidence',?10,?11,'running',?12,?13)",
+                params![
+                    run_id,
+                    req.conversation_id,
+                    req.workspace_root,
+                    resolved_bot_id,
+                    serde_json::to_string(&req.execution_mode).unwrap().trim_matches('"'),
+                    serde_json::to_string(&req.permission_profile).unwrap().trim_matches('"'),
+                    req.provider_id,
+                    req.model_id,
+                    req.user_prompt,
+                    req.max_cost_usd,
+                    req.max_steps.unwrap_or(10) as i64,
+                    idem_key,
                     now
                 ],
             )
@@ -2743,15 +2985,34 @@ async fn decide_approval(
 
     if resolved.approval_kind.as_deref() == Some("browser_profile_access") {
         if let Some(ref prof) = resolved.browser_profile {
+            let canon_bot = browser_cdp::canonicalize_bot_id(
+                &state.db,
+                resolved
+                    .bot_id
+                    .as_deref()
+                    .unwrap_or(browser_cdp::DEFAULT_BROWSER_BOT_ID),
+            );
             if effective_approve {
-                state.runs.browser_cdp.allow_profile_for_session(&prof.id);
+                state
+                    .runs
+                    .browser_cdp
+                    .allow_profile_for_bot_session(&canon_bot, &prof.id);
+            } else {
+                state
+                    .runs
+                    .browser_cdp
+                    .revoke_profile_session_allow(&canon_bot, &prof.id);
             }
-            if let Some(ref bot_id) = resolved.bot_id {
+            if resolved.bot_id.is_some() {
                 if scope_norm == "always_allow" {
-                    browser_cdp::set_bot_browser_permission(&state.db, bot_id, &prof.id, "allow", "user_always")
+                    browser_cdp::set_bot_browser_permission(&state.db, &canon_bot, &prof.id, "allow", "user_always")
                         .map_err(err_resp)?;
                 } else if scope_norm == "deny_always" {
-                    browser_cdp::set_bot_browser_permission(&state.db, bot_id, &prof.id, "deny", "user_deny")
+                    state
+                        .runs
+                        .browser_cdp
+                        .revoke_profile_session_allow(&canon_bot, &prof.id);
+                    browser_cdp::set_bot_browser_permission(&state.db, &canon_bot, &prof.id, "deny", "user_deny")
                         .map_err(err_resp)?;
                 }
             }
@@ -3490,9 +3751,10 @@ fn enforce_bot_browser_profile_access(
     profile_id_opt: Option<&str>,
     confirmed: bool,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let Some(bot_id) = bot_id_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(bot_raw) = bot_id_opt.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
+    let bot_id = browser_cdp::canonicalize_bot_id(db, bot_raw);
     let fallback_pid = browser_cdp::resolve_preferred_default_profile(db).map(|p| p.id);
     let Some(target_pid) = profile_id_opt
         .map(str::trim)
@@ -3507,22 +3769,26 @@ fn enforce_bot_browser_profile_access(
         .into_iter()
         .find(|p| p.id == target_pid || p.name.eq_ignore_ascii_case(&target_pid))
     {
-        let perm = browser_cdp::evaluate_bot_browser_permission(db, bot_id, &prof.id).map_err(err_resp)?;
+        let perm = browser_cdp::evaluate_bot_browser_permission(db, &bot_id, &prof.id).map_err(err_resp)?;
         if perm == "deny" {
+            mgr.revoke_profile_session_allow(&bot_id, &prof.id);
             return Err((
                 StatusCode::FORBIDDEN,
                 Json(json!({
                     "error": format!("Bot '{bot_id}' is blocked from using browser profile '{}' ({}).", prof.name, prof.id),
                     "permission": "deny",
+                    "desired": "deny",
+                    "effective": "deny",
+                    "status": "denied",
                     "bot_id": bot_id,
                     "browser_profile": prof.to_summary(),
                 })),
             ));
         }
         if confirmed {
-            mgr.allow_profile_for_session(&prof.id);
+            mgr.allow_profile_for_bot_session(&bot_id, &prof.id);
         }
-        if mgr.is_profile_session_allowed(&prof.id) {
+        if mgr.is_profile_session_allowed_for_bot(&bot_id, &prof.id) {
             return Ok(());
         }
         if perm == "ask" && !confirmed {
@@ -3533,13 +3799,16 @@ fn enforce_bot_browser_profile_access(
                     "requires_confirmation": true,
                     "approval_kind": "browser_profile_access",
                     "permission": "ask",
+                    "desired": "ask",
+                    "effective": "ask",
+                    "status": "pending",
                     "bot_id": bot_id,
                     "browser_profile": prof.to_summary(),
                 })),
             ));
         }
     } else if confirmed {
-        mgr.allow_profile_for_session(&target_pid);
+        mgr.allow_profile_for_bot_session(&bot_id, &target_pid);
     }
     Ok(())
 }
@@ -7254,7 +7523,7 @@ async fn api_export_conversation_html(
 fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
     let cleaned = raw
         .trim()
-        .trim_start_matches('v')
+        .trim_start_matches(['v', 'V'])
         .split(['-', '+'])
         .next()
         .unwrap_or("0.0.0");
@@ -7302,7 +7571,7 @@ async fn api_check_updates(
                 .get("tag_name")
                 .and_then(|x| x.as_str())
                 .unwrap_or(&current)
-                .trim_start_matches('v')
+                .trim_start_matches(['v', 'V'])
                 .to_string();
             let has_update = parse_semver_tuple(&tag) > parse_semver_tuple(&current);
             let release_url = v.get("html_url").cloned().unwrap_or(Value::Null);
@@ -8655,12 +8924,47 @@ struct BotPermissionQuery {
     profile_id: Option<String>,
 }
 
+async fn enrich_permission_json(
+    state: &AppState,
+    rec: browser_cdp::BotBrowserPermissionRecord,
+) -> Value {
+    let connected_pid = state
+        .runs
+        .browser_cdp
+        .session
+        .lock()
+        .await
+        .as_ref()
+        .map(|s| s.profile_id.clone());
+    let sess_ok = state
+        .runs
+        .browser_cdp
+        .is_profile_session_allowed_for_bot(&rec.bot_id, &rec.profile_id);
+    let (effective, status) = browser_cdp::compute_permission_projection(
+        &rec.permission,
+        connected_pid.as_deref(),
+        &rec.profile_id,
+        sess_ok,
+    );
+    let mut val = serde_json::to_value(&rec).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("desired".into(), json!(rec.permission));
+        obj.insert("effective".into(), json!(effective));
+        obj.insert("status".into(), json!(status));
+    }
+    val
+}
+
 async fn api_list_all_browser_permissions(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let permissions = browser_cdp::list_bot_browser_permissions(&state.db, None).map_err(err_resp)?;
+    let raw = browser_cdp::list_bot_browser_permissions(&state.db, None).map_err(err_resp)?;
+    let mut permissions = Vec::with_capacity(raw.len());
+    for rec in raw {
+        permissions.push(enrich_permission_json(&state, rec).await);
+    }
     Ok(Json(json!({ "permissions": permissions })))
 }
 
@@ -8670,7 +8974,11 @@ async fn api_bot_list_browser_permissions(
     AxPath(bot_id): AxPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let permissions = browser_cdp::list_bot_browser_permissions(&state.db, Some(&bot_id)).map_err(err_resp)?;
+    let raw = browser_cdp::list_bot_browser_permissions(&state.db, Some(&bot_id)).map_err(err_resp)?;
+    let mut permissions = Vec::with_capacity(raw.len());
+    for rec in raw {
+        permissions.push(enrich_permission_json(&state, rec).await);
+    }
     Ok(Json(json!({ "permissions": permissions })))
 }
 
@@ -8697,7 +9005,20 @@ async fn api_bot_set_browser_permission(
         b.granted_by.as_deref().unwrap_or("user"),
     )
     .map_err(err_resp)?;
-    Ok(Json(json!({ "ok": true, "permission": record })))
+    if matches!(record.permission.as_str(), "ask" | "deny") {
+        state
+            .runs
+            .browser_cdp
+            .revoke_profile_session_allow(&record.bot_id, &record.profile_id);
+    }
+    let enriched = enrich_permission_json(&state, record).await;
+    Ok(Json(json!({
+        "ok": true,
+        "permission": enriched,
+        "desired": enriched["desired"],
+        "effective": enriched["effective"],
+        "status": enriched["status"],
+    })))
 }
 
 async fn api_bot_delete_browser_permission(
@@ -8707,9 +9028,18 @@ async fn api_bot_delete_browser_permission(
     Query(q): Query<BotPermissionQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    let canon_bot = browser_cdp::canonicalize_bot_id(&state.db, &bot_id);
+    if let Some(pid) = q.profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        state
+            .runs
+            .browser_cdp
+            .revoke_profile_session_allow(&canon_bot, pid);
+    } else {
+        state.runs.browser_cdp.revoke_all_for_bot_session(&canon_bot);
+    }
     let removed = browser_cdp::reset_bot_browser_permission(
         &state.db,
-        &bot_id,
+        &canon_bot,
         q.profile_id.as_deref(),
     )
     .map_err(err_resp)?;
@@ -8722,7 +9052,12 @@ async fn api_bot_delete_browser_permission_by_id(
     AxPath((bot_id, profile_id)): AxPath<(String, String)>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let removed = browser_cdp::reset_bot_browser_permission(&state.db, &bot_id, Some(&profile_id))
+    let canon_bot = browser_cdp::canonicalize_bot_id(&state.db, &bot_id);
+    state
+        .runs
+        .browser_cdp
+        .revoke_profile_session_allow(&canon_bot, &profile_id);
+    let removed = browser_cdp::reset_bot_browser_permission(&state.db, &canon_bot, Some(&profile_id))
         .map_err(err_resp)?;
     Ok(Json(json!({ "ok": true, "removed": removed })))
 }
@@ -8753,7 +9088,16 @@ async fn api_browser_session_open(
     )?;
     if confirmed {
         if let Some(pid) = b.profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            state.runs.browser_cdp.allow_profile_for_session(pid);
+            let canon_bot = browser_cdp::canonicalize_bot_id(
+                &state.db,
+                b.bot_id
+                    .as_deref()
+                    .unwrap_or(browser_cdp::DEFAULT_BROWSER_BOT_ID),
+            );
+            state
+                .runs
+                .browser_cdp
+                .allow_profile_for_bot_session(&canon_bot, pid);
         }
     }
     let sess = browser_cdp::open_browser_session(
@@ -8775,6 +9119,7 @@ struct SmartConnectBrowserBody {
     url: Option<String>,
     side_by_side: Option<bool>,
     grant_session_allow: Option<bool>,
+    bot_id: Option<String>,
 }
 
 async fn api_browser_smart_connect(
@@ -8784,9 +9129,10 @@ async fn api_browser_smart_connect(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let b = body.map(|Json(v)| v).unwrap_or_default();
-    let res = browser_cdp::smart_connect_browser(
+    let res = browser_cdp::smart_connect_browser_for_bot(
         &state.db,
         &state.runs.browser_cdp,
+        b.bot_id.as_deref(),
         b.profile_id.as_deref(),
         b.url.as_deref(),
         b.side_by_side.unwrap_or(false),
@@ -8794,6 +9140,9 @@ async fn api_browser_smart_connect(
     )
     .await
     .map_err(err_resp)?;
+    if res.get("denied").and_then(|v| v.as_bool()) == Some(true) {
+        return Err((StatusCode::FORBIDDEN, Json(res)));
+    }
     Ok(Json(res))
 }
 
@@ -8814,20 +9163,71 @@ async fn api_browser_session_allow(
     if pid.is_empty() {
         return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "profile_id is required" }))));
     }
-    state.runs.browser_cdp.allow_profile_for_session(pid);
-    if b.persist.unwrap_or(false) {
-        let target_bot = b
-            .bot_id
+    let target_bot = browser_cdp::canonicalize_bot_id(
+        &state.db,
+        b.bot_id
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("direct_model");
-        browser_cdp::set_bot_browser_permission(&state.db, target_bot, pid, "allow", "user")
+            .unwrap_or(browser_cdp::DEFAULT_BROWSER_BOT_ID),
+    );
+    if !b.persist.unwrap_or(false)
+        && browser_cdp::evaluate_bot_browser_permission(&state.db, &target_bot, pid)
+            .ok()
+            .as_deref()
+            == Some("deny")
+    {
+        state
+            .runs
+            .browser_cdp
+            .revoke_profile_session_allow(&target_bot, pid);
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "denied": true,
+                "desired": "deny",
+                "effective": "deny",
+                "status": "denied",
+                "bot_id": target_bot,
+                "profile_id": pid,
+                "error": format!("Bot '{target_bot}' is explicitly denied access to profile '{pid}'."),
+            })),
+        ));
+    }
+    state
+        .runs
+        .browser_cdp
+        .allow_profile_for_bot_session(&target_bot, pid);
+    if b.persist.unwrap_or(false) {
+        browser_cdp::set_bot_browser_permission(&state.db, &target_bot, pid, "allow", "user")
             .map_err(err_resp)?;
     }
+    let connected_pid = state
+        .runs
+        .browser_cdp
+        .session
+        .lock()
+        .await
+        .as_ref()
+        .map(|s| s.profile_id.clone());
+    let desired = if b.persist.unwrap_or(false) {
+        "allow".to_string()
+    } else {
+        browser_cdp::evaluate_bot_browser_permission(&state.db, &target_bot, pid)
+            .unwrap_or_else(|_| "ask".into())
+    };
+    let (effective, status) = browser_cdp::compute_permission_projection(
+        &desired,
+        connected_pid.as_deref(),
+        pid,
+        true,
+    );
     Ok(Json(json!({
         "ok": true,
+        "bot_id": target_bot,
         "profile_id": pid,
+        "desired": desired,
+        "effective": effective,
+        "status": status,
         "session_allowed": true,
         "session_allowed_profiles": state.runs.browser_cdp.list_session_allowed_profiles(),
     })))
@@ -15388,5 +15788,148 @@ rl.on('line', (line) => {
         .await;
         assert_eq!(st3, StatusCode::OK);
         assert!(!state.runs.is_session_allowlisted(&nonce, "read_file:.env"));
+    }
+
+    #[tokio::test]
+    async fn v17_diagnostics_traces_idempotency_semver_and_bot_scoped_chrome_eviction() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+
+        // 1. Semver trim handles both v and V
+        assert_eq!(parse_semver_tuple("V1.7.0"), (1, 7, 0));
+        assert_eq!(parse_semver_tuple("v1.7.0-beta.1"), (1, 7, 0));
+
+        // 2. Record real trace + optional deepdive.jsonl tail + verify GET /api/diagnostics/traces & export
+        crate::db::record_request_trace(
+            &state.db,
+            &crate::db::RequestTraceInput {
+                trace_id: "trace_v17_1".into(),
+                component: "chat".into(),
+                requested_model: Some("gemini-4-neon".into()),
+                effective_model_id: Some("gemini-4-neon".into()),
+                resolved_provider: Some("gemini_cloud".into()),
+                resolved_model: Some("gemini-4-neon".into()),
+                context_build_ms: 8,
+                provider_ttft_ms: 210,
+                total_ms: 640,
+                status: "completed".into(),
+                spans_json: json!([{ "stage": "provider_ttft", "ms": 210 }]).to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let logs_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("deepdive.jsonl"),
+            "{\"trace_id\":\"dd_1\",\"stage\":\"stt\",\"duration_ms\":244,\"token\":\"sk-secret-1234567890abcdef\"}\n",
+        )
+        .unwrap();
+
+        let (st_tr, tr_body) = json_req(
+            &app,
+            "GET",
+            "/api/diagnostics/traces?trace_id=trace_v17_1&min_ms=500&limit=10",
+            None,
+        )
+        .await;
+        assert_eq!(st_tr, StatusCode::OK);
+        assert_eq!(tr_body["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(tr_body["traces"][0]["trace_id"], "trace_v17_1");
+
+        let (st_tr_all, tr_all) = json_req(&app, "GET", "/api/diagnostics/traces?limit=10", None).await;
+        assert_eq!(st_tr_all, StatusCode::OK);
+        assert_eq!(tr_all["deepdive_events"].as_array().unwrap().len(), 1);
+
+        let (st_exp, exp_body) = json_req(&app, "GET", "/api/diagnostics/export", None).await;
+        assert_eq!(st_exp, StatusCode::OK);
+        let exp_json: Value = serde_json::from_str(exp_body["diagnostics_json"].as_str().unwrap()).unwrap();
+        assert!(exp_json.get("recent_metrics").is_some());
+        assert!(exp_json.get("recent_traces").is_some());
+        assert!(exp_json.get("recent_errors").is_some());
+        assert!(exp_json.get("deepdive_timings").is_some());
+        assert!(exp_json.get("chrome_state").is_some());
+        assert!(exp_json.get("voice_state").is_some());
+        assert!(exp_json.get("runtime_log_tail").is_some());
+
+        // 3. Per-(bot_id, profile_id) session cache eviction on PUT ask/deny + desired/effective/status
+        let prof_dir = dir.path().join("det_chrome_v17");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = state.db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO browser_profiles(id, name, kind, user_data_dir, browser_family, is_detected, created_at, updated_at)
+                 VALUES ('prof_v17_evict', 'ChromeV17', 'chrome', ?1, 'chrome', 1, ?2, ?2)",
+                params![prof_dir.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+        state
+            .runs
+            .browser_cdp
+            .allow_profile_for_bot_session("bot_koordinator", "prof_v17_evict");
+        state
+            .runs
+            .browser_cdp
+            .allow_profile_for_bot_session("direct_model", "prof_v17_evict");
+        // PUT via slug 'gemini' must canonicalize to 'bot_koordinator' and immediately evict it without touching direct_model
+        let (st_ask, ask_body) = json_req(
+            &app,
+            "PUT",
+            "/api/bots/gemini/browser-permissions",
+            Some(json!({ "profile_id": "prof_v17_evict", "permission": "ask" })),
+        )
+        .await;
+        assert_eq!(st_ask, StatusCode::OK, "PUT permission failed: {ask_body}");
+        assert_eq!(ask_body["permission"]["bot_id"], "bot_koordinator");
+        assert_eq!(ask_body["desired"], "ask");
+        assert_eq!(ask_body["effective"], "ask");
+        assert_eq!(ask_body["status"], "pending");
+        assert!(!state
+            .runs
+            .browser_cdp
+            .is_profile_session_allowed_for_bot("bot_koordinator", "prof_v17_evict"));
+        assert!(state
+            .runs
+            .browser_cdp
+            .is_profile_session_allowed_for_bot("direct_model", "prof_v17_evict"));
+
+        // 4. POST /api/runs deduplication via idempotency_key
+        {
+            let conn = state.db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO conversations(id, title, bot_id, bot_version, created_at, updated_at)
+                 VALUES ('conv_idem_1', 'Idem', 'direct_model', 1, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id, conversation_id, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_steps, status, idempotency_key, started_at)
+                 VALUES ('run_idem_existing', 'conv_idem_1', 'direct_model', 1, 'execute', 'auto_approve', 'openai', 'gpt-4o', 'hi', 'ok', 4, 'running', 'idem_key_abc123', ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        let (st_idem, idem_body) = json_req(
+            &app,
+            "POST",
+            "/api/runs",
+            Some(json!({
+                "conversation_id": "conv_idem_1",
+                "bot_id": "direct_model",
+                "execution_mode": "execute",
+                "permission_profile": "auto_approve",
+                "provider_id": "openai",
+                "model_id": "gpt-4o",
+                "user_prompt": "hi",
+                "idempotency_key": "idem_key_abc123"
+            })),
+        )
+        .await;
+        assert_eq!(st_idem, StatusCode::OK);
+        assert_eq!(idem_body["run_id"], "run_idem_existing");
+        assert_eq!(idem_body["deduplicated"], true);
     }
 }

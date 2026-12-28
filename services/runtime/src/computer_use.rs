@@ -8291,6 +8291,33 @@ mod win32_desktop {
         target_hwnd: isize,
         restore_cursor: bool,
     ) -> Result<bool> {
+        send_real_mouse_move_and_action_smooth_opts(
+            screen_x,
+            screen_y,
+            action,
+            delta_y,
+            allow_uipi_fallback,
+            notifier,
+            overlay_ctx,
+            target_hwnd,
+            restore_cursor,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_real_mouse_move_and_action_smooth_opts(
+        screen_x: i32,
+        screen_y: i32,
+        action: &str,
+        delta_y: i32,
+        allow_uipi_fallback: bool,
+        notifier: Option<&PreActionNotifier>,
+        overlay_ctx: Option<(i32, i32, f64, Option<&str>)>,
+        target_hwnd: isize,
+        restore_cursor: bool,
+        keep_cursor_on_target: bool,
+    ) -> Result<bool> {
         unsafe {
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -8319,15 +8346,20 @@ mod win32_desktop {
                 Ok(())
             };
             let check_target_ownership = || -> Result<()> {
-                if requires_focus_guard
-                    && (!crate::skydive_native::is_foreground_hwnd(target_hwnd)
+                if requires_focus_guard {
+                    let fg_hwnd =
+                        windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize;
+                    let fg_ok = crate::skydive_native::is_foreground_hwnd(target_hwnd)
+                        || crate::skydive_native::is_owned_popup_of_hwnd(target_hwnd, fg_hwnd);
+                    if !fg_ok
                         || !crate::skydive_native::verify_point_belongs_to_hwnd(
                             target_hwnd,
                             screen_x,
                             screen_y,
-                        ))
-                {
-                    return Err(anyhow!("target changed: focus or occlusion changed"));
+                        )
+                    {
+                        return Err(anyhow!("target changed: focus or occlusion changed"));
+                    }
                 }
                 Ok(())
             };
@@ -8471,7 +8503,10 @@ mod win32_desktop {
                         _ => (0u32, 0u32),
                     };
                     std::thread::sleep(Duration::from_millis(28));
-                    restore_orig();
+                    // Keep the pointer on right-click / menu targets so hover submenus do not collapse immediately.
+                    if action != "right_click" && !keep_cursor_on_target {
+                        restore_orig();
+                    }
                     if sent_act != expected_act {
                         let _ = allow_uipi_fallback;
                         return Err(format_win32_input_error("Atomic mouse action SendInput"));
@@ -10442,6 +10477,10 @@ mod win32_desktop {
                 .get("restore_cursor")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let keep_cursor_on_target = args
+                .get("keep_cursor_on_target")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if let Some(n) = notifier {
                 n.emit_pre_action_move(
                     (sx - mx).max(0),
@@ -10463,7 +10502,7 @@ mod win32_desktop {
                 && args.get("real_mouse").and_then(|v| v.as_bool()) != Some(true)
                 && args.get("window_title").is_none()
                 && args.get("hwnd").is_none();
-            let moved = send_real_mouse_move_and_action_smooth(
+            let moved = send_real_mouse_move_and_action_smooth_opts(
                 sx,
                 sy,
                 action,
@@ -10473,6 +10512,7 @@ mod win32_desktop {
                 Some((mx, my, prev_cap_scale, None)),
                 args.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize,
                 restore_cursor,
+                keep_cursor_on_target,
             )?;
             if moved && action == "type_text" {
                 let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -10885,6 +10925,10 @@ mod win32_desktop {
                 .get("restore_cursor")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let keep_cursor_on_target = args
+                .get("keep_cursor_on_target")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if let (Some(sx), Some(sy)) = (
                 args.get("screen_x").and_then(|v| v.as_i64()),
                 args.get("screen_y").and_then(|v| v.as_i64()),
@@ -10981,17 +11025,20 @@ mod win32_desktop {
                                 };
                                 if !invoked {
                                     if use_real_mouse {
+                                        let fg_now = unsafe { GetForegroundWindow() as isize };
+                                        let fg_or_popup = crate::skydive_native::is_foreground_hwnd(hwnd as isize)
+                                            || crate::skydive_native::is_owned_popup_of_hwnd(hwnd as isize, fg_now);
                                         if args.get("hwnd").is_some()
-                                            && (!crate::skydive_native::is_foreground_hwnd(hwnd as isize)
+                                            && (!fg_or_popup
                                                 || !crate::skydive_native::verify_point_belongs_to_hwnd(hwnd as isize, cx, cy))
                                         {
                                             return Err(anyhow!("target changed: focus or occlusion changed"));
                                         }
-                                        if !restore_cursor || !crate::skydive_native::is_foreground_hwnd(hwnd as isize) {
+                                        if (!restore_cursor && !keep_cursor_on_target) || !fg_or_popup {
                                             bring_window_foreground_with_attach(hwnd);
                                             let _ = wait_until_foreground(hwnd, 180);
                                         }
-                                        let _ = send_real_mouse_move_and_action_smooth(
+                                        let _ = send_real_mouse_move_and_action_smooth_opts(
                                             cx,
                                             cy,
                                             action,
@@ -11001,6 +11048,7 @@ mod win32_desktop {
                                             Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
                                             hwnd as isize,
                                             restore_cursor,
+                                            keep_cursor_on_target,
                                         )?;
                                     } else {
                                         let (hwnd_cx, hwnd_cy) = screen_to_client_point(hwnd, cx, cy);
@@ -11059,17 +11107,20 @@ mod win32_desktop {
                         }
                         let mut click_steered = false;
                         if use_real_mouse {
+                            let fg_now = unsafe { GetForegroundWindow() as isize };
+                            let fg_or_popup = crate::skydive_native::is_foreground_hwnd(hwnd as isize)
+                                || crate::skydive_native::is_owned_popup_of_hwnd(hwnd as isize, fg_now);
                             if args.get("hwnd").is_some()
-                                && (!crate::skydive_native::is_foreground_hwnd(hwnd as isize)
+                                && (!fg_or_popup
                                     || !crate::skydive_native::verify_point_belongs_to_hwnd(hwnd as isize, screen_cursor_x, screen_cursor_y))
                             {
                                 return Err(anyhow!("target changed: focus or occlusion changed"));
                             }
-                            if !restore_cursor || !crate::skydive_native::is_foreground_hwnd(hwnd as isize) {
+                            if (!restore_cursor && !keep_cursor_on_target) || !fg_or_popup {
                                 bring_window_foreground_with_attach(hwnd);
                                 let _ = wait_until_foreground(hwnd, 180);
                             }
-                            let executed = send_real_mouse_move_and_action_smooth(
+                            let executed = send_real_mouse_move_and_action_smooth_opts(
                                 screen_cursor_x,
                                 screen_cursor_y,
                                 action,
@@ -11079,6 +11130,7 @@ mod win32_desktop {
                                 Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
                                 hwnd as isize,
                                 restore_cursor,
+                                keep_cursor_on_target,
                             )?;
                             if !executed {
                                 click_steered = true;

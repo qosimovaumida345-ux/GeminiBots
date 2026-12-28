@@ -351,6 +351,108 @@ fn pcm(clip: &str) -> Result<Vec<f32>> {
         .collect())
 }
 
+fn restrict_whisper_candidates(languages: &[&str]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for lang in languages {
+        if *lang == "en" && !out.contains(&"en") {
+            out.push("en");
+        } else if *lang == "ru" && !out.contains(&"ru") {
+            out.push("ru");
+        }
+    }
+    out
+}
+
+pub(crate) fn normalize_uzbek_local_text(text: &str) -> String {
+    text.trim()
+        .replace('ʻ', "'")
+        .replace('ʼ', "'")
+        .replace('’', "'")
+        .replace('‘', "'")
+}
+
+fn looks_like_uzbek_in_latin(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("o'")
+        || lower.contains("g'")
+        || lower.contains("o‘")
+        || lower.contains("g‘")
+        || lower.contains("oʻ")
+        || lower.contains("gʻ")
+    {
+        return true;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != '‘' && c != 'ʻ')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let uz_hits = words
+        .iter()
+        .filter(|w| {
+            matches!(
+                **w,
+                "salom"
+                    | "assalomu"
+                    | "alaykum"
+                    | "qanday"
+                    | "qalesiz"
+                    | "qalaysiz"
+                    | "nima"
+                    | "gap"
+                    | "kerak"
+                    | "uchun"
+                    | "bilan"
+                    | "emas"
+                    | "yoz"
+                    | "och"
+                    | "yop"
+                    | "tekshir"
+                    | "boshla"
+                    | "to'xta"
+                    | "rahmat"
+                    | "mayli"
+                    | "yaxshi"
+                    | "menga"
+                    | "senga"
+                    | "hozir"
+                    | "buni"
+                    | "shuni"
+                    | "qil"
+                    | "qilib"
+                    | "ber"
+            )
+        })
+        .count();
+    uz_hits >= 1 && (words.len() <= 4 || uz_hits * 2 >= words.len())
+}
+
+fn has_cyrillic(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+/// Chooses the safe local STT route without allowing Whisper to drift into Arabic/Turkish
+/// when Uzbek (`"uz"`) is configured alongside `"en"` and/or `"ru"`.
+pub(crate) fn choose_mixed_stt_target<'a>(
+    detected_lang: &str,
+    languages: &[&str],
+    whisper_text_hint: Option<&'a str>,
+) -> &'static str {
+    let det = detected_lang.trim().to_ascii_lowercase();
+    if matches!(det.as_str(), "en" | "ru") && languages.contains(&det.as_str()) {
+        if let Some(txt) = whisper_text_hint {
+            let trimmed = txt.trim();
+            if det == "ru" && !trimmed.is_empty() && !has_cyrillic(trimmed) {
+                return "uz";
+            }
+            if det == "en" && looks_like_uzbek_in_latin(trimmed) {
+                return "uz";
+            }
+        }
+        return if det == "en" { "en" } else { "ru" };
+    }
+    "uz"
+}
+
 fn decode(
     model: &Model,
     samples: &[f32],
@@ -362,10 +464,13 @@ fn decode(
         .ok_or_else(|| anyhow!("stt_unavailable"))?;
     let stream = recognizer.create_stream();
     if std::ptr::eq(model, &WHISPER) {
-        if languages.len() == 1 {
+        let safe = restrict_whisper_candidates(languages);
+        if safe.len() == 1 {
+            stream.set_option("language", safe[0]);
+        } else if !safe.is_empty() {
+            stream.set_option("language_candidates", &safe.join(","));
+        } else if languages.len() == 1 {
             stream.set_option("language", languages[0]);
-        } else if !languages.contains(&"uz") {
-            stream.set_option("language_candidates", &languages.join(","));
         }
     }
     stream.accept_waveform(16000, samples);
@@ -413,7 +518,7 @@ fn recognize(samples: &[f32], languages: &[&str]) -> Result<SttTranscriptionResu
         let cleaned = if model.starts_with("whisper-") {
             collapse_repeated_phrases(&text)
         } else {
-            text.trim().to_owned()
+            normalize_uzbek_local_text(&text)
         };
         SttTranscriptionResult {
             text: cleaned,
@@ -423,31 +528,30 @@ fn recognize(samples: &[f32], languages: &[&str]) -> Result<SttTranscriptionResu
     };
     ensure!(!languages.is_empty(), "unclear languages");
     if has_uz && languages.len() > 1 {
+        let whisper_langs = restrict_whisper_candidates(languages);
         // Fast 1-token spoken language ID avoids running Whisper's full autoregressive
         // decoder loop on Uzbek clips before routing them to the native UZ CTC model.
         if let Some(detected) = detect_language_fast(samples) {
-            let det = detected.as_str();
-            if matches!(det, "en" | "ru") && languages.contains(&det) {
-                return Ok(result(
-                    decode(&WHISPER, samples, &[det])?.text,
-                    &format!("whisper-base-int8-{det}"),
-                ));
+            let route = choose_mixed_stt_target(&detected, languages, None);
+            if route == "en" || route == "ru" {
+                let pred = decode(&WHISPER, samples, &[route])?;
+                let verified_route = choose_mixed_stt_target(route, languages, Some(&pred.text));
+                if verified_route == route {
+                    return Ok(result(pred.text, &format!("whisper-base-int8-{route}")));
+                }
             }
             return Ok(result(
                 decode(&UZ, samples, &["uz"])?.text,
                 "nemo-fastconformer-uz-int8",
             ));
         }
-        // Fallback when SLID is unavailable.
-        let prediction = decode(&WHISPER, samples, languages)?;
-        let detected = prediction.lang.as_str();
-        if matches!(detected, "en" | "ru") && languages.contains(&detected) {
-            return Ok(result(
-                prediction.text,
-                &format!("whisper-base-int8-{detected}"),
-            ));
+        // Fallback when SLID is unavailable: restrict Whisper strictly to configured EN/RU candidates.
+        let prediction = decode(&WHISPER, samples, &whisper_langs)?;
+        let route = choose_mixed_stt_target(&prediction.lang, languages, Some(&prediction.text));
+        if matches!(route, "en" | "ru") {
+            return Ok(result(prediction.text, &format!("whisper-base-int8-{route}")));
         }
-        // Whisper can label Uzbek as another Turkic language; route non-EN/RU to native UZ CTC.
+        // Never emit Arabic/Turkish drift when "uz" is configured; route to native UZ CTC.
         return Ok(result(
             decode(&UZ, samples, &["uz"])?.text,
             "nemo-fastconformer-uz-int8",
@@ -644,6 +748,19 @@ mod tests {
             collapse_repeated_phrases("Open Telegram and check messages"),
             "Open Telegram and check messages"
         );
+    }
+
+    #[test]
+    fn mixed_stt_route_prevents_arabic_or_turkish_drift_for_uzbek() {
+        assert_eq!(restrict_whisper_candidates(&["uz", "en", "ru"]), vec!["en", "ru"]);
+        assert_eq!(restrict_whisper_candidates(&["uz", "en"]), vec!["en"]);
+        assert_eq!(choose_mixed_stt_target("ar", &["uz", "en"], Some("مرحبا")), "uz");
+        assert_eq!(choose_mixed_stt_target("tr", &["uz", "en"], Some("merhaba")), "uz");
+        assert_eq!(choose_mixed_stt_target("en", &["uz", "en"], Some("Salom qandaysiz")), "uz");
+        assert_eq!(choose_mixed_stt_target("ru", &["uz", "ru"], Some("salom ok")), "uz");
+        assert_eq!(choose_mixed_stt_target("en", &["uz", "en"], Some("Open Chrome")), "en");
+        assert_eq!(choose_mixed_stt_target("ru", &["uz", "ru"], Some("Открой хром")), "ru");
+        assert_eq!(normalize_uzbek_local_text("oʻzgartir g‘oya"), "o'zgartir g'oya");
     }
 
     #[tokio::test]

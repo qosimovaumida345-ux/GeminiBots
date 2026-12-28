@@ -6,8 +6,14 @@ import '@fontsource/inter/600.css';
 import '@fontsource/jetbrains-mono/400.css';
 import '@fontsource/source-serif-4/400.css';
 import './styles/studio.css';
+import { applyThemeToDocument, readStoredTheme, subscribeThemeChanges } from './lib/theme';
 import { I18nProvider } from './lib/i18n';
 import { App } from './App';
+
+if (typeof document !== 'undefined') {
+  applyThemeToDocument(readStoredTheme());
+  subscribeThemeChanges(() => {});
+}
 
 const PetCompanion = lazy(() =>
   import('./components/PetCompanion').then((m) => ({ default: m.PetCompanion })),

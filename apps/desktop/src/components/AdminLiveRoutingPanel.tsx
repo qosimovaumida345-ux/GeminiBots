@@ -17,6 +17,7 @@ import {
   type UpstreamProviderId,
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
+import { TraceExplorerPanel } from './TraceExplorerPanel';
 import { useI18n } from '../lib/i18n';
 
 const ALL_PROVIDERS: UpstreamProviderId[] = ['nvidia_nim', 'opencode'];
@@ -710,6 +711,8 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
           </span>
         )}
       </div>
+
+      <TraceExplorerPanel client={client} compact />
     </div>
   );
 };

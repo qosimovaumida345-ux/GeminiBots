@@ -910,9 +910,9 @@ describe('openskyOverlay.css contract', () => {
     expect(css).toContain('Copyright (c) 2026 Saad Kamal and Opensky contributors');
     const bodyWithoutHeader = css.replace(/^\/\*[\s\S]*?\*\//, '');
     expect(bodyWithoutHeader.toLowerCase()).not.toContain('opensky');
-    expect(css).toContain('#38BDF8');
-    expect(css).toContain('#2681F5');
-    expect(css).toContain('#F2FBFF');
+    expect(css).toContain('#10B981');
+    expect(css).toContain('#F4F5F8');
+    expect(css).toContain('#34D399');
     expect(css).toContain('overflow-wrap: anywhere');
     expect(css).toContain('max-width: min(460px, calc(100vw - 32px))');
     expect(css).toContain('pointer-events: none');

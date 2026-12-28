@@ -161,7 +161,7 @@ describe('DeepDive routing with controlled HTTP',()=>{
   }});
   expect(lang).toBeNull();expect(prompt).toBeNull();expect(r.result).toBeNull();
  });
- it('ends the DeepDive Gemini attempt on quota exhaustion',async()=>{
+ it('rotates at most 2 DeepDive Gemini keys on 429 and stops on 403',async()=>{
   geminiKeyPool.reset();
   const k1='AQ.'+'key1'.repeat(8), k2='AIza'+'key2'.repeat(8), k3='AIza'+'key3'.repeat(8);
   const seen:string[]=[];
@@ -176,8 +176,8 @@ describe('DeepDive routing with controlled HTTP',()=>{
       return transcript();
     },
   });
-   expect(seen).toHaveLength(1);
-   expect(out).toMatchObject({result:null,status:429});
+   expect(seen).toHaveLength(2);
+   expect(out).toMatchObject({result:null,status:403});
  });
  it('does not rotate accounts when DeepDive Gemini is forbidden',async()=>{
   geminiKeyPool.reset();
@@ -198,10 +198,10 @@ describe('DeepDive routing with controlled HTTP',()=>{
    expect(seen).toHaveLength(1);
    expect(out).toMatchObject({result:null,status:403});
  });
- it('injects spokenLanguages into Gemini prompt and sends primary hintLang to Groq fallback',async()=>{
+ it('injects spokenLanguages into Gemini auto-detect prompt and leaves Groq unlocked for multilingual speech',async()=>{
   geminiKeyPool.reset();groqKeyPool.reset();
   let geminiPrompt='';
-  let groqLang:unknown=null;
+  let groqLang:unknown='UNSET';
   const out=await transcribeAudioViaCloudflare({
     ...clip,
     hintLang:'uz',
@@ -218,8 +218,9 @@ describe('DeepDive routing with controlled HTTP',()=>{
       return Response.json({text:"Chrome'ni och"});
     },
   });
+  expect(geminiPrompt).toContain('Auto-detect Uzbek');
   expect(geminiPrompt).toContain('Usual spoken languages in priority order: Uzbek (Latin or Cyrillic), Russian.');
-  expect(groqLang).toBe('uz');
+  expect(groqLang).toBeNull();
   expect(out.result).toMatchObject({provider:'groq-whisper',text:"Chrome'ni och"});
  });
  it('uses Gemini native generateContent with MINIMAL thinking and retries 400 without thinkingConfig',async()=>{

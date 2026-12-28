@@ -950,10 +950,58 @@ pub struct BrowserCdpManager {
     pub session: tokio::sync::Mutex<Option<ActiveCdpBrowserSession>>,
     pub cdp_conn: tokio::sync::Mutex<Option<Arc<PersistentCdpConn>>>,
     pub buffers: Arc<Mutex<CdpTelemetryBuffers>>,
-    pub session_allowed_profiles: Mutex<HashSet<String>>,
+    pub session_allowed_profiles: Mutex<HashSet<(String, String)>>,
     pub listener_task: Mutex<Option<JoinHandle<()>>>,
     #[cfg(windows)]
     pub job_guard: Mutex<Option<crate::tools::JobGuard>>,
+}
+
+pub const DEFAULT_BROWSER_BOT_ID: &str = "direct_model";
+
+pub fn canonicalize_bot_id_with_conn(conn: &rusqlite::Connection, bot_id: &str) -> String {
+    let trimmed = bot_id.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_BROWSER_BOT_ID.to_string();
+    }
+    conn.query_row(
+        "SELECT id FROM bots WHERE id = ?1 OR LOWER(slug) = LOWER(?1) OR LOWER(name) = LOWER(?1) LIMIT 1",
+        params![trimmed],
+        |r| r.get::<_, String>(0),
+    )
+    .unwrap_or_else(|_| trimmed.to_string())
+}
+
+pub fn canonicalize_bot_id(db: &Database, bot_id: &str) -> String {
+    db.conn
+        .lock()
+        .map(|conn| canonicalize_bot_id_with_conn(&conn, bot_id))
+        .unwrap_or_else(|_| {
+            let t = bot_id.trim();
+            if t.is_empty() {
+                DEFAULT_BROWSER_BOT_ID.to_string()
+            } else {
+                t.to_string()
+            }
+        })
+}
+
+pub fn compute_permission_projection(
+    desired: &str,
+    connected_profile_id: Option<&str>,
+    profile_id: &str,
+    session_allowed: bool,
+) -> (&'static str, &'static str) {
+    let d = desired.trim().to_ascii_lowercase();
+    if d == "deny" {
+        return ("deny", "denied");
+    }
+    if connected_profile_id.is_some_and(|cid| cid == profile_id) {
+        return ("allow", "active");
+    }
+    if d == "allow" || session_allowed {
+        return ("allow", "disconnected");
+    }
+    ("ask", "pending")
 }
 
 impl Default for BrowserCdpManager {
@@ -975,32 +1023,83 @@ impl BrowserCdpManager {
         }
     }
 
+    pub fn is_profile_session_allowed_for_bot(&self, bot_id: &str, profile_id: &str) -> bool {
+        let b = bot_id.trim();
+        let p = profile_id.trim();
+        if p.is_empty() {
+            return false;
+        }
+        let key_bot = if b.is_empty() { DEFAULT_BROWSER_BOT_ID } else { b };
+        self.session_allowed_profiles
+            .lock()
+            .map(|s| s.contains(&(key_bot.to_string(), p.to_string())))
+            .unwrap_or(false)
+    }
+
+    pub fn allow_profile_for_bot_session(&self, bot_id: &str, profile_id: &str) {
+        let b = bot_id.trim();
+        let p = profile_id.trim();
+        if p.is_empty() {
+            return;
+        }
+        let key_bot = if b.is_empty() { DEFAULT_BROWSER_BOT_ID } else { b };
+        if let Ok(mut s) = self.session_allowed_profiles.lock() {
+            s.insert((key_bot.to_string(), p.to_string()));
+        }
+    }
+
+    pub fn revoke_profile_session_allow(&self, bot_id: &str, profile_id: &str) {
+        let b = bot_id.trim();
+        let p = profile_id.trim();
+        if p.is_empty() {
+            return;
+        }
+        if let Ok(mut s) = self.session_allowed_profiles.lock() {
+            if b.is_empty() || b == "*" {
+                s.retain(|(_, pid)| pid != p);
+            } else {
+                s.remove(&(b.to_string(), p.to_string()));
+            }
+        }
+    }
+
+    pub fn revoke_all_for_bot_session(&self, bot_id: &str) {
+        let b = bot_id.trim();
+        if b.is_empty() {
+            return;
+        }
+        if let Ok(mut s) = self.session_allowed_profiles.lock() {
+            s.retain(|(bid, _)| bid != b);
+        }
+    }
+
     pub fn is_profile_session_allowed(&self, profile_id: &str) -> bool {
-        let trimmed = profile_id.trim();
-        !trimmed.is_empty()
-            && self
-                .session_allowed_profiles
-                .lock()
-                .map(|s| s.contains(trimmed))
-                .unwrap_or(false)
+        self.is_profile_session_allowed_for_bot(DEFAULT_BROWSER_BOT_ID, profile_id)
     }
 
     pub fn allow_profile_for_session(&self, profile_id: &str) {
-        let trimmed = profile_id.trim();
-        if !trimmed.is_empty() {
-            if let Ok(mut s) = self.session_allowed_profiles.lock() {
-                s.insert(trimmed.to_string());
-            }
-        }
+        self.allow_profile_for_bot_session(DEFAULT_BROWSER_BOT_ID, profile_id);
+    }
+
+    pub fn list_session_allowed_entries(&self) -> Vec<(String, String)> {
+        self.session_allowed_profiles
+            .lock()
+            .map(|s| {
+                let mut v: Vec<(String, String)> = s.iter().cloned().collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default()
     }
 
     pub fn list_session_allowed_profiles(&self) -> Vec<String> {
         self.session_allowed_profiles
             .lock()
             .map(|s| {
-                let mut v: Vec<String> = s.iter().cloned().collect();
-                v.sort();
-                v
+                let mut uniq: Vec<String> = s.iter().map(|(_, p)| p.clone()).collect();
+                uniq.sort();
+                uniq.dedup();
+                uniq
             })
             .unwrap_or_default()
     }
@@ -1243,29 +1342,251 @@ pub fn resolve_browser_profiles_dir(db: &Database) -> PathBuf {
         })
 }
 
-pub fn check_tcp_port_alive_sync(port: u16) -> bool {
+#[derive(Default)]
+struct PassiveListenerCache {
+    fetched_at: Option<std::time::Instant>,
+    ports: HashSet<u16>,
+    missed_ports: HashMap<u16, std::time::Instant>,
+}
+
+static PASSIVE_LISTENER_CACHE: OnceLock<Mutex<PassiveListenerCache>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn clear_passive_listener_cache() {
+    if let Some(m) = PASSIVE_LISTENER_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            g.fetched_at = None;
+            g.ports.clear();
+            g.missed_ports.clear();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn query_listening_loopback_ports_win32() -> HashSet<u16> {
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const MIB_TCP_STATE_LISTEN: u32 = 2;
+    const NO_ERROR: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetExtendedTcpTable(
+            p_tcp_table: *mut std::ffi::c_void,
+            pdw_size: *mut u32,
+            b_order: i32,
+            ul_af: u32,
+            table_class: u32,
+            reserved: u32,
+        ) -> u32;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibTcpRowOwnerPid {
+        dw_state: u32,
+        dw_local_addr: u32,
+        dw_local_port: u32,
+        dw_remote_addr: u32,
+        dw_remote_port: u32,
+        dw_owning_pid: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibTcp6RowOwnerPid {
+        uc_local_addr: [u8; 16],
+        dw_local_scope_id: u32,
+        dw_local_port: u32,
+        uc_remote_addr: [u8; 16],
+        dw_remote_scope_id: u32,
+        dw_remote_port: u32,
+        dw_state: u32,
+        dw_owning_pid: u32,
+    }
+
+    let mut ports = HashSet::new();
+
+    // IPv4 listeners (zero TCP packets sent!)
+    let mut size: u32 = 0;
+    let first = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if (first == ERROR_INSUFFICIENT_BUFFER || first == NO_ERROR) && size >= 4 && size <= 16 * 1024 * 1024 {
+        let mut buf = vec![0u8; size as usize + 64];
+        let mut actual_size = buf.len() as u32;
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut actual_size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if rc == NO_ERROR && actual_size as usize >= 4 {
+            let count = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+            let row_sz = std::mem::size_of::<MibTcpRowOwnerPid>();
+            let max_rows = (actual_size as usize).saturating_sub(4) / row_sz;
+            for i in 0..count.min(max_rows) {
+                let row = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(4 + i * row_sz).cast::<MibTcpRowOwnerPid>())
+                };
+                if row.dw_state != MIB_TCP_STATE_LISTEN {
+                    continue;
+                }
+                let ip = std::net::Ipv4Addr::from(row.dw_local_addr.to_ne_bytes());
+                if ip.is_loopback() || ip.is_unspecified() {
+                    let port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+                    if port > 0 {
+                        ports.insert(port);
+                    }
+                }
+            }
+        }
+    }
+
+    // IPv6 listeners
+    let mut size6: u32 = 0;
+    let first6 = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size6,
+            0,
+            AF_INET6,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if (first6 == ERROR_INSUFFICIENT_BUFFER || first6 == NO_ERROR) && size6 >= 4 && size6 <= 16 * 1024 * 1024 {
+        let mut buf6 = vec![0u8; size6 as usize + 64];
+        let mut actual_size6 = buf6.len() as u32;
+        let rc6 = unsafe {
+            GetExtendedTcpTable(
+                buf6.as_mut_ptr().cast(),
+                &mut actual_size6,
+                0,
+                AF_INET6,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if rc6 == NO_ERROR && actual_size6 as usize >= 4 {
+            let count = unsafe { std::ptr::read_unaligned(buf6.as_ptr().cast::<u32>()) } as usize;
+            let row_sz = std::mem::size_of::<MibTcp6RowOwnerPid>();
+            let max_rows = (actual_size6 as usize).saturating_sub(4) / row_sz;
+            for i in 0..count.min(max_rows) {
+                let row = unsafe {
+                    std::ptr::read_unaligned(buf6.as_ptr().add(4 + i * row_sz).cast::<MibTcp6RowOwnerPid>())
+                };
+                if row.dw_state != MIB_TCP_STATE_LISTEN {
+                    continue;
+                }
+                let ip = std::net::Ipv6Addr::from(row.uc_local_addr);
+                if ip.is_loopback() || ip.is_unspecified() {
+                    let port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+                    if port > 0 {
+                        ports.insert(port);
+                    }
+                }
+            }
+        }
+    }
+
+    ports
+}
+
+#[cfg(not(windows))]
+fn query_listening_loopback_ports_win32() -> HashSet<u16> {
+    HashSet::new()
+}
+
+/// Zero-touch passive check: NEVER calls `TcpStream::connect` so Chrome never sees a socket dial
+/// or pops repeated "Allow remote debugging?" dialogs. Uses a 5s deduplicated OS listener cache
+/// with fast on-miss re-query so newly bound Chrome/ephemeral ports are detected immediately.
+pub fn is_loopback_port_listening_passive(port: u16) -> bool {
     if port == 0 {
         return false;
     }
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok()
+    let cache = PASSIVE_LISTENER_CACHE.get_or_init(|| Mutex::new(PassiveListenerCache::default()));
+    let mut guard = match cache.lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    let now = std::time::Instant::now();
+    let fresh = guard
+        .fetched_at
+        .is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(5));
+    if !fresh {
+        guard.ports = query_listening_loopback_ports_win32();
+        guard.fetched_at = Some(now);
+        guard.missed_ports.clear();
+        if guard.ports.contains(&port) {
+            return true;
+        }
+        guard.missed_ports.insert(port, now);
+        return false;
+    }
+    if guard.ports.contains(&port) {
+        return true;
+    }
+    let recently_missed = guard
+        .missed_ports
+        .get(&port)
+        .is_some_and(|t| now.saturating_duration_since(*t) < std::time::Duration::from_millis(250));
+    if recently_missed {
+        return false;
+    }
+    guard.ports = query_listening_loopback_ports_win32();
+    guard.fetched_at = Some(now);
+    guard
+        .missed_ports
+        .retain(|_, ts| now.saturating_duration_since(*ts) < std::time::Duration::from_secs(5));
+    if guard.ports.contains(&port) {
+        guard.missed_ports.remove(&port);
+        true
+    } else {
+        guard.missed_ports.insert(port, now);
+        false
+    }
+}
+
+pub fn check_tcp_port_alive_sync(port: u16) -> bool {
+    is_loopback_port_listening_passive(port)
 }
 
 pub async fn check_tcp_port_alive_async(port: u16) -> bool {
     if port == 0 {
         return false;
     }
-    tokio::time::timeout(
-        std::time::Duration::from_millis(150),
-        tokio::net::TcpStream::connect(("127.0.0.1", port)),
-    )
-    .await
-    .is_ok_and(|res| res.is_ok())
+    #[cfg(windows)]
+    {
+        is_loopback_port_listening_passive(port)
+    }
+    #[cfg(not(windows))]
+    {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
+    }
 }
 
 fn quick_lock_status_sync(user_data_dir: &Path) -> String {
     if let Some((port, _)) = read_devtools_active_port(user_data_dir) {
-        if check_tcp_port_alive_sync(port) {
+        if is_loopback_port_listening_passive(port) {
             return "live_devtools_available".into();
         }
     }
@@ -1640,7 +1961,7 @@ async fn classify_lock_status_async(user_data_dir: &Path) -> String {
                 return "live_devtools_connected".into();
             }
         }
-        if check_tcp_port_alive_async(port).await {
+        if is_loopback_port_listening_passive(port) {
             return "live_devtools_available".into();
         }
     }
@@ -1651,7 +1972,7 @@ async fn classify_lock_status_async(user_data_dir: &Path) -> String {
     }
 }
 
-/// Passive scan of Chromium `DevToolsActivePort` files on disk without opening any WebSocket.
+/// Passive scan of Chromium `DevToolsActivePort` files on disk without opening any TCP/WebSocket connection.
 /// Used by status endpoints so opening Settings never triggers Chrome's consent dialog.
 pub async fn discover_native_devtools_passive_in_roots(
     roots: &[(String, PathBuf)],
@@ -1677,7 +1998,7 @@ pub async fn discover_native_devtools_passive_in_roots(
             continue;
         }
         if let Some((port, ws_path)) = read_devtools_active_port(dir) {
-            if check_tcp_port_alive_async(port).await {
+            if is_loopback_port_listening_passive(port) {
                 return Some((family.clone(), dir.clone(), port, ws_path, false));
             }
         }
@@ -1717,17 +2038,17 @@ pub fn resolve_preferred_default_profile(db: &Database) -> Option<BrowserProfile
     if profiles.is_empty() {
         return None;
     }
-    // 1. Live DevToolsActivePort (Chrome 144 native Remote Debugging or running CDP browser)
+    // 1. Live DevToolsActivePort (passive listener-table check — zero TCP connects)
     if let Some(live) = profiles.iter().find(|p| {
         p.is_detected
             && read_devtools_active_port(Path::new(&p.user_data_dir))
-                .is_some_and(|(port, _)| check_tcp_port_alive_sync(port))
+                .is_some_and(|(port, _)| is_loopback_port_listening_passive(port))
     }) {
         return Some(live.clone());
     }
     if let Some(live) = profiles.iter().find(|p| {
         read_devtools_active_port(Path::new(&p.user_data_dir))
-            .is_some_and(|(port, _)| check_tcp_port_alive_sync(port))
+            .is_some_and(|(port, _)| is_loopback_port_listening_passive(port))
     }) {
         return Some(live.clone());
     }
@@ -2578,6 +2899,7 @@ pub fn evaluate_bot_browser_permission(
     profile_id: &str,
 ) -> Result<String> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let canon_bot = canonicalize_bot_id_with_conn(&conn, bot_id);
     let effective_pid = conn
         .query_row(
             "SELECT id FROM browser_profiles WHERE id = ?1 OR LOWER(name) = LOWER(?1) LIMIT 1",
@@ -2587,14 +2909,14 @@ pub fn evaluate_bot_browser_permission(
         .unwrap_or_else(|_| profile_id.trim().to_string());
     if let Ok(perm) = conn.query_row(
         "SELECT permission FROM bot_browser_permissions WHERE bot_id = ?1 AND profile_id = ?2 LIMIT 1",
-        params![bot_id.trim(), effective_pid],
+        params![canon_bot, effective_pid],
         |r| r.get::<_, String>(0),
     ) {
         return Ok(perm);
     }
     if let Ok(perm) = conn.query_row(
         "SELECT permission FROM virtual_browser_permissions WHERE actor_id = ?1 AND profile_id = ?2 LIMIT 1",
-        params![bot_id.trim(), effective_pid],
+        params![canon_bot, effective_pid],
         |r| r.get::<_, String>(0),
     ) {
         return Ok(perm);
@@ -2620,10 +2942,10 @@ pub fn set_bot_browser_permission(
     permission: &str,
     granted_by: &str,
 ) -> Result<BotBrowserPermissionRecord> {
-    let b = bot_id.trim();
+    let b_raw = bot_id.trim();
     let p = profile_id.trim();
     let perm = permission.trim().to_ascii_lowercase();
-    if b.is_empty() || p.is_empty() {
+    if b_raw.is_empty() || p.is_empty() {
         return Err(anyhow!("bot_id and profile_id are required"));
     }
     if !matches!(perm.as_str(), "allow" | "ask" | "deny") {
@@ -2638,8 +2960,9 @@ pub fn set_bot_browser_permission(
     };
     let now = Utc::now().to_rfc3339();
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let b = canonicalize_bot_id_with_conn(&conn, b_raw);
     let resolved_pid = resolve_existing_profile_id(&conn, p)?;
-    let use_real_bot_table = bot_exists_in_db(&conn, b);
+    let use_real_bot_table = bot_exists_in_db(&conn, &b);
     if use_real_bot_table {
         conn.execute(
             "INSERT INTO bot_browser_permissions(bot_id, profile_id, permission, granted_by, created_at, updated_at)
@@ -2677,7 +3000,7 @@ pub fn set_bot_browser_permission(
         .unwrap_or_else(|_| now.clone())
     };
     Ok(BotBrowserPermissionRecord {
-        bot_id: b.to_string(),
+        bot_id: b,
         profile_id: resolved_pid,
         permission: perm,
         granted_by: granter.to_string(),
@@ -2692,7 +3015,8 @@ pub fn list_bot_browser_permissions(
 ) -> Result<Vec<BotBrowserPermissionRecord>> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     let mut out = Vec::new();
-    if let Some(bid) = bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(bid_raw) = bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let bid = canonicalize_bot_id_with_conn(&conn, bid_raw);
         let mut stmt = conn.prepare(
             "SELECT bot_id, profile_id, permission, granted_by, created_at, updated_at FROM (
                 SELECT bot_id, profile_id, permission, granted_by, created_at, updated_at
@@ -2752,24 +3076,25 @@ pub fn reset_bot_browser_permission(
     profile_id: Option<&str>,
 ) -> Result<usize> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let canon_bot = canonicalize_bot_id_with_conn(&conn, bot_id);
     let changed = if let Some(pid) = profile_id.map(str::trim).filter(|s| !s.is_empty()) {
         let c1 = conn.execute(
             "DELETE FROM bot_browser_permissions WHERE bot_id = ?1 AND profile_id = ?2",
-            params![bot_id.trim(), pid],
+            params![canon_bot, pid],
         )?;
         let c2 = conn.execute(
             "DELETE FROM virtual_browser_permissions WHERE actor_id = ?1 AND profile_id = ?2",
-            params![bot_id.trim(), pid],
+            params![canon_bot, pid],
         )?;
         c1 + c2
     } else {
         let c1 = conn.execute(
             "DELETE FROM bot_browser_permissions WHERE bot_id = ?1",
-            params![bot_id.trim()],
+            params![canon_bot],
         )?;
         let c2 = conn.execute(
             "DELETE FROM virtual_browser_permissions WHERE actor_id = ?1",
-            params![bot_id.trim()],
+            params![canon_bot],
         )?;
         c1 + c2
     };
@@ -6297,41 +6622,133 @@ pub async fn smart_connect_browser(
     side_by_side: bool,
     grant_session_allow: bool,
 ) -> Result<Value> {
+    smart_connect_browser_for_bot(
+        db,
+        mgr,
+        Some(DEFAULT_BROWSER_BOT_ID),
+        preferred_profile_id,
+        url,
+        side_by_side,
+        grant_session_allow,
+    )
+    .await
+}
+
+pub async fn smart_connect_browser_for_bot(
+    db: &Database,
+    mgr: &BrowserCdpManager,
+    bot_id: Option<&str>,
+    preferred_profile_id: Option<&str>,
+    url: Option<&str>,
+    side_by_side: bool,
+    grant_session_allow: bool,
+) -> Result<Value> {
+    let active_bot_id = canonicalize_bot_id(db, bot_id.unwrap_or(DEFAULT_BROWSER_BOT_ID));
     let target_url_opt = url
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "about:blank");
     let preferred_pid_clean = preferred_profile_id.map(str::trim).filter(|s| !s.is_empty());
 
-    // Step 1: Check existing manager session
+    let deny_response = |prof: &BrowserProfileRecord| -> Value {
+        let (eff, st) = compute_permission_projection("deny", None, &prof.id, false);
+        json!({
+            "ok": false,
+            "connected": false,
+            "denied": true,
+            "permission": "deny",
+            "desired": "deny",
+            "effective": eff,
+            "status": st,
+            "bot_id": active_bot_id,
+            "profile": prof.to_summary(),
+            "error": format!("Bot '{active_bot_id}' is explicitly blocked from using browser profile '{}' ({}).", prof.name, prof.id),
+        })
+    };
+
+    // Enforce explicit `deny` BEFORE Step 1 session reuse or Step 2 live-attach.
+    if let Some(pref) = preferred_pid_clean {
+        if let Some(prof) = list_browser_profiles(db)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.id == pref || p.name.eq_ignore_ascii_case(pref))
+        {
+            let perm = evaluate_bot_browser_permission(db, &active_bot_id, &prof.id)
+                .unwrap_or_else(|_| "ask".into());
+            if perm == "deny" {
+                mgr.revoke_profile_session_allow(&active_bot_id, &prof.id);
+                return Ok(deny_response(&prof));
+            }
+        }
+    }
+
+    // Step 1: Check existing manager session (respecting active bot's permission!)
     if let Some(sess) = mgr.session.lock().await.clone() {
         let matches_requested = preferred_pid_clean.is_none_or(|req_pid| {
             req_pid == sess.profile_id || sess.source_profile_id.as_deref() == Some(req_pid)
         });
         if matches_requested {
-            let ws_path = read_devtools_active_port(&sess.profile_dir).map(|(_, p)| p);
-            if let Ok((ws_url, _cur_u, _cur_t)) =
-                fetch_cdp_target_ws_with_fallback(sess.port, ws_path.as_deref()).await
-            {
-                mgr.allow_profile_for_session(&sess.profile_id);
-                attach_listener_and_wait(mgr, &ws_url).await;
-                let opened = open_browser_session(
-                    db,
-                    mgr,
-                    Some(&sess.profile_id),
-                    target_url_opt,
-                    side_by_side,
-                    true,
-                )
-                .await?;
-                let inspect = mgr.inspect_snapshot().await;
+            let sess_perm = evaluate_bot_browser_permission(db, &active_bot_id, &sess.profile_id)
+                .unwrap_or_else(|_| "ask".into());
+            if sess_perm == "deny" {
+                mgr.revoke_profile_session_allow(&active_bot_id, &sess.profile_id);
+                if let Some(prof) = list_browser_profiles(db)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|p| p.id == sess.profile_id)
+                {
+                    return Ok(deny_response(&prof));
+                }
                 return Ok(json!({
-                    "ok": true,
-                    "connected": true,
-                    "mode": "live_chrome_attached",
-                    "session_allowed": true,
-                    "session": opened.get("session").cloned().unwrap_or(Value::Null),
-                    "inspect": inspect,
+                    "ok": false,
+                    "connected": false,
+                    "denied": true,
+                    "permission": "deny",
+                    "desired": "deny",
+                    "effective": "deny",
+                    "status": "denied",
+                    "bot_id": active_bot_id,
+                    "error": format!("Bot '{active_bot_id}' is blocked from using browser profile '{}'.", sess.profile_id),
                 }));
+            }
+            let allowed_sess = grant_session_allow
+                || sess_perm == "allow"
+                || mgr.is_profile_session_allowed_for_bot(&active_bot_id, &sess.profile_id);
+            if allowed_sess {
+                let ws_path = read_devtools_active_port(&sess.profile_dir).map(|(_, p)| p);
+                if let Ok((ws_url, _cur_u, _cur_t)) =
+                    fetch_cdp_target_ws_with_fallback(sess.port, ws_path.as_deref()).await
+                {
+                    mgr.allow_profile_for_bot_session(&active_bot_id, &sess.profile_id);
+                    attach_listener_and_wait(mgr, &ws_url).await;
+                    let opened = open_browser_session(
+                        db,
+                        mgr,
+                        Some(&sess.profile_id),
+                        target_url_opt,
+                        side_by_side,
+                        true,
+                    )
+                    .await?;
+                    let inspect = mgr.inspect_snapshot().await;
+                    let (eff, st) = compute_permission_projection(
+                        &sess_perm,
+                        Some(&sess.profile_id),
+                        &sess.profile_id,
+                        true,
+                    );
+                    return Ok(json!({
+                        "ok": true,
+                        "connected": true,
+                        "mode": "live_chrome_attached",
+                        "bot_id": active_bot_id,
+                        "desired": sess_perm,
+                        "effective": eff,
+                        "status": st,
+                        "session_allowed": true,
+                        "session": opened.get("session").cloned().unwrap_or(Value::Null),
+                        "inspect": inspect,
+                    }));
+                }
             }
         }
     }
@@ -6350,35 +6767,19 @@ pub async fn smart_connect_browser(
     };
 
     if let Some(p) = live_candidate {
-        if let Some((port, ws_path)) = read_devtools_active_port(Path::new(&p.user_data_dir)) {
-            if check_tcp_port_alive_async(port).await && probe_cdp_endpoint(port, Some(&ws_path)).await {
-                mgr.allow_profile_for_session(&p.id);
-                let opened = open_browser_session(
-                    db,
-                    mgr,
-                    Some(&p.id),
-                    target_url_opt,
-                    side_by_side,
-                    true,
-                )
-                .await?;
-                let inspect = mgr.inspect_snapshot().await;
-                return Ok(json!({
-                    "ok": true,
-                    "connected": true,
-                    "mode": "live_chrome_attached",
-                    "session_allowed": true,
-                    "profile": p.to_summary(),
-                    "session": opened.get("session").cloned().unwrap_or(Value::Null),
-                    "inspect": inspect,
-                }));
-            }
+        let perm = evaluate_bot_browser_permission(db, &active_bot_id, &p.id)
+            .unwrap_or_else(|_| "ask".into());
+        if perm == "deny" {
+            mgr.revoke_profile_session_allow(&active_bot_id, &p.id);
+            return Ok(deny_response(p));
         }
-    } else if preferred_pid_clean.is_none() {
-        for p in &profiles {
+        let allowed_now = grant_session_allow
+            || perm == "allow"
+            || mgr.is_profile_session_allowed_for_bot(&active_bot_id, &p.id);
+        if allowed_now {
             if let Some((port, ws_path)) = read_devtools_active_port(Path::new(&p.user_data_dir)) {
                 if check_tcp_port_alive_async(port).await && probe_cdp_endpoint(port, Some(&ws_path)).await {
-                    mgr.allow_profile_for_session(&p.id);
+                    mgr.allow_profile_for_bot_session(&active_bot_id, &p.id);
                     let opened = open_browser_session(
                         db,
                         mgr,
@@ -6389,10 +6790,58 @@ pub async fn smart_connect_browser(
                     )
                     .await?;
                     let inspect = mgr.inspect_snapshot().await;
+                    let (eff, st) = compute_permission_projection(&perm, Some(&p.id), &p.id, true);
                     return Ok(json!({
                         "ok": true,
                         "connected": true,
                         "mode": "live_chrome_attached",
+                        "bot_id": active_bot_id,
+                        "desired": perm,
+                        "effective": eff,
+                        "status": st,
+                        "session_allowed": true,
+                        "profile": p.to_summary(),
+                        "session": opened.get("session").cloned().unwrap_or(Value::Null),
+                        "inspect": inspect,
+                    }));
+                }
+            }
+        }
+    } else if preferred_pid_clean.is_none() {
+        for p in &profiles {
+            let perm = evaluate_bot_browser_permission(db, &active_bot_id, &p.id)
+                .unwrap_or_else(|_| "ask".into());
+            if perm == "deny" {
+                continue;
+            }
+            let allowed_now = grant_session_allow
+                || perm == "allow"
+                || mgr.is_profile_session_allowed_for_bot(&active_bot_id, &p.id);
+            if !allowed_now {
+                continue;
+            }
+            if let Some((port, ws_path)) = read_devtools_active_port(Path::new(&p.user_data_dir)) {
+                if check_tcp_port_alive_async(port).await && probe_cdp_endpoint(port, Some(&ws_path)).await {
+                    mgr.allow_profile_for_bot_session(&active_bot_id, &p.id);
+                    let opened = open_browser_session(
+                        db,
+                        mgr,
+                        Some(&p.id),
+                        target_url_opt,
+                        side_by_side,
+                        true,
+                    )
+                    .await?;
+                    let inspect = mgr.inspect_snapshot().await;
+                    let (eff, st) = compute_permission_projection(&perm, Some(&p.id), &p.id, true);
+                    return Ok(json!({
+                        "ok": true,
+                        "connected": true,
+                        "mode": "live_chrome_attached",
+                        "bot_id": active_bot_id,
+                        "desired": perm,
+                        "effective": eff,
+                        "status": st,
                         "session_allowed": true,
                         "profile": p.to_summary(),
                         "session": opened.get("session").cloned().unwrap_or(Value::Null),
@@ -6416,7 +6865,31 @@ pub async fn smart_connect_browser(
                         })
                     })
                 {
-                    mgr.allow_profile_for_session(&p.id);
+                    let perm = evaluate_bot_browser_permission(db, &active_bot_id, &p.id)
+                        .unwrap_or_else(|_| "ask".into());
+                    if perm == "deny" {
+                        mgr.revoke_profile_session_allow(&active_bot_id, &p.id);
+                        return Ok(deny_response(p));
+                    }
+                    let allowed_now = grant_session_allow
+                        || perm == "allow"
+                        || mgr.is_profile_session_allowed_for_bot(&active_bot_id, &p.id);
+                    if !allowed_now {
+                        let (eff, st) = compute_permission_projection(&perm, None, &p.id, false);
+                        return Ok(json!({
+                            "ok": true,
+                            "connected": false,
+                            "needs_session_permission": true,
+                            "bot_id": active_bot_id,
+                            "desired": perm,
+                            "effective": eff,
+                            "status": st,
+                            "profile": p.to_summary(),
+                            "profiles": profiles.iter().map(|x| x.to_summary()).collect::<Vec<_>>(),
+                            "message": format!("Allow '{active_bot_id}' to connect to Chrome profile '{}' once for this session?", p.name),
+                        }));
+                    }
+                    mgr.allow_profile_for_bot_session(&active_bot_id, &p.id);
                     let opened = open_browser_session(
                         db,
                         mgr,
@@ -6427,10 +6900,15 @@ pub async fn smart_connect_browser(
                     )
                     .await?;
                     let inspect = mgr.inspect_snapshot().await;
+                    let (eff, st) = compute_permission_projection(&perm, Some(&p.id), &p.id, true);
                     return Ok(json!({
                         "ok": true,
                         "connected": true,
                         "mode": "live_chrome_attached",
+                        "bot_id": active_bot_id,
+                        "desired": perm,
+                        "effective": eff,
+                        "status": st,
                         "session_allowed": true,
                         "profile": p.to_summary(),
                         "session": opened.get("session").cloned().unwrap_or(Value::Null),
@@ -6462,38 +6940,44 @@ pub async fn smart_connect_browser(
             "ok": true,
             "connected": false,
             "needs_profile_selection": true,
+            "bot_id": active_bot_id,
             "profiles": all_profiles.iter().map(|p| p.to_summary()).collect::<Vec<_>>(),
             "message": "Choose which Chrome Google account profile to connect for Remote Debugging."
         }));
     };
 
-    if grant_session_allow {
-        mgr.allow_profile_for_session(&profile.id);
+    let active_perm = evaluate_bot_browser_permission(db, &active_bot_id, &profile.id)
+        .unwrap_or_else(|_| "ask".into());
+    if active_perm == "deny" {
+        mgr.revoke_profile_session_allow(&active_bot_id, &profile.id);
+        return Ok(deny_response(&profile));
     }
 
-    let is_session_allowed = mgr.is_profile_session_allowed(&profile.id)
+    if grant_session_allow {
+        mgr.allow_profile_for_bot_session(&active_bot_id, &profile.id);
+    }
+
+    let is_session_allowed = mgr.is_profile_session_allowed_for_bot(&active_bot_id, &profile.id)
         || (!profile.is_detected && !is_default_chromium_user_data_dir(Path::new(&profile.user_data_dir)))
-        || evaluate_bot_browser_permission(db, "direct_model", &profile.id)
-            .ok()
-            .as_deref()
-            == Some("allow")
-        || evaluate_bot_browser_permission(db, "bot_koordinator", &profile.id)
-            .ok()
-            .as_deref()
-            == Some("allow");
+        || active_perm == "allow";
 
     if !is_session_allowed {
+        let (eff, st) = compute_permission_projection(&active_perm, None, &profile.id, false);
         return Ok(json!({
             "ok": true,
             "connected": false,
             "needs_session_permission": true,
+            "bot_id": active_bot_id,
+            "desired": active_perm,
+            "effective": eff,
+            "status": st,
             "profile": profile.to_summary(),
             "profiles": all_profiles.iter().map(|p| p.to_summary()).collect::<Vec<_>>(),
-            "message": format!("Allow Studio to connect to Chrome profile '{}' once for this session?", profile.name),
+            "message": format!("Allow '{active_bot_id}' to connect to Chrome profile '{}' once for this session?", profile.name),
         }));
     }
 
-    mgr.allow_profile_for_session(&profile.id);
+    mgr.allow_profile_for_bot_session(&active_bot_id, &profile.id);
 
     // Real-Chrome-first: NEVER clone real Chrome profiles or force --user-data-dir / --remote-debugging-port
     // when no live DevToolsActivePort is active (breaks Chrome 127+ DPAPI v20 cookies).
@@ -8157,6 +8641,7 @@ mod tests {
         drop(f);
 
         let roots = vec![("chrome".to_string(), dir.path().to_path_buf())];
+        clear_passive_listener_cache();
         let status = get_native_devtools_status_passive_in_roots(&roots).await;
         assert_eq!(status["connected"], false);
         assert_eq!(status["available"], true);
@@ -8167,17 +8652,56 @@ mod tests {
         let lock_status = classify_lock_status_async(dir.path()).await;
         assert_eq!(lock_status, "live_devtools_available");
 
-        // Verify passive scan never sent a WebSocket HTTP Upgrade handshake.
-        if let Ok((mut stream, _)) = listener.accept() {
-            use std::io::Read;
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(80)));
-            let mut buf = [0u8; 256];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            assert!(
-                !req.to_ascii_lowercase().contains("upgrade: websocket"),
-                "passive status must never dial a WebSocket upgrade: {req}"
-            );
+        // Zero-touch invariant: passive scan must NEVER open a TCP connection at all!
+        match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("passive status must produce zero TCP accepts (WouldBlock), got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn smart_connect_blocks_explicit_deny_and_session_cache_is_bot_scoped() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let mgr = BrowserCdpManager::new();
+        let fake_prof_dir = dir.path().join("chrome_prof");
+        std::fs::create_dir_all(&fake_prof_dir).unwrap();
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO browser_profiles(id, name, kind, user_data_dir, browser_family, is_detected, created_at, updated_at)
+                 VALUES ('prof_deny_test', 'DenyTest', 'chrome', ?1, 'chrome', 1, ?2, ?2)",
+                params![fake_prof_dir.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+        // Session cache is scoped by (bot_id, profile_id)
+        mgr.allow_profile_for_bot_session("bot_a", "prof_deny_test");
+        assert!(mgr.is_profile_session_allowed_for_bot("bot_a", "prof_deny_test"));
+        assert!(!mgr.is_profile_session_allowed_for_bot("bot_b", "prof_deny_test"));
+        mgr.revoke_profile_session_allow("bot_a", "prof_deny_test");
+        assert!(!mgr.is_profile_session_allowed_for_bot("bot_a", "prof_deny_test"));
+
+        // Explicit deny blocks smart_connect_browser_for_bot even with grant_session_allow=true
+        mgr.allow_profile_for_bot_session("direct_model", "prof_deny_test");
+        set_bot_browser_permission(&db, "direct_model", "prof_deny_test", "deny", "user").unwrap();
+        let blocked = smart_connect_browser_for_bot(
+            &db,
+            &mgr,
+            Some("direct_model"),
+            Some("prof_deny_test"),
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked["denied"], true);
+        assert_eq!(blocked["connected"], false);
+        assert_eq!(blocked["desired"], "deny");
+        assert_eq!(blocked["effective"], "deny");
+        assert_eq!(blocked["status"], "denied");
+        assert!(!mgr.is_profile_session_allowed_for_bot("direct_model", "prof_deny_test"));
     }
 }

@@ -1149,6 +1149,195 @@ async fn mock_workflow_wrong_target_noop_and_recovery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mock_workflow_cdp_inner_scroll_and_coord_click_fallback() {
+    let _lock = super::tests::TEST_TURN_LOCK.lock().await;
+    let server = MockHttpServer::start();
+    let cdp = HeadlessCdpGuard::start(&server.url).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = super::super::tests::test_app_state(dir.path());
+    let (id, seq) = reset_turn_for_loop();
+    {
+        let mut t = turn();
+        t.id = id.clone();
+        t.action_seq = seq;
+        t.set_phase("executing");
+    }
+
+    // 1. Coordinate-based CDP click fallback (no ref required!)
+    let setup_btn_js = r#"(() => {
+        const btn = document.createElement('button');
+        btn.id = 'coord-fallback-btn';
+        btn.textContent = 'CoordBtn';
+        btn.style.cssText = 'position:fixed;left:40px;top:40px;width:140px;height:48px;z-index:9999;';
+        btn.addEventListener('click', () => {
+            btn.setAttribute('aria-expanded', 'true');
+            btn.textContent = 'CoordClicked';
+        });
+        document.body.appendChild(btn);
+        const vp = [Math.max(window.innerWidth||1,1), Math.max(window.innerHeight||1,1)];
+        return [((40+70)/vp[0])*1000, ((40+24)/vp[1])*1000];
+    })()"#;
+    let coords = web::cdp_eval_js(&BROWSER, setup_btn_js).await.unwrap();
+    let nx = coords[0].as_f64().unwrap();
+    let ny = coords[1].as_f64().unwrap();
+    let scope = snapshot(0, &cdp.profile_id).await.unwrap();
+    let click_res = dispatch_verified_click(
+        &state,
+        &id,
+        seq,
+        &scope,
+        &Proposal {
+            action: "click".into(),
+            x: Some(nx),
+            y: Some(ny),
+            ..Default::default()
+        },
+        native::escape_press_count(),
+    )
+    .await
+    .expect("CDP coord click fallback must succeed");
+    assert!(click_res.verified, "coord click should verify DOM change: {}", click_res.detail);
+    assert!(click_res.detail.contains("cdp_coord_dom_changed"));
+
+    // 2. Inner overflow-y: auto scroll container verification
+    let setup_scroll_js = r#"(() => {
+        document.body.style.overflow = 'hidden';
+        const box = document.createElement('div');
+        box.id = 'inner-scroll-box';
+        box.style.cssText = 'position:fixed;left:220px;top:120px;width:520px;height:280px;overflow-y:auto;z-index:9998;background:#111;';
+        for (let i = 0; i < 40; i++) {
+            const p = document.createElement('div');
+            p.style.height = '40px';
+            p.textContent = 'Row ' + i;
+            box.appendChild(p);
+        }
+        document.body.appendChild(box);
+        const vp = [Math.max(window.innerWidth||1,1), Math.max(window.innerHeight||1,1)];
+        return [((220+260)/vp[0])*1000, ((120+140)/vp[1])*1000];
+    })()"#;
+    let sc_coords = web::cdp_eval_js(&BROWSER, setup_scroll_js).await.unwrap();
+    let scroll_res = execute_step_action(
+        &state,
+        &id,
+        seq,
+        &scope,
+        &Proposal {
+            action: "scroll".into(),
+            x: Some(sc_coords[0].as_f64().unwrap()),
+            y: Some(sc_coords[1].as_f64().unwrap()),
+            delta_y: Some(400),
+            ..Default::default()
+        },
+        native::escape_press_count(),
+    )
+    .await
+    .expect("CDP inner overflow-y:auto scroll must succeed");
+    assert!(scroll_res.verified, "inner scroll should verify el scrollTop change: {}", scroll_res.detail);
+    let inner_top = web::cdp_eval_js(&BROWSER, "Math.round(document.getElementById('inner-scroll-box').scrollTop)")
+        .await
+        .unwrap()
+        .as_i64()
+        .unwrap_or(0);
+    assert!(inner_top > 0, "expected inner-scroll-box scrollTop > 0, got {inner_top}");
+
+    cdp.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mock_workflow_recoverable_step_error_reobserves_and_multi_tool_call() {
+    let _lock = super::tests::TEST_TURN_LOCK.lock().await;
+    let server = MockHttpServer::start();
+    let cdp = HeadlessCdpGuard::start(&server.url).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = super::super::tests::test_app_state(dir.path());
+    let rt = tokio::runtime::Handle::current();
+
+    let planner = spawn_dynamic_planner(move |step, payload| match step {
+        0 => {
+            let eph_ref = find_ref(payload, "Temporary Offer", Some("button"));
+            rt.block_on(async {
+                let _ = web::cdp_eval_js(
+                    &BROWSER,
+                    "document.getElementById('ephemeral-btn')?.remove(); true",
+                )
+                .await;
+            });
+            tool_reply(json!({"action": "click", "target": eph_ref, "expected": "Temporary Offer"}))
+        }
+        1 => {
+            let s0 = payload["previous_steps"][0].as_str().unwrap_or("");
+            assert!(
+                s0.contains("RECOVERABLE_ERROR"),
+                "expected recoverable error re-observation entry, got: {s0}"
+            );
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "deepdive_propose",
+                                        "arguments": {"action": "scroll", "delta_y": 400}
+                                    }
+                                },
+                                {
+                                    "function": {
+                                        "name": "deepdive_propose",
+                                        "arguments": {"action": "done", "text": "Wrong second tool call"}
+                                    }
+                                }
+                            ]
+                        }
+                    }]
+                }),
+                0,
+            )
+        }
+        _ => {
+            let s1 = payload["previous_steps"][1].as_str().unwrap_or("");
+            assert!(
+                s1.contains("VERIFIED (cdp_scroll:"),
+                "multi-tool-call must execute first valid action (scroll), got: {s1}"
+            );
+            tool_reply(json!({"action": "done", "text": "Recovered and scrolled"}))
+        }
+    });
+
+    let (id, seq) = reset_turn_for_loop();
+    plan_and_run_loop(
+        state,
+        id,
+        seq,
+        "Click Temporary Offer or scroll down".into(),
+        0,
+        cdp.profile_id.clone(),
+        "voice_auto".into(),
+        String::new(),
+        0,
+        Vec::new(),
+        None,
+        None,
+        PlanEndpoint::Loopback {
+            url: planner.url.clone(),
+            auth_ok: true,
+            simulate_exec: false,
+        },
+    )
+    .await
+    .expect("recoverable step error + multi-tool-call must recover cleanly");
+
+    assert_eq!(turn().phase, "done");
+    assert_eq!(turn().answer, "Recovered and scrolled");
+    assert_eq!(planner.seen.lock().unwrap().len(), 3);
+
+    cdp.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mock_workflow_interruption_pause_resume_stop_and_late_response() {
     let _lock = super::tests::TEST_TURN_LOCK.lock().await;
     let server = MockHttpServer::start();

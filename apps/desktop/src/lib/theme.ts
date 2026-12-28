@@ -1,0 +1,104 @@
+export type StudioThemePref = 'light' | 'dark' | 'system';
+export type ResolvedStudioTheme = 'light' | 'dark';
+
+export const THEME_STORAGE_KEY = 'gemini_bots_theme';
+export const DEFAULT_THEME_PREF: StudioThemePref = 'light';
+
+export function normalizeThemePref(raw: unknown): StudioThemePref {
+  if (raw === 'dark' || raw === 'system' || raw === 'light') return raw;
+  return DEFAULT_THEME_PREF;
+}
+
+export function readStoredTheme(): StudioThemePref {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return normalizeThemePref(window.localStorage.getItem(THEME_STORAGE_KEY));
+    }
+    if (typeof localStorage !== 'undefined') {
+      return normalizeThemePref(localStorage.getItem(THEME_STORAGE_KEY));
+    }
+  } catch {
+    // Ignore storage access errors in restricted WebViews.
+  }
+  return DEFAULT_THEME_PREF;
+}
+
+export function resolveTheme(pref: StudioThemePref): ResolvedStudioTheme {
+  if (pref === 'dark') return 'dark';
+  if (pref === 'light') return 'light';
+  try {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches
+    ) {
+      return 'dark';
+    }
+  } catch {
+    // Fallback to light.
+  }
+  return 'light';
+}
+
+export function applyThemeToDocument(pref: StudioThemePref): ResolvedStudioTheme {
+  const resolved = resolveTheme(pref);
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.setAttribute('data-theme', resolved);
+    document.documentElement.setAttribute('data-theme-pref', pref);
+  }
+  return resolved;
+}
+
+export function persistTheme(pref: StudioThemePref): ResolvedStudioTheme {
+  const normalized = normalizeThemePref(pref);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
+    } else if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(THEME_STORAGE_KEY, normalized);
+    }
+  } catch {
+    // Ignore storage write errors.
+  }
+  return applyThemeToDocument(normalized);
+}
+
+export function subscribeThemeChanges(
+  onChange: (pref: StudioThemePref, resolved: ResolvedStudioTheme) => void,
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handleStorage = (ev: StorageEvent) => {
+    if (ev.key !== THEME_STORAGE_KEY && ev.key !== null) return;
+    const pref = normalizeThemePref(ev.newValue ?? readStoredTheme());
+    const resolved = applyThemeToDocument(pref);
+    onChange(pref, resolved);
+  };
+  const mql =
+    typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)')
+      : null;
+  const handleMedia = () => {
+    const pref = readStoredTheme();
+    if (pref !== 'system') return;
+    const resolved = applyThemeToDocument(pref);
+    onChange(pref, resolved);
+  };
+  window.addEventListener('storage', handleStorage);
+  if (mql) {
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleMedia);
+    } else if (typeof mql.addListener === 'function') {
+      mql.addListener(handleMedia);
+    }
+  }
+  return () => {
+    window.removeEventListener('storage', handleStorage);
+    if (mql) {
+      if (typeof mql.removeEventListener === 'function') {
+        mql.removeEventListener('change', handleMedia);
+      } else if (typeof mql.removeListener === 'function') {
+        mql.removeListener(handleMedia);
+      }
+    }
+  };
+}

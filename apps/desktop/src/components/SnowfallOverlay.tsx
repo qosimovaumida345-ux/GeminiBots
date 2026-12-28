@@ -497,6 +497,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
     const measureComposerRect = () => {
       if (!cachedComposerEl || !cachedComposerEl.isConnected) {
         composerObserver?.disconnect();
+        composerObserver = null;
         cachedComposerEl = document.querySelector('.composer-shell');
         if (cachedComposerEl && typeof ResizeObserver !== 'undefined') {
           composerObserver = new ResizeObserver(() => {
@@ -530,6 +531,11 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
     };
 
     let nextMeasurement = 0;
+    let scrollPausedUntil = 0;
+    const handleAnyScroll = () => {
+      scrollPausedUntil = performance.now() + 180;
+    };
+    window.addEventListener('scroll', handleAnyScroll, { passive: true, capture: true });
     if (!subtle) {
       measureComposerRect();
     }
@@ -565,8 +571,13 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
     const minFrameMs = 1000 / (subtle || navigator.hardwareConcurrency <= 4 ? 15 : 24);
 
     const tick = (nowMs: number) => {
-      if (document.hidden) {
-        rafId = 0;
+      if (document.hidden || nowMs < scrollPausedUntil) {
+        if (document.hidden) {
+          rafId = 0;
+          return;
+        }
+        prevMs = nowMs;
+        rafId = motionFrame(tick);
         return;
       }
       if (nowMs - prevMs < minFrameMs) {
@@ -685,6 +696,8 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
       cancelMotion(rafId);
       unwatch();
       composerObserver?.disconnect();
+      composerObserver = null;
+      window.removeEventListener('scroll', handleAnyScroll, { capture: true } as EventListenerOptions);
       window.removeEventListener('resize', handleResize);
     };
   }, [shouldSkip, subtle]);
@@ -703,7 +716,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
         width: '100%',
         height: '100%',
         pointerEvents: 'none',
-        zIndex: 45,
+        zIndex: 2,
       }}
     />
   );

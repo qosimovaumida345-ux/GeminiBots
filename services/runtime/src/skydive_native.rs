@@ -253,10 +253,11 @@ mod win_impl {
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-        IUIAutomationInvokePattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
-        IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-        UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_InvokePatternId,
+        CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomationCacheRequest,
+        IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+        TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+        UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_InvokePatternId,
         UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_TextPatternId,
         UIA_TogglePatternId, UIA_ValuePatternId,
     };
@@ -283,6 +284,8 @@ mod win_impl {
         Snapshot {
             hwnd: isize,
             max_nodes: usize,
+            budget_ms: u64,
+            cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
             tx: mpsc::Sender<Result<UiaSnapshotResult>>,
         },
         InvokeRef {
@@ -319,13 +322,21 @@ mod win_impl {
                             UiaJob::Snapshot {
                                 hwnd,
                                 max_nodes,
+                                budget_ms,
+                                cancel,
                                 tx: reply,
                             } => {
+                                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                    let _ = reply.send(Err(anyhow!("UIA snapshot cancelled before start")));
+                                    continue;
+                                }
                                 let res = run_cached_snapshot(
                                     automation.as_ref(),
                                     cache_req.as_ref(),
                                     hwnd,
                                     max_nodes,
+                                    budget_ms,
+                                    &cancel,
                                 );
                                 let _ = reply.send(res);
                             }
@@ -461,8 +472,15 @@ mod win_impl {
         req_opt: Option<&IUIAutomationCacheRequest>,
         raw_hwnd: isize,
         max_nodes: usize,
+        budget_ms: u64,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<UiaSnapshotResult> {
         let started = std::time::Instant::now();
+        let deadline_ms = u128::from(budget_ms.clamp(80, 600));
+        let budget_exhausted = || {
+            cancel.load(std::sync::atomic::Ordering::Acquire)
+                || started.elapsed().as_millis() >= deadline_ms
+        };
         let auto = auto_opt.ok_or_else(|| anyhow!("UIA not initialized"))?;
         let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
 
@@ -479,7 +497,7 @@ mod win_impl {
 
         while let Some(el) = stack.pop() {
             visited += 1;
-            if visited > 350 || elements.len() >= max_nodes {
+            if visited > 240 || elements.len() >= max_nodes || budget_exhausted() {
                 break;
             }
             let name = el
@@ -520,7 +538,7 @@ mod win_impl {
 
             let val_str = if is_pw {
                 "[REDACTED_PASSWORD]".to_string()
-            } else if ctype == 50004 || ctype == 50003 || ctype == 50030 {
+            } else if !budget_exhausted() && (ctype == 50004 || ctype == 50003 || ctype == 50030) {
                 read_element_value_or_text(&el, MAX_UIA_READBACK_CHARS).unwrap_or_default()
             } else {
                 String::new()
@@ -569,10 +587,10 @@ mod win_impl {
                 }
             }
 
-            if !is_pw {
+            if !is_pw && !budget_exhausted() && stack.len() < 160 {
                 if let Ok(children) = el.GetCachedChildren() {
                     if let Ok(len) = children.Length() {
-                        for i in (0..len.min(48)).rev() {
+                        for i in (0..len.min(32)).rev() {
                             if let Ok(child) = children.GetElement(i) {
                                 stack.push(child);
                             }
@@ -591,8 +609,9 @@ mod win_impl {
     }
 
     /// Invoke only an exact element previously identified by a native reference.
-    /// Ok(false) is reserved for a pre-dispatch capability miss. A provider error
-    /// after dispatch is ambiguous and must never cause a second physical click.
+    /// Ok(false) is reserved for a pre-dispatch mismatch or capability miss so the
+    /// caller can run the guarded physical click fallback. A provider error after
+    /// dispatch is ambiguous and must never cause a second physical click.
     pub fn click_exact_ref(
         hwnd: isize, bounds: [i32;4], expected: &str, check: impl Fn() -> Result<()>,
     ) -> Result<bool> {
@@ -610,29 +629,102 @@ mod win_impl {
             let auto: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let [l,t,r,b] = bounds;
             let (x,y)=(l+(r-l)/2,t+(b-t)/2);
-            let el = auto.ElementFromPoint(windows::Win32::Foundation::POINT{x,y})?;
-            let validate = || -> Result<()> {
-                let rect = el.CurrentBoundingRectangle()?;
-                if [rect.left,rect.top,rect.right,rect.bottom] != bounds ||
-                    el.CurrentName()?.to_string().trim() != expected ||
-                    el.CurrentIsPassword()?.as_bool() || !el.CurrentIsEnabled()?.as_bool() ||
-                    el.CurrentIsOffscreen()?.as_bool() ||
-                    !is_foreground_hwnd(hwnd) || !verify_point_belongs_to_hwnd(hwnd,x,y) {
-                    return Err(anyhow!("target changed"));
+            if !is_foreground_hwnd(hwnd) || !verify_point_belongs_to_hwnd(hwnd, x, y) {
+                check()?;
+                return Ok(false);
+            }
+            let Ok(start_el) = auto.ElementFromPoint(windows::Win32::Foundation::POINT{x,y}) else {
+                check()?;
+                return Ok(false);
+            };
+            let walker = auto.ControlViewWalker().ok();
+            let mut cur = start_el;
+            let expected_trim = expected.trim();
+            let expected_trunc: String = expected_trim.chars().take(64).collect();
+            let mut matched: Option<IUIAutomationElement> = None;
+            let mut fallback_matched: Option<IUIAutomationElement> = None;
+            let mut fallback_interactive: Option<IUIAutomationElement> = None;
+
+            for depth in 0..=4 {
+                let rect = cur.CurrentBoundingRectangle().ok().map(|rc| [rc.left, rc.top, rc.right, rc.bottom]);
+                let name = cur.CurrentName().ok().map(|b| b.to_string().trim().to_string()).unwrap_or_default();
+                let ctype = cur.CurrentControlType().map(|c| c.0 as i32).unwrap_or(0);
+                let is_pw = cur.CurrentIsPassword().map(|v| v.as_bool()).unwrap_or(true);
+                let is_en = cur.CurrentIsEnabled().map(|v| v.as_bool()).unwrap_or(false);
+                let is_off = cur.CurrentIsOffscreen().map(|v| v.as_bool()).unwrap_or(true);
+                let is_container = matches!(ctype, 50000 | 50002 | 50003 | 50005 | 50007 | 50011 | 50014 | 50019 | 50024);
+                let rect_ok = rect.is_some_and(|rc| bounds_within_tol(rc, bounds, 4));
+                let name_trunc: String = name.chars().take(64).collect();
+                let name_ok = name == expected_trim || (!expected_trunc.is_empty() && name_trunc == expected_trunc);
+                let has_pattern = cur.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok()
+                    || cur.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).is_ok()
+                    || cur.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).is_ok()
+                    || cur.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok();
+                if rect_ok && !is_pw && is_en && !is_off {
+                    if name_ok && has_pattern {
+                        matched = Some(cur.clone());
+                        break;
+                    }
+                    if name_ok && fallback_matched.is_none() {
+                        fallback_matched = Some(cur.clone());
+                    }
+                    if is_container && fallback_interactive.is_none() && (expected_trim.is_empty() || has_pattern) {
+                        if has_pattern && expected_trim.is_empty() {
+                            matched = Some(cur.clone());
+                            break;
+                        }
+                        fallback_interactive = Some(cur.clone());
+                    }
                 }
-                check()
+                if depth == 4 {
+                    break;
+                }
+                let Some(ref w) = walker else {
+                    break;
+                };
+                let Ok(parent) = w.GetParentElement(&cur) else {
+                    break;
+                };
+                cur = parent;
+            }
+
+            let Some(el) = matched.or(fallback_matched).or(fallback_interactive) else {
+                check()?;
+                return Ok(false);
+            };
+            let validate = || -> Result<bool> {
+                let rect = el.CurrentBoundingRectangle().ok().map(|rc| [rc.left, rc.top, rc.right, rc.bottom]);
+                let name = el.CurrentName().ok().map(|b| b.to_string().trim().to_string()).unwrap_or_default();
+                let name_trunc: String = name.chars().take(64).collect();
+                let name_ok = name == expected_trim || (!expected_trunc.is_empty() && name_trunc == expected_trunc);
+                let ok = rect.is_some_and(|rc| bounds_within_tol(rc, bounds, 4))
+                    && name_ok
+                    && !el.CurrentIsPassword().map(|v| v.as_bool()).unwrap_or(true)
+                    && el.CurrentIsEnabled().map(|v| v.as_bool()).unwrap_or(false)
+                    && !el.CurrentIsOffscreen().map(|v| v.as_bool()).unwrap_or(true)
+                    && is_foreground_hwnd(hwnd)
+                    && verify_point_belongs_to_hwnd(hwnd, x, y);
+                check()?;
+                Ok(ok)
             };
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-                validate()?;
+                if !validate()? { return Ok(false); }
                 p.Invoke()?;
+            } else if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                if !validate()? { return Ok(false); }
+                if p.CurrentExpandCollapseState().ok() == Some(ExpandCollapseState_Expanded) {
+                    p.Collapse()?;
+                } else {
+                    p.Expand()?;
+                }
             } else if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
-                validate()?;
+                if !validate()? { return Ok(false); }
                 p.Toggle()?;
             } else if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
-                validate()?;
+                if !validate()? { return Ok(false); }
                 p.Select()?;
             } else {
-                validate()?;
+                let _ = validate()?;
                 return Ok(false);
             }
             Ok(true)
@@ -831,6 +923,68 @@ mod win_impl {
         }
     }
 
+    pub fn is_owned_popup_of_hwnd(candidate: isize, owner: isize) -> bool {
+        use windows_sys::Win32::Foundation::HWND as SysHwnd;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsChild, IsWindow,
+            GA_ROOT, GWL_STYLE, GW_OWNER, WS_POPUP,
+        };
+        if candidate == 0 || owner == 0 {
+            return false;
+        }
+        unsafe {
+            let cand = candidate as SysHwnd;
+            let own = owner as SysHwnd;
+            if IsWindow(cand) == 0 || IsWindow(own) == 0 {
+                return false;
+            }
+            let own_root = {
+                let r = GetAncestor(own, GA_ROOT);
+                if r.is_null() { own } else { r }
+            };
+            let cand_root = {
+                let r = GetAncestor(cand, GA_ROOT);
+                if r.is_null() { cand } else { r }
+            };
+            if cand_root == own_root || IsChild(own_root, cand) != 0 {
+                return true;
+            }
+            let mut own_pid = 0u32;
+            GetWindowThreadProcessId(own_root, &mut own_pid);
+            let mut cur = cand_root;
+            for _ in 0..3 {
+                let gw = GetWindow(cur, GW_OWNER);
+                if gw.is_null() {
+                    break;
+                }
+                let gw_root = {
+                    let r = GetAncestor(gw, GA_ROOT);
+                    if r.is_null() { gw } else { r }
+                };
+                if gw == own || gw == own_root || gw_root == own_root {
+                    return true;
+                }
+                if own_pid != 0 {
+                    let mut gw_pid = 0u32;
+                    GetWindowThreadProcessId(gw_root, &mut gw_pid);
+                    if gw_pid == own_pid {
+                        return true;
+                    }
+                }
+                cur = gw_root;
+            }
+            let style = GetWindowLongW(cand_root, GWL_STYLE) as u32;
+            if (style & WS_POPUP) != 0 && own_pid != 0 {
+                let mut cand_pid = 0u32;
+                GetWindowThreadProcessId(cand_root, &mut cand_pid);
+                if cand_pid == own_pid {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
     pub fn verify_point_belongs_to_hwnd(hwnd: isize, x: i32, y: i32) -> bool {
         use windows_sys::Win32::Foundation::{HWND as SysHwnd, POINT};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -848,7 +1002,12 @@ mod win_impl {
             if hit.is_null() {
                 return false;
             }
-            hit == target || IsChild(target, hit) != 0 || GetAncestor(hit, GA_ROOT) == target
+            if hit == target || IsChild(target, hit) != 0 || GetAncestor(hit, GA_ROOT) == target {
+                return true;
+            }
+            let hit_root = GetAncestor(hit, GA_ROOT);
+            let popup = if hit_root.is_null() { hit } else { hit_root };
+            is_owned_popup_of_hwnd(popup as isize, hwnd)
         }
     }
 
@@ -869,7 +1028,10 @@ mod win_impl {
             if fg.is_null() {
                 return false;
             }
-            fg == target || IsChild(target, fg) != 0 || GetAncestor(fg, GA_ROOT) == target
+            if fg == target || IsChild(target, fg) != 0 || GetAncestor(fg, GA_ROOT) == target {
+                return true;
+            }
+            is_owned_popup_of_hwnd(fg as isize, hwnd) || is_owned_popup_of_hwnd(hwnd, fg as isize)
         }
     }
 
@@ -891,17 +1053,34 @@ mod win_impl {
         }
     }
 
-    pub fn snapshot_uia_tree_fast(hwnd: isize, max_nodes: usize) -> Result<UiaSnapshotResult> {
+    pub fn snapshot_uia_tree_fast_budget(
+        hwnd: isize,
+        max_nodes: usize,
+        timeout_ms: u64,
+    ) -> Result<UiaSnapshotResult> {
+        let clamped_ms = timeout_ms.clamp(100, 650);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         uia_worker_sender()
             .send(UiaJob::Snapshot {
                 hwnd,
                 max_nodes: max_nodes.clamp(16, 120),
+                budget_ms: clamped_ms.saturating_sub(40).max(80),
+                cancel: std::sync::Arc::clone(&cancel),
                 tx,
             })
             .map_err(|_| anyhow!("UIA worker channel closed"))?;
-        rx.recv_timeout(std::time::Duration::from_millis(600))
-            .map_err(|_| anyhow!("UIA snapshot timed out (>600ms)"))?
+        match rx.recv_timeout(std::time::Duration::from_millis(clamped_ms)) {
+            Ok(res) => res,
+            Err(_) => {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                Err(anyhow!("UIA snapshot timed out (>{clamped_ms}ms)"))
+            }
+        }
+    }
+
+    pub fn snapshot_uia_tree_fast(hwnd: isize, max_nodes: usize) -> Result<UiaSnapshotResult> {
+        snapshot_uia_tree_fast_budget(hwnd, max_nodes, 600)
     }
 
     pub fn try_uia_background_invoke(
@@ -1587,9 +1766,10 @@ mod win_impl {
 #[cfg(windows)]
 pub use win_impl::{
     physical_cursor, click_exact_ref, clear_ll_takeover, dwm_window_bounds, escape_press_count, get_foreground_window_meta,
-    get_virtual_desktop_bounds, hooks_ready, is_foreground_hwnd, is_user_mouse_button_down,
-    last_escape_press_ms, poll_ll_takeover_triggered, read_uia_text_at_rect,
-    set_takeover_watch_enabled, snapshot_uia_tree_fast, try_uia_background_invoke,
+    get_virtual_desktop_bounds, hooks_ready, is_foreground_hwnd, is_owned_popup_of_hwnd,
+    is_user_mouse_button_down, last_escape_press_ms, poll_ll_takeover_triggered,
+    read_uia_text_at_rect, set_takeover_watch_enabled, snapshot_uia_tree_fast,
+    snapshot_uia_tree_fast_budget, try_uia_background_invoke,
     verify_point_belongs_to_hwnd, PersistentNativeCapture,
 };
 
@@ -1655,6 +1835,15 @@ pub fn escape_press_count() -> u64 {
 }
 
 #[cfg(not(windows))]
+pub fn snapshot_uia_tree_fast_budget(
+    _hwnd: isize,
+    _max_nodes: usize,
+    _timeout_ms: u64,
+) -> Result<UiaSnapshotResult> {
+    Err(anyhow!("Windows UIA only"))
+}
+
+#[cfg(not(windows))]
 pub fn snapshot_uia_tree_fast(_hwnd: isize, _max_nodes: usize) -> Result<UiaSnapshotResult> {
     Ok(UiaSnapshotResult::default())
 }
@@ -1680,6 +1869,11 @@ pub fn dwm_window_bounds(_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
 }
 
 #[cfg(not(windows))]
+pub fn is_owned_popup_of_hwnd(_candidate: isize, _owner: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 pub fn verify_point_belongs_to_hwnd(_hwnd: isize, _x: i32, _y: i32) -> bool {
     false
 }
@@ -1687,6 +1881,10 @@ pub fn verify_point_belongs_to_hwnd(_hwnd: isize, _x: i32, _y: i32) -> bool {
 #[cfg(not(windows))]
 pub fn is_foreground_hwnd(_hwnd: isize) -> bool {
     false
+}
+
+pub(crate) fn bounds_within_tol(actual: [i32; 4], expected: [i32; 4], tol: i32) -> bool {
+    (0..4).all(|i| actual[i].saturating_sub(expected[i]).abs() <= tol)
 }
 
 #[cfg(not(windows))]

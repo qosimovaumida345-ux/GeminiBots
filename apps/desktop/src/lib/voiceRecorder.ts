@@ -824,9 +824,12 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   const source = audioCtx.createMediaStreamSource(stream);
   const analyser = audioCtx.createAnalyser();
   analyser.fftSize = 1024;
-  const processor = audioCtx.createScriptProcessor(2048, 1, 1);
   const silentSink = audioCtx.createGain();
   silentSink.gain.value = 0;
+
+  let processor: ScriptProcessorNode | null = null;
+  let workletNode: AudioWorkletNode | null = null;
+  let workletBlobUrl: string | null = null;
 
   let activeStartThreshold = options.silenceThreshold ?? 0.0065;
   let activeContinueThreshold = options.continueThreshold ?? activeStartThreshold * 0.52;
@@ -918,9 +921,8 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     }
   };
 
-  processor.onaudioprocess = (ev) => {
+  const handleAudioFrame = (input: Float32Array) => {
     if (!active || paused) return;
-    const input = ev.inputBuffer.getChannelData(0);
     let sumSq = 0;
     for (let i = 0; i < input.length; i += 1) {
       const s = input[i];
@@ -946,8 +948,9 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     }
 
     if (inSpeech && options.oneTurn && now - speechStartedAt >= 18_000) {
-      committed = true;
-      options.onError?.(new Error('Turn too long'));
+      // Commit long utterances cleanly instead of discarding user speech.
+      streamPcm.write(input);
+      flushUtterance(now);
       return;
     }
     if (discardUntilQuiet) {
@@ -955,17 +958,10 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
       else if (now-lastVoiceAt > 700) discardUntilQuiet = false;
       return;
     }
-    if (inSpeech && !options.oneTurn && now - speechStartedAt >= VAD_CONTINUOUS_MAX_MS) {
-      // Ordinary dictation accepts segments. DeepDive may act only on a complete turn.
-      if (!options.localOnly) {
-        streamPcm.write(input);
-        flushUtterance(now);
-        return;
-      }
-      resetUtteranceState();
-      discardUntilQuiet = true;
-      lastVoiceAt = now;
-      options.onDiscard?.();
+    if (inSpeech && !options.oneTurn && now - speechStartedAt >= (options.localOnly ? 15_000 : VAD_CONTINUOUS_MAX_MS)) {
+      // Commit at 15s (DeepDive) or VAD_CONTINUOUS_MAX_MS (dictation) instead of discarding.
+      streamPcm.write(input);
+      flushUtterance(now);
       return;
     }
 
@@ -987,8 +983,12 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         steadyNoiseSince = 0;
       } else {
         if (steadyNoiseSince === 0) steadyNoiseSince = now;
+        // Guard soft-voice noise-floor hike: only release when signal stays near floor,
+        // and never hike the floor aggressively during continuous soft speech.
         if (!options.oneTurn && now - steadyNoiseSince >= VAD_STEADY_NOISE_RELEASE_MS) {
-          noiseFloor = updateAdaptiveNoiseFloor(noiseFloor, rms, 0.25);
+          if (rms <= Math.max(noiseFloor * 1.35, startEffective * 0.92)) {
+            noiseFloor = updateAdaptiveNoiseFloor(noiseFloor, rms, 0.12);
+          }
           flushUtterance(lastStrongVoiceAt || now);
           return;
         }
@@ -1016,9 +1016,66 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   };
 
   source.connect(analyser);
-  analyser.connect(processor);
-  processor.connect(silentSink);
-  silentSink.connect(audioCtx.destination);
+  let usingWorklet = false;
+  if (
+    typeof audioCtx.audioWorklet?.addModule === 'function' &&
+    typeof AudioWorkletNode !== 'undefined' &&
+    typeof Blob !== 'undefined' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  ) {
+    try {
+      const workletCode = `class VadPcmProcessor extends AudioWorkletProcessor {
+        constructor() { super(); this._buf = new Float32Array(2048); this._off = 0; }
+        process(inputs) {
+          const ch = inputs && inputs[0] && inputs[0][0];
+          if (!ch || !ch.length) return true;
+          let idx = 0;
+          while (idx < ch.length) {
+            const take = Math.min(ch.length - idx, this._buf.length - this._off);
+            this._buf.set(ch.subarray(idx, idx + take), this._off);
+            this._off += take;
+            idx += take;
+            if (this._off >= this._buf.length) {
+              const out = new Float32Array(this._buf);
+              this.port.postMessage(out, [out.buffer]);
+              this._off = 0;
+            }
+          }
+          return true;
+        }
+      }
+      registerProcessor('gemini-vad-pcm', VadPcmProcessor);`;
+      workletBlobUrl = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
+      await audioCtx.audioWorklet.addModule(workletBlobUrl);
+      workletNode = new AudioWorkletNode(audioCtx, 'gemini-vad-pcm');
+      workletNode.port.onmessage = (ev) => {
+        if (ev.data instanceof Float32Array) {
+          handleAudioFrame(ev.data);
+        }
+      };
+      analyser.connect(workletNode);
+      workletNode.connect(silentSink);
+      silentSink.connect(audioCtx.destination);
+      usingWorklet = true;
+    } catch {
+      if (workletBlobUrl) {
+        try { URL.revokeObjectURL(workletBlobUrl); } catch {}
+        workletBlobUrl = null;
+      }
+      try { workletNode?.disconnect(); } catch {}
+      workletNode = null;
+    }
+  }
+  if (!usingWorklet) {
+    processor = audioCtx.createScriptProcessor(2048, 1, 1);
+    processor.onaudioprocess = (ev) => {
+      handleAudioFrame(ev.inputBuffer.getChannelData(0));
+    };
+    analyser.connect(processor);
+    processor.connect(silentSink);
+    silentSink.connect(audioCtx.destination);
+  }
 
   return {
     finish: () => {
@@ -1063,11 +1120,17 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         primaryTrack.onended = null;
       }
       try {
-        processor.disconnect();
+        workletNode?.port.close();
+        workletNode?.disconnect();
+        processor?.disconnect();
         analyser.disconnect();
         source.disconnect();
         silentSink.disconnect();
       } catch {}
+      if (workletBlobUrl) {
+        try { URL.revokeObjectURL(workletBlobUrl); } catch {}
+        workletBlobUrl = null;
+      }
       stream.getTracks().forEach((t) => t.stop());
       try {
         await audioCtx.close();

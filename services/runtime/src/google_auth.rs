@@ -794,7 +794,7 @@ pub fn read_global_setting(db: &Database, key: &str) -> Result<Option<String>> {
     .map_err(Into::into)
 }
 
-fn write_global_setting(db: &Database, key: &str, value: &str) -> Result<()> {
+pub fn write_global_setting(db: &Database, key: &str, value: &str) -> Result<()> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     conn.execute(
         "INSERT INTO settings(scope, key, value, updated_at) VALUES ('global', ?1, ?2, ?3)

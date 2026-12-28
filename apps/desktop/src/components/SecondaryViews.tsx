@@ -185,29 +185,43 @@ export const ExtensionsView: React.FC<{
     setLoading(true);
     setLoadError('');
     const q = workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : '';
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
-      const results = await Promise.allSettled([
+      const work = Promise.allSettled([
         client.req<{ skills: any[] }>(`/api/skills${q}`),
         client.req<{ servers: any[] }>('/api/mcp/servers'),
         client.req<{ plugins: any[] }>('/api/plugins'),
         client.getConnectorPresets(),
         client.listConnectors(),
       ]);
+      const timedOut = new Promise<null>((resolve) => {
+        timeoutId = setTimeout(() => resolve(null), 10_000);
+      });
+      const results = await Promise.race([work, timedOut]);
+      if (!results) {
+        setLoadError(t('ext.loadError'));
+        return;
+      }
       const [s, m, p, c, svc] = results;
       const errs: string[] = [];
       if (s.status === 'fulfilled') setSkills(s.value?.skills || []);
-      else errs.push(s.reason?.message || 'skills');
+      else errs.push(String(s.reason?.message || 'skills').trim());
       if (m.status === 'fulfilled') setMcpServers(m.value?.servers || []);
-      else errs.push(m.reason?.message || 'mcp');
+      else errs.push(String(m.reason?.message || 'mcp').trim());
       if (p.status === 'fulfilled') setPlugins(p.value?.plugins || []);
       if (c.status === 'fulfilled') setPresets(c.value?.presets || []);
       if (svc.status === 'fulfilled') setServiceConnectors(svc.value?.connectors || []);
+      const uniqueErrs = Array.from(new Set(errs.filter(Boolean)));
       if (s.status === 'rejected' && m.status === 'rejected') {
-        setLoadError(errs.join('; ') || t('ext.loadError'));
+        setLoadError(uniqueErrs.join('; ') || t('ext.loadError'));
+      } else if (uniqueErrs.length > 0 && s.status === 'rejected') {
+        setLoadError(uniqueErrs.join('; ') || t('ext.loadError'));
       }
     } catch (err: any) {
       setLoadError(err?.message || t('ext.loadError'));
+      setLoading(false);
     } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
       setLoading(false);
     }
   };

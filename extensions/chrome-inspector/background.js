@@ -1,12 +1,20 @@
 const POLL_INTERVAL_MS = 1200;
+const MAX_BACKOFF_MS = 15000;
 const KEEPALIVE_ALARM = 'gemini_bots_inspector_keepalive';
 
 let cachedConfig = null;
 let pollingActive = false;
+let consecutiveFailures = 0;
 
-async function loadBridgeConfig() {
+async function loadBridgeConfig(opts) {
+  const forceReload = Boolean(opts && opts.forceReload);
+  if (!forceReload && cachedConfig && cachedConfig.runtime_url) {
+    return cachedConfig;
+  }
   try {
-    const res = await fetch(chrome.runtime.getURL('bridge_config.json'));
+    const res = await fetch(chrome.runtime.getURL('bridge_config.json'), {
+      cache: 'no-store',
+    });
     if (res.ok) {
       const data = await res.json();
       if (data && data.runtime_url) {
@@ -137,56 +145,69 @@ async function inspectTabNow(cmd) {
   return results[0].result;
 }
 
-async function pollOnce() {
-  const cfg = await loadBridgeConfig();
-  const baseUrl = String(cfg.runtime_url || 'http://127.0.0.1:43111').replace(/\/+$/, '');
-  const token = String(cfg.extension_token || '');
-  const tab = await getActiveTab().catch(() => null);
+async function postJsonWithConfigRetry(path, body) {
+  let cfg = await loadBridgeConfig();
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const baseUrl = String(cfg.runtime_url || 'http://127.0.0.1:43111').replace(/\/+$/, '');
+    const token = String(cfg.extension_token || '');
+    try {
+      const res = await fetch(`${baseUrl}${path}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'X-Extension-Token': token } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+      if ((res.status === 401 || res.status === 403) && attempt === 0) {
+        cfg = await loadBridgeConfig({ forceReload: true });
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        cfg = await loadBridgeConfig({ forceReload: true });
+        continue;
+      }
+    }
+  }
+  throw lastErr || new Error('Bridge request failed');
+}
 
-  const pollRes = await fetch(`${baseUrl}/api/chrome-extension/poll`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { 'X-Extension-Token': token } : {}),
-    },
-    body: JSON.stringify({
-      active_url: tab?.url || null,
-      active_title: tab?.title || null,
-      extension_version: chrome.runtime.getManifest().version,
-    }),
+async function pollOnce() {
+  const tab = await getActiveTab().catch(() => null);
+  const pollRes = await postJsonWithConfigRetry('/api/chrome-extension/poll', {
+    active_url: tab?.url || null,
+    active_title: tab?.title || null,
+    extension_version: chrome.runtime.getManifest().version,
   });
 
-  if (!pollRes.ok) return;
+  if (!pollRes.ok) {
+    if (pollRes.status === 401 || pollRes.status === 403) {
+      await loadBridgeConfig({ forceReload: true });
+    }
+    consecutiveFailures = Math.min(consecutiveFailures + 1, 8);
+    return;
+  }
+  consecutiveFailures = 0;
   const payload = await pollRes.json();
   const cmd = payload && payload.command;
   if (!cmd || !cmd.request_id) return;
 
   try {
     const data = await inspectTabNow(cmd);
-    await fetch(`${baseUrl}/api/chrome-extension/result`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { 'X-Extension-Token': token } : {}),
-      },
-      body: JSON.stringify({
-        request_id: cmd.request_id,
-        ok: true,
-        data,
-      }),
+    await postJsonWithConfigRetry('/api/chrome-extension/result', {
+      request_id: cmd.request_id,
+      ok: true,
+      data,
     });
   } catch (err) {
-    await fetch(`${baseUrl}/api/chrome-extension/result`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { 'X-Extension-Token': token } : {}),
-      },
-      body: JSON.stringify({
-        request_id: cmd.request_id,
-        ok: false,
-        error: String(err && err.message ? err.message : err),
-      }),
+    await postJsonWithConfigRetry('/api/chrome-extension/result', {
+      request_id: cmd.request_id,
+      ok: false,
+      error: String(err && err.message ? err.message : err),
     });
   }
 }
@@ -197,8 +218,14 @@ async function startPollingLoop() {
   while (pollingActive) {
     try {
       await pollOnce();
-    } catch {}
-    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+    } catch {
+      consecutiveFailures = Math.min(consecutiveFailures + 1, 8);
+      await loadBridgeConfig({ forceReload: true });
+    }
+    const delay = consecutiveFailures === 0
+      ? POLL_INTERVAL_MS
+      : Math.min(MAX_BACKOFF_MS, POLL_INTERVAL_MS * Math.pow(1.5, consecutiveFailures));
+    await new Promise((r) => setTimeout(r, delay));
   }
 }
 

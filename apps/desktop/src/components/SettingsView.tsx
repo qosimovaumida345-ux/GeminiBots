@@ -14,6 +14,7 @@ import {
   KeyRound,
   Lock,
   MessageSquare,
+  Monitor,
   Moon,
   Plus,
   Puzzle,
@@ -23,6 +24,7 @@ import {
   Search,
   Server,
   ShieldCheck,
+  Sun,
   Terminal,
   Trash2,
   UserCheck,
@@ -55,6 +57,19 @@ import { scanContentForRisks, type SafetyRiskItem } from '../lib/safetyGuard';
 import type { GoogleAuthStatus } from './GoogleAuthModal';
 import { StudioSelect } from './StudioSelect';
 import { SUPPORTED_LOCALES, useI18n, type StudioLocale } from '../lib/i18n';
+import { persistTheme, readStoredTheme, type StudioThemePref } from '../lib/theme';
+
+type SettingsCategoryId =
+  | 'all'
+  | 'account'
+  | 'security'
+  | 'providers'
+  | 'browser'
+  | 'memory'
+  | 'appearance'
+  | 'voice'
+  | 'pet'
+  | 'updates';
 
 const FALLBACK_PLANS: CloudPlanTier[] = [
   {
@@ -136,6 +151,8 @@ interface Props {
   fontMode: 'sans' | 'serif' | 'mono';
   fontSize: string;
   reducedMotion: boolean;
+  themePref?: StudioThemePref;
+  onChangeTheme?: (pref: StudioThemePref) => void;
   winter?: boolean;
   onWinter?: (enabled: boolean) => void;
   googleAuthStatus: GoogleAuthStatus | null;
@@ -166,7 +183,11 @@ export const SettingsView: React.FC<Props> = ({
   workspaceSystemPrompt,
   fontMode,
   fontSize,
-  reducedMotion, winter, onWinter,
+  reducedMotion,
+  themePref: controlledThemePref,
+  onChangeTheme,
+  winter,
+  onWinter,
   googleAuthStatus,
   cloudAccount,
   initialAdminTab,
@@ -190,6 +211,15 @@ export const SettingsView: React.FC<Props> = ({
   const { locale, setLocale, t } = useI18n();
   const [restartPromptLocale, setRestartPromptLocale] = useState<StudioLocale | null>(null);
   const [restartingApp, setRestartingApp] = useState(false);
+  const [settingsSearch, setSettingsSearch] = useState('');
+  const [activeCategory, setActiveCategory] = useState<SettingsCategoryId>('all');
+  const [localThemePref, setLocalThemePref] = useState<StudioThemePref>(() => readStoredTheme());
+  const effectiveThemePref = controlledThemePref ?? localThemePref;
+  const handleSelectTheme = (next: StudioThemePref) => {
+    setLocalThemePref(next);
+    persistTheme(next);
+    onChangeTheme?.(next);
+  };
   const [scopeTab, setScopeTab] = useState<'global' | 'workspace'>('global');
   const [globalText, setGlobalText] = useState(globalSystemPrompt);
   const [wsText, setWsText] = useState(workspaceSystemPrompt);
@@ -680,13 +710,75 @@ export const SettingsView: React.FC<Props> = ({
         : 0;
   const clampedDeepDivePercent = Math.min(100, Math.max(0, deepdivePercentUsed));
 
+  const isSectionVisible = (cat: SettingsCategoryId, keywords: string) => {
+    const q = settingsSearch.trim().toLowerCase();
+    if (q) return keywords.toLowerCase().includes(q);
+    return activeCategory === 'all' || activeCategory === cat;
+  };
+
+  const settingsCategories: Array<{
+    id: SettingsCategoryId;
+    label: string;
+    keywords: string;
+    adminOnly?: boolean;
+  }> = [
+    { id: 'all', label: 'All Settings', keywords: 'all overview' },
+    { id: 'account', label: 'Account', keywords: 'account quota plan upgrade redeem tier billing' },
+    { id: 'security', label: 'Security & Permissions', keywords: 'security diagnostics export privacy' },
+    { id: 'providers', label: 'Providers & Routing', keywords: 'admin providers routing users codes traces', adminOnly: true },
+    { id: 'browser', label: 'Browser Integration', keywords: 'browser chrome inspector extension profile permissions' },
+    { id: 'memory', label: 'Memory & System Prompt', keywords: 'memory brain rules system prompt global workspace' },
+    { id: 'appearance', label: 'Appearance & Language', keywords: 'appearance theme light dark system language font motion' },
+    { id: 'voice', label: 'Voice', keywords: 'voice stt tts microphone speaker deepdive' },
+    { id: 'pet', label: 'Desktop Pet', keywords: 'desktop pet companion character restart' },
+    { id: 'updates', label: 'Updates & Diagnostics', keywords: 'updates version diagnostics check install' },
+  ];
+
+  const installedVersionLabel =
+    updateInfo?.latest_version || updateInfo?.current_version || APP_VERSION;
+
   return (
     <div className="view-scroll">
-      <div className="view-container">
+      <div className="view-container settings-opal-shell">
         <h2 style={{ margin: 0 }}>{t('settings.pageHeading')}</h2>
+        <div className="settings-opal-layout">
+          <aside className="settings-opal-nav" aria-label="Settings categories">
+            <label className="settings-search-box">
+              <Search size={13} aria-hidden="true" />
+              <input
+                type="text"
+                className="studio-input compact"
+                data-testid="settings-search-input"
+                placeholder="Search settings..."
+                aria-label="Search settings"
+                value={settingsSearch}
+                onChange={(e) => setSettingsSearch(e.target.value)}
+              />
+            </label>
+            <nav className="settings-nav-list">
+              {settingsCategories
+                .filter((cat) => !cat.adminOnly || cloudAccount?.is_admin === true)
+                .map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    data-testid={`settings-cat-${cat.id}`}
+                    className={`settings-nav-item ${activeCategory === cat.id && !settingsSearch.trim() ? 'active' : ''}`}
+                    onClick={() => {
+                      setSettingsSearch('');
+                      setActiveCategory(cat.id);
+                    }}
+                  >
+                    <span>{cat.label}</span>
+                    {cat.adminOnly && <span className="admin-subtle-pill">Admin</span>}
+                  </button>
+                ))}
+            </nav>
+          </aside>
+          <div className="settings-opal-content">
 
         {/* Account & Quota Card */}
-        <div className="panel-card" data-testid="settings-quota-card" style={{ display: 'grid', gap: 12 }}>
+        <div className="panel-card" data-testid="settings-quota-card" style={{ display: isSectionVisible('account', 'account daily quota plan tokens images deepdive') ? 'grid' : 'none', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <UserCheck size={16} color="var(--text-muted)" />
@@ -894,7 +986,7 @@ export const SettingsView: React.FC<Props> = ({
         </div>
 
         {/* Upgrade Plan Card */}
-        <div className="panel-card" data-testid="settings-upgrade-plans-card" style={{ display: 'grid', gap: 14 }}>
+        <div className="panel-card" data-testid="settings-upgrade-plans-card" style={{ display: isSectionVisible('account', 'upgrade plan tiers basic pro max ultra uzs redeem code billing') ? 'grid' : 'none', gap: 14 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Crown size={16} color="var(--accent-blue)" />
@@ -983,11 +1075,12 @@ export const SettingsView: React.FC<Props> = ({
 
         {/* Admin Console (visible ONLY for is_admin === true) */}
         {cloudAccount?.is_admin === true && (
-          <div ref={adminCardRef} className="panel-card" data-testid="admin-plan-manager-card" style={{ display: 'grid', gap: 16 }}>
+          <div ref={adminCardRef} className="panel-card" data-testid="admin-plan-manager-card" style={{ display: isSectionVisible('providers', 'admin plan manager providers live routing users chats codes trace explorer') ? 'grid' : 'none', gap: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Crown size={16} color="var(--warn)" />
+                <Crown size={16} color="var(--accent-blue)" />
                 <strong>Admin Plan Manager &amp; Audit Console</strong>
+                <span className="admin-subtle-pill">Admin</span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <div className="admin-console-tabs" data-testid="admin-console-tabs" role="tablist">
@@ -1569,7 +1662,7 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         )}
 
-        <div className="panel-card" data-testid="settings-memory-brain-card" style={{ display: 'grid', gap: 12 }}>
+        <div className="panel-card" data-testid="settings-memory-brain-card" style={{ display: isSectionVisible('memory', 'memory brain rules global workspace') ? 'grid' : 'none', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Brain size={16} color="var(--accent-blue)" />
@@ -1705,7 +1798,7 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="panel-card" data-testid="settings-browser-permissions-card" style={{ display: 'grid', gap: 10 }}>
+        <div className="panel-card" data-testid="settings-browser-permissions-card" style={{ display: isSectionVisible('browser', 'browser chrome profile permissions allow ask deny detect clone') ? 'grid' : 'none', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Globe size={16} color="var(--accent-blue)" />
@@ -1815,61 +1908,87 @@ export const SettingsView: React.FC<Props> = ({
                   )}
                 </div>
                 {matrixActors.length > 0 && (
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    {matrixActors.map((b) => {
-                      const eff: BotBrowserPermissionValue =
-                        permsLookupMap.get(`${b.id}\0${prof.id}`) || (prof.is_detected ? 'ask' : 'allow');
-                      return (
-                        <div
-                          key={b.id}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 5,
-                            padding: '3px 6px',
-                            borderRadius: 8,
-                            background: 'var(--surface)',
-                            border: '1px solid var(--border)',
-                            fontSize: 11.5,
-                          }}
-                        >
-                          <span>{b.name}:</span>
-                          <div className="tab-bar" role="group" aria-label={`${b.name} access to ${prof.name}`}>
-                            {(['allow', 'ask', 'deny'] as BotBrowserPermissionValue[]).map((pval) => (
-                              <button
-                                key={pval}
-                                type="button"
-                                className={`tab-btn ${eff === pval ? 'active' : ''}`}
-                                data-testid={`settings-perm-${b.id}-${prof.id}-${pval}`}
-                                disabled={chromePermBusy}
-                                onClick={async () => {
-                                  setChromePermBusy(true);
-                                  setChromePermNotice('');
-                                  try {
-                                    await client.setBotBrowserPermission(b.id, {
-                                      profile_id: prof.id,
-                                      permission: pval,
-                                      granted_by: 'settings_matrix',
-                                    });
-                                    await loadChromePermissions();
-                                  } catch (err: any) {
-                                    setChromePermNotice(`Error: ${err?.message || 'Failed to update permission'}`);
-                                  } finally {
-                                    setChromePermBusy(false);
-                                  }
-                                }}
-                              >
-                                {pval === 'allow'
-                                  ? t('settings.permAllow')
-                                  : pval === 'ask'
-                                    ? t('settings.permAsk')
-                                    : t('settings.permDeny')}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      );
-                    })}
+                  <div className="browser-perm-table-wrap">
+                    <table className="analytics-table browser-perm-table" data-testid={`settings-perm-table-${prof.id}`}>
+                      <thead>
+                        <tr>
+                          <th>Bot</th>
+                          <th>Desired</th>
+                          <th>Effective</th>
+                          <th>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {matrixActors.map((b) => {
+                          const rec = allPerms.find((p) => p.bot_id === b.id && p.profile_id === prof.id);
+                          const desiredVal: BotBrowserPermissionValue =
+                            ((rec?.desired || rec?.permission) as BotBrowserPermissionValue) ||
+                            (prof.is_detected ? 'ask' : 'allow');
+                          const effectiveVal: BotBrowserPermissionValue =
+                            ((rec?.effective || permsLookupMap.get(`${b.id}\0${prof.id}`)) as BotBrowserPermissionValue) ||
+                            (prof.is_detected ? 'ask' : 'allow');
+                          const statusVal =
+                            rec?.status ||
+                            (effectiveVal === 'deny'
+                              ? 'denied'
+                              : effectiveVal === 'ask'
+                                ? 'pending'
+                                : 'active');
+                          const statusTone =
+                            statusVal === 'active'
+                              ? 'ok'
+                              : statusVal === 'denied'
+                                ? 'danger'
+                                : '';
+                          return (
+                            <tr key={b.id}>
+                              <td>{b.name}</td>
+                              <td>
+                                <div className="tab-bar" role="group" aria-label={`${b.name} access to ${prof.name}`}>
+                                  {(['allow', 'ask', 'deny'] as BotBrowserPermissionValue[]).map((pval) => (
+                                    <button
+                                      key={pval}
+                                      type="button"
+                                      className={`tab-btn ${desiredVal === pval ? 'active' : ''}`}
+                                      data-testid={`settings-perm-${b.id}-${prof.id}-${pval}`}
+                                      disabled={chromePermBusy}
+                                      onClick={async () => {
+                                        setChromePermBusy(true);
+                                        setChromePermNotice('');
+                                        try {
+                                          await client.setBotBrowserPermission(b.id, {
+                                            profile_id: prof.id,
+                                            permission: pval,
+                                            granted_by: 'settings_matrix',
+                                          });
+                                          await loadChromePermissions();
+                                        } catch (err: any) {
+                                          setChromePermNotice(`Error: ${err?.message || 'Failed to update permission'}`);
+                                        } finally {
+                                          setChromePermBusy(false);
+                                        }
+                                      }}
+                                    >
+                                      {pval === 'allow'
+                                        ? t('settings.permAllow')
+                                        : pval === 'ask'
+                                          ? t('settings.permAsk')
+                                          : t('settings.permDeny')}
+                                    </button>
+                                  ))}
+                                </div>
+                              </td>
+                              <td style={{ textTransform: 'capitalize' }}>{effectiveVal}</td>
+                              <td>
+                                <span className={`badge ${statusTone}`} style={{ textTransform: 'capitalize' }}>
+                                  {statusVal}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
                   </div>
                 )}
               </div>
@@ -1903,26 +2022,24 @@ export const SettingsView: React.FC<Props> = ({
           })()}
         </div>
 
-        <div className="panel-card" data-testid="settings-chrome-extension-card" style={{ display: 'grid', gap: 10 }}>
+        <div className="panel-card" data-testid="settings-chrome-extension-card" style={{ display: isSectionVisible('browser', 'chrome inspector extension remote debugging connected ready disconnected') ? 'grid' : 'none', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <Puzzle size={16} color="var(--text-muted)" />
               <strong>{t('settings.chromeExtTitle')}</strong>
               <span
                 className={`badge ${
-                  chromeExtStatus?.effective_connected || chromeExtStatus?.bridge?.connected
+                  chromeExtStatus?.effective_connected || chromeExtStatus?.bridge?.connected || chromeExtStatus?.remote_debugging?.connected
                     ? 'ok'
                     : ''
                 }`}
                 data-testid="chrome-ext-connection-badge"
               >
-                {chromeExtStatus?.bridge?.connected
-                  ? t('settings.chromeExtConnected')
-                  : chromeExtStatus?.remote_debugging?.connected
-                    ? `Remote Debugging Active (:${chromeExtStatus.remote_debugging.port ?? ''})`
-                    : chromeExtStatus?.remote_debugging?.available
-                      ? `Remote Debugging Ready (:${chromeExtStatus.remote_debugging.port ?? ''})`
-                      : t('settings.chromeExtWaiting')}
+                {chromeExtStatus?.bridge?.connected || chromeExtStatus?.remote_debugging?.connected
+                  ? 'Connected'
+                  : chromeExtStatus?.remote_debugging?.available
+                    ? 'Ready'
+                    : 'Disconnected'}
               </span>
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -2100,13 +2217,13 @@ export const SettingsView: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="panel-card" data-testid="settings-updates-card" style={{ display: 'grid', gap: 10 }}>
+        <div className="panel-card" data-testid="settings-updates-card" style={{ display: isSectionVisible('updates', 'updates version check install diagnostics') ? 'grid' : 'none', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Download size={16} color="var(--accent-blue)" />
               <strong>{t('settings.updatesTitle')}</strong>
               <span className="badge blue num-tabular" data-testid="settings-version-badge">
-                v{updateInfo?.current_version || APP_VERSION}
+                v{installedVersionLabel}
               </span>
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -2155,14 +2272,14 @@ export const SettingsView: React.FC<Props> = ({
                 })()}
               </span>
             ) : updateCheckDone ? (
-              <span>You are on the latest version (v{APP_VERSION}).</span>
+              <span>You are on the latest version (v{installedVersionLabel}).</span>
             ) : (
               <span>Automatic background update checks run cleanly on launch.</span>
             )}
           </div>
         </div>
 
-        <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
+        <div className="panel-card" style={{ display: isSectionVisible('memory', 'system prompt global workspace instructions') ? 'grid' : 'none', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
             <strong>{t('settings.systemPromptTitle')}</strong>
             <div style={{ display: 'flex', gap: 6 }}>
@@ -2207,7 +2324,7 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="panel-card" data-testid="settings-language-card" style={{ display: 'grid', gap: 10 }}>
+        <div className="panel-card" data-testid="settings-language-card" style={{ display: isSectionVisible('appearance', 'language english uzbek russian locale') ? 'grid' : 'none', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Globe size={16} color="var(--text-muted)" />
@@ -2248,12 +2365,37 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
+        <div className="panel-card" style={{ display: isSectionVisible('appearance', 'appearance theme light dark system font size reduced motion festive winter') ? 'grid' : 'none', gap: 10 }}>
           <strong>{t('settings.appearanceTitle')}</strong>
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
-            <span className="badge" data-testid="permanent-dark-badge">
-              <Moon size={12} /> Obsidian Dark (Always On)
-            </span>
+            <div
+              className="tab-bar theme-segmented-control"
+              role="radiogroup"
+              aria-label="Theme"
+              data-testid="settings-theme-switcher"
+            >
+              {(
+                [
+                  { id: 'light', label: 'Light', icon: <Sun size={12} /> },
+                  { id: 'dark', label: 'Dark', icon: <Moon size={12} /> },
+                  { id: 'system', label: 'System', icon: <Monitor size={12} /> },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={effectiveThemePref === opt.id}
+                  data-testid={`settings-theme-${opt.id}`}
+                  className={`tab-btn ${effectiveThemePref === opt.id ? 'active' : ''}`}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  onClick={() => handleSelectTheme(opt.id)}
+                >
+                  {opt.icon}
+                  <span>{opt.label}</span>
+                </button>
+              ))}
+            </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <span>Font Family:</span>
@@ -2301,7 +2443,7 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
+        <div className="panel-card" style={{ display: isSectionVisible('security', 'security diagnostics export dpapi redacted') ? 'grid' : 'none', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ShieldCheck size={16} color="var(--text-muted)" />
             <strong>{t('settings.securityExportTitle')}</strong>
@@ -2319,7 +2461,7 @@ export const SettingsView: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="panel-card" style={{ display: 'grid', gap: 12 }}>
+        <div className="panel-card" style={{ display: isSectionVisible('voice', 'voice mode speech stt tts speaker') ? 'grid' : 'none', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Volume2 size={16} color="var(--text-muted)" />
@@ -2377,7 +2519,7 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
+        <div className="panel-card" style={{ display: isSectionVisible('pet', 'desktop pet companion character studio restart app') ? 'grid' : 'none', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Bot size={16} color="var(--text-muted)" />
@@ -2407,6 +2549,8 @@ export const SettingsView: React.FC<Props> = ({
             >
               <RotateCw size={14} /> {t('settings.restartApp')}
             </button>
+          </div>
+        </div>
           </div>
         </div>
       </div>

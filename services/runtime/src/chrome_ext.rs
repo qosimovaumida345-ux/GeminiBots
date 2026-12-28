@@ -1,3 +1,5 @@
+use crate::db::Database;
+use crate::security::DpapiSecretStore;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -46,9 +48,12 @@ impl Default for ChromeExtensionBridge {
 
 impl ChromeExtensionBridge {
     pub fn new() -> Self {
-        let token = format!("ext_{}", uuid::Uuid::new_v4().simple());
+        Self::with_token(format!("ext_{}", uuid::Uuid::new_v4().simple()))
+    }
+
+    pub fn with_token(extension_token: String) -> Self {
         Self {
-            extension_token: token,
+            extension_token,
             queue: Mutex::new(VecDeque::new()),
             waiters: Mutex::new(HashMap::new()),
             heartbeat: Mutex::new((
@@ -62,6 +67,29 @@ impl ChromeExtensionBridge {
                 },
             )),
         }
+    }
+
+    /// Loads the DPAPI-protected extension bridge token from SQLite `settings`,
+    /// or creates and persists a new stable token on first run (or if corrupted).
+    pub fn load_or_create_persisted_token(db: &Database) -> String {
+        const KEY: &str = "chrome_extension_token";
+        if let Ok(Some(raw)) = crate::google_auth::read_global_setting(db, KEY) {
+            if let Ok(plain) = DpapiSecretStore::unprotect(raw.trim()) {
+                let clean = plain.trim().to_string();
+                if !clean.is_empty() && clean.starts_with("ext_") {
+                    return clean;
+                }
+            }
+        }
+        let fresh = format!("ext_{}", uuid::Uuid::new_v4().simple());
+        if let Ok(enc) = DpapiSecretStore::protect(&fresh) {
+            let _ = crate::google_auth::write_global_setting(db, KEY, &enc);
+        }
+        fresh
+    }
+
+    pub fn from_db(db: &Database) -> Self {
+        Self::with_token(Self::load_or_create_persisted_token(db))
     }
 
     pub fn verify_token(&self, token: Option<&str>) -> bool {
@@ -249,5 +277,24 @@ mod tests {
         let res = req_fut.await.unwrap().unwrap();
         assert_eq!(res["title"], "Example");
         assert_eq!(res["matched_count"], 1);
+    }
+
+    #[test]
+    fn persists_dpapi_extension_token_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("studio.db");
+        let db1 = Database::open_with_migrations(&db_path).unwrap();
+        let tok1 = ChromeExtensionBridge::from_db(&db1).extension_token;
+        assert!(tok1.starts_with("ext_"));
+        // Verify token stored encrypted (not plaintext) in settings
+        let raw_stored = crate::google_auth::read_global_setting(&db1, "chrome_extension_token")
+            .unwrap()
+            .expect("persisted setting");
+        assert_ne!(raw_stored, tok1);
+        drop(db1);
+
+        let db2 = Database::open_with_migrations(&db_path).unwrap();
+        let tok2 = ChromeExtensionBridge::from_db(&db2).extension_token;
+        assert_eq!(tok1, tok2);
     }
 }

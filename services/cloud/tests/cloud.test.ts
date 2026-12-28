@@ -132,7 +132,7 @@ describe('Cloud API: Auth, Tenant Isolation, Stripe Billing & Durable Scheduler'
   it('distinguishes /healthz and /readyz and enforces entitled models', async () => {
     const h = await app.inject({ method: 'GET', url: '/healthz' });
     expect(h.statusCode).toBe(200);
-    expect(h.json().version).toBe('1.6.3');
+    expect(h.json().version).toBe('1.7.0');
     const r = await app.inject({ method: 'GET', url: '/readyz' });
     expect(r.statusCode).toBe(200);
 
@@ -1433,10 +1433,10 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         expect(accRes.json().plan_code).toBe('basic');
       }
 
-      // Runtime voice.rs sends { audio_base64, format, hint_lang: null }
+      // Runtime voice.rs sends { audio_base64, format, hint_lang: null } (wav/mp3 for input_audio fallback)
       const sttReqPayload = {
         audio_base64: 'UklGRg==',
-        format: 'webm',
+        format: 'wav',
         hint_lang: null,
       };
       const sttRes = await app.inject({
@@ -1448,7 +1448,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(sttRes.statusCode).toBe(200);
       expect(sttRes.json().text).toBe('Runtime voice ok');
       expect(sttRes.json().model_used).toBe('gemini-4-voice-stt');
-      expect(lastSttPayload.messages[0].content[1].input_audio.format).toBe('webm');
+      expect(lastSttPayload.messages[0].content[1].input_audio.format).toBe('wav');
 
       // TTS rejects empty bytes or JSON error payload with 502 without charging extra tokens
       ttsMode = 'empty';
@@ -2345,13 +2345,13 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(models.some((m) => m.toLowerCase().includes('gpt-oss'))).toBe(false);
     }
 
-    // Verify null sampling params are stripped and bounded safely at the creative 0.92 sweet spot
+    // Verify null sampling params are stripped and bounded safely at the deterministic 0.4 default
     const safeFromNull = buildNimUpstreamPayload(
       { model: 'gemini-4-kripton', messages: [], temperature: null, top_p: null },
       'z-ai/glm-5.3-flash',
       'high',
     );
-    expect(safeFromNull.temperature).toBe(0.92);
+    expect(safeFromNull.temperature).toBe(0.4);
     expect(safeFromNull.top_p).toBe(0.95);
     expect(safeFromNull.max_tokens).toBe(16_384);
 

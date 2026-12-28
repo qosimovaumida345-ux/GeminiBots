@@ -16,6 +16,52 @@ pub struct DeepDiveMemoryTurn {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RequestTraceInput {
+    pub trace_id: String,
+    pub component: String,
+    pub requested_model: Option<String>,
+    pub effective_model_id: Option<String>,
+    pub resolved_provider: Option<String>,
+    pub resolved_model: Option<String>,
+    pub context_build_ms: u64,
+    pub ipc_ms: u64,
+    pub routing_ms: u64,
+    pub provider_ttft_ms: u64,
+    pub total_ms: u64,
+    pub failover_count: u32,
+    pub retry_count: u32,
+    pub prompt_chars: u64,
+    pub active_tool_count: u64,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub spans_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestTraceRow {
+    pub id: String,
+    pub trace_id: String,
+    pub component: String,
+    pub requested_model: Option<String>,
+    pub effective_model_id: Option<String>,
+    pub resolved_provider: Option<String>,
+    pub resolved_model: Option<String>,
+    pub context_build_ms: u64,
+    pub ipc_ms: u64,
+    pub routing_ms: u64,
+    pub provider_ttft_ms: u64,
+    pub total_ms: u64,
+    pub failover_count: u32,
+    pub retry_count: u32,
+    pub prompt_chars: u64,
+    pub active_tool_count: u64,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub spans: serde_json::Value,
+    pub created_at: String,
+}
+
 #[derive(Clone)]
 pub struct Database {
     pub path: PathBuf,
@@ -685,6 +731,32 @@ CREATE TABLE IF NOT EXISTS deepdive_memory (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_deepdive_memory_created ON deepdive_memory(created_at DESC, turn_index DESC);
+
+CREATE TABLE IF NOT EXISTS request_traces (
+    id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    component TEXT NOT NULL,
+    requested_model TEXT,
+    effective_model_id TEXT,
+    resolved_provider TEXT,
+    resolved_model TEXT,
+    context_build_ms INTEGER NOT NULL DEFAULT 0,
+    ipc_ms INTEGER NOT NULL DEFAULT 0,
+    routing_ms INTEGER NOT NULL DEFAULT 0,
+    provider_ttft_ms INTEGER NOT NULL DEFAULT 0,
+    total_ms INTEGER NOT NULL DEFAULT 0,
+    failover_count INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    prompt_chars INTEGER NOT NULL DEFAULT 0,
+    active_tool_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    spans_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_request_traces_created_at ON request_traces(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_request_traces_trace_id ON request_traces(trace_id);
+CREATE INDEX IF NOT EXISTS idx_request_traces_component ON request_traces(component, created_at DESC);
 "#;
 
 impl Database {
@@ -943,6 +1015,44 @@ impl Database {
                 "ALTER TABLE cloud_run_links ADD COLUMN permission_profile TEXT NOT NULL DEFAULT 'ask_before_write';",
             );
         }
+        // Idempotent v1.7.0 run_metrics, runs, and BYOK provider kind upgrades
+        let rm_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(run_metrics)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        for (col, def) in [
+            ("effective_model_id", "TEXT"),
+            ("resolved_provider", "TEXT"),
+            ("resolved_model", "TEXT"),
+            ("context_build_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("routing_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("failover_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("prompt_chars", "INTEGER NOT NULL DEFAULT 0"),
+            ("active_tool_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("error_code", "TEXT"),
+            ("trace_id", "TEXT"),
+        ] {
+            if !rm_cols.is_empty() && !rm_cols.iter().any(|c| c == col) {
+                let sql = format!("ALTER TABLE run_metrics ADD COLUMN {col} {def}");
+                let _ = conn.execute_batch(&sql);
+            }
+        }
+        let run_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(runs)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        if !run_cols.is_empty() && !run_cols.iter().any(|c| c == "idempotency_key") {
+            let _ = conn.execute_batch("ALTER TABLE runs ADD COLUMN idempotency_key TEXT;");
+        }
+        let _ = conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency_key ON runs(idempotency_key) WHERE idempotency_key IS NOT NULL;
+             UPDATE providers SET kind = 'openai' WHERE (id = 'openai' OR LOWER(base_url) LIKE '%api.openai.com%') AND kind = 'openai_compat';
+             UPDATE providers SET kind = 'groq' WHERE (id = 'groq' OR LOWER(base_url) LIKE '%api.groq.com%') AND kind = 'openai_compat';
+             UPDATE providers SET kind = 'cloudflare_workers_ai' WHERE (id = 'cloudflare_ai' OR LOWER(base_url) LIKE '%api.cloudflare.com%') AND kind = 'openai_compat';",
+        );
 
         let current: i64 = conn
             .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
@@ -1004,7 +1114,7 @@ impl Database {
             (
                 "openai",
                 "OpenAI",
-                "openai_compat",
+                "openai",
                 "https://api.openai.com/v1",
                 "Key required",
                 1,
@@ -1040,7 +1150,7 @@ impl Database {
             (
                 "groq",
                 "Groq",
-                "openai_compat",
+                "groq",
                 "https://api.groq.com/openai/v1",
                 "Configurable endpoint",
                 1,
@@ -1489,6 +1599,116 @@ impl Database {
         )?;
         Ok(())
     }
+
+    pub fn record_request_trace(&self, input: &RequestTraceInput) -> Result<String> {
+        let id = format!("tr_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+        let now = Utc::now().to_rfc3339();
+        let spans_json = if input.spans_json.trim().is_empty() {
+            "[]"
+        } else {
+            input.spans_json.as_str()
+        };
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        conn.execute(
+            "INSERT INTO request_traces(
+                id, trace_id, component, requested_model, effective_model_id,
+                resolved_provider, resolved_model, context_build_ms, ipc_ms, routing_ms,
+                provider_ttft_ms, total_ms, failover_count, retry_count,
+                prompt_chars, active_tool_count, status, error_code, spans_json, created_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+            params![
+                id,
+                input.trace_id,
+                input.component,
+                input.requested_model,
+                input.effective_model_id,
+                input.resolved_provider,
+                input.resolved_model,
+                input.context_build_ms as i64,
+                input.ipc_ms as i64,
+                input.routing_ms as i64,
+                input.provider_ttft_ms as i64,
+                input.total_ms as i64,
+                input.failover_count as i64,
+                input.retry_count as i64,
+                input.prompt_chars as i64,
+                input.active_tool_count as i64,
+                input.status,
+                input.error_code,
+                spans_json,
+                now
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn query_request_traces(
+        &self,
+        trace_id: Option<&str>,
+        stage: Option<&str>,
+        min_ms: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<RequestTraceRow>> {
+        let clamped_limit = limit.clamp(1, 500) as i64;
+        let tid_filter = trace_id.map(str::trim).filter(|s| !s.is_empty());
+        let stage_filter = stage.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, trace_id, component, requested_model, effective_model_id,
+                    resolved_provider, resolved_model, context_build_ms, ipc_ms, routing_ms,
+                    provider_ttft_ms, total_ms, failover_count, retry_count,
+                    prompt_chars, active_tool_count, status, error_code, spans_json, created_at
+             FROM request_traces
+             WHERE (?1 IS NULL OR trace_id = ?1)
+               AND (?2 IS NULL OR LOWER(component) = LOWER(?2) OR LOWER(spans_json) LIKE '%' || LOWER(?2) || '%')
+               AND (?3 IS NULL OR total_ms >= ?3 OR provider_ttft_ms >= ?3)
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?4",
+        )?;
+        let min_i64 = min_ms.map(|v| v as i64);
+        let rows = stmt.query_map(params![tid_filter, stage_filter, min_i64, clamped_limit], |r| {
+            let spans_raw: String = r.get(18)?;
+            let spans = serde_json::from_str::<serde_json::Value>(&spans_raw)
+                .unwrap_or_else(|_| serde_json::json!([]));
+            Ok(RequestTraceRow {
+                id: r.get(0)?,
+                trace_id: r.get(1)?,
+                component: r.get(2)?,
+                requested_model: r.get(3)?,
+                effective_model_id: r.get(4)?,
+                resolved_provider: r.get(5)?,
+                resolved_model: r.get(6)?,
+                context_build_ms: r.get::<_, i64>(7).unwrap_or(0).max(0) as u64,
+                ipc_ms: r.get::<_, i64>(8).unwrap_or(0).max(0) as u64,
+                routing_ms: r.get::<_, i64>(9).unwrap_or(0).max(0) as u64,
+                provider_ttft_ms: r.get::<_, i64>(10).unwrap_or(0).max(0) as u64,
+                total_ms: r.get::<_, i64>(11).unwrap_or(0).max(0) as u64,
+                failover_count: r.get::<_, i64>(12).unwrap_or(0).max(0) as u32,
+                retry_count: r.get::<_, i64>(13).unwrap_or(0).max(0) as u32,
+                prompt_chars: r.get::<_, i64>(14).unwrap_or(0).max(0) as u64,
+                active_tool_count: r.get::<_, i64>(15).unwrap_or(0).max(0) as u64,
+                status: r.get(16)?,
+                error_code: r.get(17)?,
+                spans,
+                created_at: r.get(19)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+}
+
+pub fn record_request_trace(db: &Database, input: &RequestTraceInput) -> Result<String> {
+    db.record_request_trace(input)
+}
+
+pub fn query_request_traces(
+    db: &Database,
+    trace_id: Option<&str>,
+    stage: Option<&str>,
+    min_ms: Option<u64>,
+    limit: usize,
+) -> Result<Vec<RequestTraceRow>> {
+    db.query_request_traces(trace_id, stage, min_ms, limit)
 }
 
 #[cfg(test)]
@@ -1891,5 +2111,59 @@ mod tests {
 
         reopened.set_deepdive_capture_visible(true).unwrap();
         assert!(reopened.get_deepdive_capture_visible().unwrap());
+    }
+
+    #[test]
+    fn request_traces_and_provider_kind_normalization_work() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+
+        let openai_kind: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT kind FROM providers WHERE id = 'openai'", [], |r| r.get(0))
+            .unwrap();
+        let groq_kind: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT kind FROM providers WHERE id = 'groq'", [], |r| r.get(0))
+            .unwrap();
+        let cf_kind: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT kind FROM providers WHERE id = 'cloudflare_ai'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(openai_kind, "openai");
+        assert_eq!(groq_kind, "groq");
+        assert_eq!(cf_kind, "cloudflare_workers_ai");
+
+        record_request_trace(
+            &db,
+            &RequestTraceInput {
+                trace_id: "run_trace_1".into(),
+                component: "chat".into(),
+                requested_model: Some("gemini-4-neon".into()),
+                effective_model_id: Some("gemini-4-neon".into()),
+                resolved_provider: Some("gemini_cloud".into()),
+                resolved_model: Some("gemini-4-neon".into()),
+                context_build_ms: 12,
+                provider_ttft_ms: 340,
+                total_ms: 820,
+                status: "completed".into(),
+                spans_json: serde_json::json!([{ "stage": "context_build", "ms": 12 }]).to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let rows = query_request_traces(&db, Some("run_trace_1"), None, Some(500), 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].resolved_provider.as_deref(), Some("gemini_cloud"));
+        assert_eq!(rows[0].provider_ttft_ms, 340);
+        let filtered_empty = query_request_traces(&db, Some("missing"), None, None, 10).unwrap();
+        assert!(filtered_empty.is_empty());
     }
 }

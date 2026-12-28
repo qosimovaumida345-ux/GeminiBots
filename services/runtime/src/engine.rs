@@ -23,7 +23,7 @@ use crate::models::{
 };
 use crate::orchestrator::{list_all_bots, resolve_bot_for_target, TaskScheduler, WorkerTaskSpec};
 use crate::providers::{
-    chat_completion_stream, chat_completion_stream_with_options,
+    chat_completion_stream, chat_completion_stream_with_options_and_trace,
     chat_completion_stream_with_reasoning, explain_images_with_vision_model,
     model_supports_vision, resolve_studio_model_route, ChatMessagePayload,
     CompletionRequestOptions, StreamDelta, ToolCallSpec, ToolDefinition,
@@ -181,6 +181,125 @@ pub struct StartRunRequest {
     pub worktree_path: Option<String>,
     #[serde(default)]
     pub cloud_mode: bool,
+}
+
+/// Detects short, punctuation-normalized greetings or casual conversational turns
+/// with zero code/file/tool intent so the runtime can activate the lean fast-path
+/// even when a workspace folder is attached.
+pub(crate) fn is_lean_casual_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || trimmed.len() > 80 {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.contains('/')
+        || lower.contains('\\')
+        || lower.contains('@')
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains('`')
+    {
+        return false;
+    }
+    // Strip punctuation/symbols into single-spaced words.
+    let norm: String = lower
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '\'' || c == '’' || c == '‘' || c == 'ʻ' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(['’', '‘', 'ʻ'], "'");
+    if norm.is_empty() {
+        return false;
+    }
+    // Any explicit file extension or engineering/tool verb disables the lean fast-path.
+    const CODE_OR_TOOL_TOKENS: &[&str] = &[
+        "fix", "edit", "write", "read", "run", "build", "test", "debug", "refactor",
+        "search", "find", "list", "show", "check", "create", "delete", "remove", "update",
+        "deploy", "open", "close", "click", "browse", "install", "git", "npm", "cargo",
+        "pnpm", "yarn", "python", "node", "file", "files", "folder", "code", "bug", "error",
+        "app", "api", "server", "db", "sql", "schema", "component", "function", "rust", "ts",
+        "js", "tsx", "json", "toml", "css", "html", "plan", "goal", "verify", "audit",
+        "screenshot", "browser", "chrome", "terminal", "command", "patch", "commit", "push",
+        "fayl", "kod", "xato", "ishga", "och", "yoz", "tekshir", "tuzat", "qidir",
+    ];
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.len() > 6 {
+        return false;
+    }
+    if words.iter().any(|w| CODE_OR_TOOL_TOKENS.contains(w)) {
+        return false;
+    }
+    if lower.contains('.') {
+        // Reject dotted filenames like "app.ts" or "Cargo.toml" while allowing trailing "hello." or "hi..."
+        let stripped = lower.trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | ' ' | ',' | ';' | ':'));
+        if stripped.contains('.') {
+            return false;
+        }
+    }
+    matches!(
+        norm.as_str(),
+        "salom"
+            | "assalom"
+            | "assalomu alaykum"
+            | "vaalaykum assalom"
+            | "qandaysiz"
+            | "qalesiz"
+            | "qalaysiz"
+            | "nima gap"
+            | "rahmat"
+            | "katta rahmat"
+            | "xo'p"
+            | "hop"
+            | "mayli"
+            | "yaxshi"
+            | "hayr"
+            | "xayr"
+            | "hi"
+            | "hi there"
+            | "hello"
+            | "hello there"
+            | "hey"
+            | "hey there"
+            | "yo"
+            | "sup"
+            | "good morning"
+            | "good afternoon"
+            | "good evening"
+            | "how are you"
+            | "whats up"
+            | "what's up"
+            | "ok"
+            | "okay"
+            | "thanks"
+            | "thank you"
+            | "thx"
+            | "bye"
+            | "goodbye"
+            | "cool"
+            | "nice"
+            | "great"
+            | "got it"
+            | "привет"
+            | "здравствуйте"
+            | "доброе утро"
+            | "добрый день"
+            | "добрый вечер"
+            | "как дела"
+            | "спасибо"
+            | "пока"
+            | "ок"
+            | "хорошо"
+            | "ладно"
+            | "понял"
+    )
 }
 
 fn has_word_token(haystack: &str, token: &str) -> bool {
@@ -1079,6 +1198,22 @@ pub fn reevaluate_pending_approval_on_policy_upgrade(
     )
 }
 
+pub(crate) struct RunCleanupGuard<'a> {
+    mgr: &'a RunManager,
+    run_id: String,
+    bot_name: String,
+    armed: bool,
+}
+
+impl Drop for RunCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.mgr.cleanup_run_state(&self.run_id, Some(&self.bot_name));
+    }
+}
+
 pub struct ApprovalWaiter {
     pub run_id: String,
     pub tool_call_id: String,
@@ -1587,6 +1722,7 @@ impl RunManager {
             phone_data_dir,
             runtime_dir.clone(),
         ));
+        let chrome_bridge = Arc::new(crate::chrome_ext::ChromeExtensionBridge::from_db(&db));
         Self {
             db,
             event_bus: tx,
@@ -1610,7 +1746,7 @@ impl RunManager {
             desktop,
             phone_bridge,
             screen_guide: Arc::new(Mutex::new(None)),
-            chrome_bridge: Arc::new(crate::chrome_ext::ChromeExtensionBridge::new()),
+            chrome_bridge,
             harness: Arc::new(crate::harness::HarnessManager::default()),
             teams: Arc::new(crate::team::AgentTeamCoordinator::default()),
             steering_queues: Arc::new(Mutex::new(HashMap::new())),
@@ -2426,6 +2562,32 @@ impl RunManager {
             .and_then(|mut m| m.remove(run_id));
         if let Some((c_buf, r_buf, _)) = pending {
             self.write_coalesced_deltas_to_db(run_id, bot_name, &r_buf, &c_buf);
+        }
+    }
+
+    pub fn cleanup_run_state(&self, run_id: &str, bot_name: Option<&str>) {
+        self.flush_stream_deltas(run_id, bot_name);
+        self.cleanup_stream_buffers(run_id);
+        self.drain_steering_notes(run_id);
+        self.harness.clear_run_tool_registry(run_id);
+        self.teams.cleanup_run(run_id);
+        if let Ok(mut tm) = self.run_telemetry.lock() {
+            tm.remove(run_id);
+        }
+        if let Ok(mut lp) = self.live_policies.lock() {
+            lp.remove(run_id);
+        }
+        if let Ok(mut cf) = self.cancel_flags.lock() {
+            cf.remove(run_id);
+        }
+    }
+
+    pub(crate) fn run_cleanup_guard<'a>(&'a self, run_id: String, bot_name: String) -> RunCleanupGuard<'a> {
+        RunCleanupGuard {
+            mgr: self,
+            run_id,
+            bot_name,
+            armed: true,
         }
     }
 
@@ -4851,8 +5013,10 @@ impl RunManager {
                     None
                 };
                 if let Some(prof) = matched_profile {
-                    let perm = browser_cdp::evaluate_bot_browser_permission(&self.db, &eff_bot_id, &prof.id)?;
+                    let canon_bot = browser_cdp::canonicalize_bot_id(&self.db, &eff_bot_id);
+                    let perm = browser_cdp::evaluate_bot_browser_permission(&self.db, &canon_bot, &prof.id)?;
                     if perm == "deny" {
+                        self.browser_cdp.revoke_profile_session_allow(&canon_bot, &prof.id);
                         return Err(anyhow!(
                             "Browser profile access denied: Bot '{}' is blocked from using profile '{}' ({}).",
                             bot_name,
@@ -4860,21 +5024,21 @@ impl RunManager {
                             prof.id
                         ));
                     }
-                    if self.browser_cdp.is_profile_session_allowed(&prof.id) {
+                    if self.browser_cdp.is_profile_session_allowed_for_bot(&canon_bot, &prof.id) {
                         (None, None, None, false)
                     } else if explicit_confirmed || matches!(profile, PermissionProfile::FullAccess) {
                         // In FullAccess, bypass default "ask" browser_profile_access restrictions for smooth Chrome switching.
-                        self.browser_cdp.allow_profile_for_session(&prof.id);
+                        self.browser_cdp.allow_profile_for_bot_session(&canon_bot, &prof.id);
                         (None, None, None, false)
                     } else if perm == "ask" {
                         (
                             Some("browser_profile_access".to_string()),
-                            Some(eff_bot_id),
+                            Some(canon_bot),
                             Some(prof.to_summary()),
                             true,
                         )
                     } else {
-                        self.browser_cdp.allow_profile_for_session(&prof.id);
+                        self.browser_cdp.allow_profile_for_bot_session(&canon_bot, &prof.id);
                         (None, None, None, false)
                     }
                 } else {
@@ -11143,15 +11307,13 @@ impl RunManager {
             scratch_ws
         };
         let run_started_instant = std::time::Instant::now();
+        // Defer browser profile resolution until a browser tool is actually invoked (avoids blocking chat startup).
         let normalized_browser_profile_id = req
             .browser_profile_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(String::from)
-            .or_else(|| {
-                browser_cdp::resolve_preferred_default_profile(&self.db).map(|p| p.id)
-            });
+            .map(String::from);
         let auto_verify_active = req.auto_verify == Some(true);
 
         {
@@ -11172,6 +11334,10 @@ impl RunManager {
                 },
             );
         }
+
+        // RAII cleanup guard guarantees no leaked telemetry, policies, cancel flags, stream buffers,
+        // harness tool registries, or team records on any cancel, error, or early return path.
+        let _run_cleanup = self.run_cleanup_guard(run_id.clone(), bot_name.clone());
 
         let global_sys: String = {
             let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
@@ -11248,16 +11414,25 @@ impl RunManager {
         }
 
         let trimmed_lower = req.user_prompt.trim().to_lowercase();
-        let is_trivial_greeting = matches!(
-            trimmed_lower.as_str(),
-            "salom" | "assalomu alaykum" | "rahmat" | "hi" | "hello" | "hey" | "ok" | "thanks"
-        );
+        let is_trivial_greeting = is_lean_casual_prompt(&req.user_prompt);
         let explicit_no_tools = trimmed_lower.contains("without tools")
             || trimmed_lower.contains("no tools")
             || trimmed_lower.contains("don't use tools")
             || trimmed_lower.contains("answer directly");
-        let prompt_requests_no_tools = req.workspace_root.is_none()
-            && req.attachments.is_empty()
+        let has_slash_directive = slash_plan
+            || slash_goal
+            || slash_execute
+            || slash_boost
+            || slash_teamwork
+            || slash_swarm
+            || slash_browser
+            || slash_computer
+            || slash_council
+            || slash_nightshift
+            || slash_image
+            || slash_learn;
+        let prompt_requests_no_tools = req.attachments.is_empty()
+            && !has_slash_directive
             && !computer_active
             && !browser_active
             && !image_active
@@ -11266,38 +11441,42 @@ impl RunManager {
             && !council_active
             && !goal_active
             && !nightshift_active
-            && (is_trivial_greeting || explicit_no_tools);
+            && (is_trivial_greeting || (req.workspace_root.is_none() && explicit_no_tools));
 
         // Lazy on-demand skill loading + multi-bot collaboration roster
         let mut harness_context_parts = vec![global_sys, ws_sys, bot_prompt];
-        if let Some((ref rules_path, ref rules_md)) = ws_rules_opt {
-            harness_context_parts.push(format!(
-                "Workspace Project Rules ({rules_path}):\n{rules_md}"
-            ));
+        if !prompt_requests_no_tools {
+            if let Some((ref rules_path, ref rules_md)) = ws_rules_opt {
+                harness_context_parts.push(format!(
+                    "Workspace Project Rules ({rules_path}):\n{rules_md}"
+                ));
+            }
         }
         let mut loaded_skill_names: Vec<String> = Vec::new();
         let mut initial_skills_bytes: usize = 0;
         let ws_path_opt = req.workspace_root.as_deref().map(Path::new);
-        if let Ok(skills) = scan_skills_cached(&self.db, ws_path_opt, &self.global_skills_dir) {
-            let total_active = skills.iter().filter(|s| s.active_winner).count();
-            let chosen = Self::select_relevant_skills_on_demand(&skills, &effective_user_prompt);
-            for sk in chosen {
-                if let Ok(detail) = load_skill_detail(Path::new(&sk.source_path)) {
-                    initial_skills_bytes += detail.instructions_markdown.len();
-                    self.record_loaded_skill(&run_id, &sk.name, detail.instructions_markdown.len());
-                    loaded_skill_names.push(sk.name.clone());
+        if !prompt_requests_no_tools {
+            if let Ok(skills) = scan_skills_cached(&self.db, ws_path_opt, &self.global_skills_dir) {
+                let total_active = skills.iter().filter(|s| s.active_winner).count();
+                let chosen = Self::select_relevant_skills_on_demand(&skills, &effective_user_prompt);
+                for sk in chosen {
+                    if let Ok(detail) = load_skill_detail(Path::new(&sk.source_path)) {
+                        initial_skills_bytes += detail.instructions_markdown.len();
+                        self.record_loaded_skill(&run_id, &sk.name, detail.instructions_markdown.len());
+                        loaded_skill_names.push(sk.name.clone());
+                        harness_context_parts.push(format!(
+                            "Activated Skill [{} — {}]:\n{}",
+                            sk.name,
+                            sk.description,
+                            detail.instructions_markdown.chars().take(6000).collect::<String>()
+                        ));
+                    }
+                }
+                if total_active > 0 {
                     harness_context_parts.push(format!(
-                        "Activated Skill [{} — {}]:\n{}",
-                        sk.name,
-                        sk.description,
-                        detail.instructions_markdown.chars().take(6000).collect::<String>()
+                        "On-Demand Skill Catalog: {total_active} skills installed locally. Do NOT load skills unless specifically relevant; if specialized guidance is needed, call search_skills(query) first and load_skill(name) only for the 1-2 needed skills."
                     ));
                 }
-            }
-            if total_active > 0 {
-                harness_context_parts.push(format!(
-                    "On-Demand Skill Catalog: {total_active} skills installed locally. Do NOT load skills unless specifically relevant; if specialized guidance is needed, call search_skills(query) first and load_skill(name) only for the 1-2 needed skills."
-                ));
             }
         }
 
@@ -11367,7 +11546,7 @@ impl RunManager {
                 "AUTONOMOUS GOAL MODE ACTIVE (/goal): Break the goal into clear milestones via `update_plan` and `progress_ledger`. Execute step-by-step and DO NOT stop after partial progress or intermediate status summaries. For complex multi-part tasks (e.g. Frontend + Backend), act as Main Planner/Coordinator: spawn specialist coding teammates concurrently with `agent_team_spawn(members=[...])` (giving clear API/schema contracts and disjoint `owned_paths`), wait reactively via `agent_team_wait(wait_for='any')`, inspect reports/diffs (or spawn a read-only `mode='review'` Reviewer teammate), send concrete fixups via `agent_team_send`, run integration tests, mark every `update_plan` step `done`, and end your TRUE final verified response with `<!-- GOAL_COMPLETE -->`."
                     .into(),
             );
-        } else {
+        } else if !prompt_requests_no_tools {
             harness_context_parts.push(
                 "ACTIVE EXECUTION MODE: Do NOT stop after creating a plan or outline. Only call update_plan if the task genuinely benefits from step tracking, and IMMEDIATELY perform the requested file creation, edits, searches, commands, or computer actions until completed and verified."
                     .into(),
@@ -11430,65 +11609,72 @@ impl RunManager {
         if computer_active {
             harness_context_parts.push(crate::prompts::skydive_system_prompt().into());
         }
-        let cached_phones = self.phone_bridge.cached_status_snapshot();
-        if let Some(devs) = cached_phones.get("devices").and_then(|v| v.as_array()) {
-            if !devs.is_empty() {
-                let phone_lines: Vec<String> = devs
-                    .iter()
-                    .take(4)
-                    .map(|d| {
-                        let name = d.get("name").and_then(|v| v.as_str()).unwrap_or("Android");
-                        let id = d.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        let tr = d.get("preferred_transport").and_then(|v| v.as_str()).unwrap_or("unknown");
-                        let bat = d
-                            .get("battery_pct")
-                            .and_then(|v| v.as_i64())
-                            .map(|b| format!("{b}%"))
-                            .unwrap_or_else(|| "unknown".into());
-                        let chg = d.get("charging").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let acc = d.get("accessibility_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-                        format!("- {name} (id={id}, transport={tr}, battery={bat}, charging={chg}, accessibility={acc})")
-                    })
-                    .collect();
-                harness_context_parts.push(format!(
-                    "<connected_phones>\n{}\nDirect phone control tools are immediately available: phone_list_devices, phone_status, phone_screen, phone_action, phone_contacts, phone_call, phone_sms, phone_notifications, phone_device_control, phone_apps.\n</connected_phones>",
-                    phone_lines.join("\n")
-                ));
+        if !prompt_requests_no_tools {
+            let cached_phones = self.phone_bridge.cached_status_snapshot();
+            if let Some(devs) = cached_phones.get("devices").and_then(|v| v.as_array()) {
+                if !devs.is_empty() {
+                    let phone_lines: Vec<String> = devs
+                        .iter()
+                        .take(4)
+                        .map(|d| {
+                            let name = d.get("name").and_then(|v| v.as_str()).unwrap_or("Android");
+                            let id = d.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let tr = d.get("preferred_transport").and_then(|v| v.as_str()).unwrap_or("unknown");
+                            let bat = d
+                                .get("battery_pct")
+                                .and_then(|v| v.as_i64())
+                                .map(|b| format!("{b}%"))
+                                .unwrap_or_else(|| "unknown".into());
+                            let chg = d.get("charging").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let acc = d.get("accessibility_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                            format!("- {name} (id={id}, transport={tr}, battery={bat}, charging={chg}, accessibility={acc})")
+                        })
+                        .collect();
+                    harness_context_parts.push(format!(
+                        "<connected_phones>\n{}\nDirect phone control tools are immediately available: phone_list_devices, phone_status, phone_screen, phone_action, phone_contacts, phone_call, phone_sms, phone_notifications, phone_device_control, phone_apps.\n</connected_phones>",
+                        phone_lines.join("\n")
+                    ));
+                }
             }
-        }
-        if ws_path_opt.is_some() {
-            harness_context_parts.push(
-                "WORKSPACE-FIRST CODING RULE: NEVER draft, rehearse, or write complete source files or multi-line code implementations inside your thinking/reasoning trace. Keep reasoning at the design level only (target file path, types/interfaces, edge cases, verification step), then immediately write/edit the actual files directly in the workspace via `write_file`, `apply_patch`, `edit_file_block`, or `edit_file_lines`.".into(),
-            );
-        }
-        if auto_verify_active && !matches!(init_live_mode, ExecutionMode::PlanOnly) {
-            harness_context_parts.push(
-                "AUTO-VERIFY ACTIVE: After completing file edits in the workspace, you MUST run a post-edit verification check before concluding — run tests/typecheck/build via terminal_exec, and if UI or browser preview changes were made, call verify_ui to inspect Desktop & Mobile layout, console errors, and network failures."
-                    .into(),
-            );
+            if ws_path_opt.is_some() {
+                harness_context_parts.push(
+                    "WORKSPACE-FIRST CODING RULE: NEVER draft, rehearse, or write complete source files or multi-line code implementations inside your thinking/reasoning trace. Keep reasoning at the design level only (target file path, types/interfaces, edge cases, verification step), then immediately write/edit the actual files directly in the workspace via `write_file`, `apply_patch`, `edit_file_block`, or `edit_file_lines`.".into(),
+                );
+            }
+            if auto_verify_active && !matches!(init_live_mode, ExecutionMode::PlanOnly) {
+                harness_context_parts.push(
+                    "AUTO-VERIFY ACTIVE: After completing file edits in the workspace, you MUST run a post-edit verification check before concluding — run tests/typecheck/build via terminal_exec, and if UI or browser preview changes were made, call verify_ui to inspect Desktop & Mobile layout, console errors, and network failures."
+                        .into(),
+                );
+            }
         }
         if let Some(ref pid) = normalized_browser_profile_id {
             harness_context_parts.push(format!(
                 "DEFAULT BROWSER PROFILE: Default browser profile_id for this run is '{pid}'. browser_run, computer_use, and verify_ui automatically use this profile unless explicitly overridden."
             ));
         }
-        for mem_section in load_memory_brain_sections(&self.db, req.workspace_root.as_deref()) {
-            harness_context_parts.push(mem_section);
-        }
-        let knowledge_section =
-            crate::agent_ide::format_knowledge_prompt_section(&self.db, req.workspace_root.as_deref());
-        if !knowledge_section.is_empty() {
-            harness_context_parts.push(knowledge_section);
-        }
-        let (instincts_block, applied_instinct_ids) = crate::harness::select_relevant_instincts_prompt(
-            &self.db,
-            req.workspace_root.as_deref(),
-            &req.user_prompt,
-            5,
-        );
-        if !instincts_block.is_empty() {
-            harness_context_parts.push(instincts_block);
-        }
+        let applied_instinct_ids: Vec<String> = if !prompt_requests_no_tools {
+            for mem_section in load_memory_brain_sections(&self.db, req.workspace_root.as_deref()) {
+                harness_context_parts.push(mem_section);
+            }
+            let knowledge_section =
+                crate::agent_ide::format_knowledge_prompt_section(&self.db, req.workspace_root.as_deref());
+            if !knowledge_section.is_empty() {
+                harness_context_parts.push(knowledge_section);
+            }
+            let (instincts_block, ids) = crate::harness::select_relevant_instincts_prompt(
+                &self.db,
+                req.workspace_root.as_deref(),
+                &req.user_prompt,
+                5,
+            );
+            if !instincts_block.is_empty() {
+                harness_context_parts.push(instincts_block);
+            }
+            ids
+        } else {
+            Vec::new()
+        };
         if !prompt_requests_no_tools {
             if let Ok(enabled_mcp) = load_mcp_records(&self.db, true) {
             if !enabled_mcp.is_empty() {
@@ -11566,18 +11752,20 @@ impl RunManager {
             }
         }
         }
-        if let Some(ws) = &req.workspace_root {
-            if let Ok(tree) = build_folder_tree_cached(Path::new(ws), 2, 80) {
-                harness_context_parts.push(format!(
-                    "Selected local project folder ({ws}) structure summary:\n{}",
-                    serde_json::to_string(&tree).unwrap_or_default()
-                ));
+        if !prompt_requests_no_tools {
+            if let Some(ws) = &req.workspace_root {
+                if let Ok(tree) = build_folder_tree_cached(Path::new(ws), 2, 80) {
+                    harness_context_parts.push(format!(
+                        "Selected local project folder ({ws}) structure summary:\n{}",
+                        serde_json::to_string(&tree).unwrap_or_default()
+                    ));
+                }
+            } else {
+                harness_context_parts.push(
+                    "No workspace folder attached; web_search, browser_run, computer_use, terminal_exec, skills, and MCP tools remain available when needed."
+                        .into(),
+                );
             }
-        } else if !prompt_requests_no_tools {
-            harness_context_parts.push(
-                "No workspace folder attached; web_search, browser_run, computer_use, terminal_exec, skills, and MCP tools remain available when needed."
-                    .into(),
-            );
         }
 
         let att_meta = build_attachments_meta(&req.attachments);
@@ -11826,7 +12014,7 @@ impl RunManager {
                     llm_ms: 0,
                     tool_ms: 0,
                     total_ms: run_started_instant.elapsed().as_millis() as u64,
-                    error_message: None,
+                    ..Default::default()
                 },
             );
             return Ok(json!({
@@ -12016,14 +12204,14 @@ impl RunManager {
         }
         let context_build_ms = run_started_instant.elapsed().as_millis() as u64;
         let prompt_chars_estimate: usize = msgs.iter().map(|m| m.content.len()).sum();
-        let active_tool_count = if tools.is_empty() {
-            0
+        let initial_active_tools = if tools.is_empty() {
+            Vec::new()
         } else {
             self.harness
                 .active_tools_for_run(&run_id, &tools, defer_tools_enabled)
-                .len()
         };
-        let tools_schema_json = serde_json::to_string(&tools).unwrap_or_default();
+        let active_tool_count = initial_active_tools.len();
+        let tools_schema_json = serde_json::to_string(&initial_active_tools).unwrap_or_default();
 
         let mut final_text = String::new();
         let mut final_reasoning_acc = String::new();
@@ -12071,6 +12259,12 @@ impl RunManager {
         let mut last_effort_status: Option<String> = None;
         let mut last_effort_applied: Option<String> = None;
         let mut last_route_ms: Option<u64> = None;
+        let mut last_effective_model_id: String = req.model_id.clone();
+        let mut last_resolved_provider: Option<String> = None;
+        let mut last_resolved_model: Option<String> = None;
+        let mut last_failover_count: u32 = 0;
+        let mut total_retry_count: u32 = 0;
+        let mut normal_chat_temp_override: Option<f32> = None;
         let mut budget_warned = false;
         let mut budget_governor = crate::harness_v4::RunBudgetGovernor::new(req.max_cost_usd, None);
         let mut budget_hard_stopped = false;
@@ -12240,6 +12434,7 @@ impl RunManager {
                             tool_ms: elapsed_ms,
                             total_ms: run_started_instant.elapsed().as_millis() as u64,
                             error_message: None,
+                            ..Default::default()
                         },
                     );
                     return Ok(json!({
@@ -12585,6 +12780,8 @@ impl RunManager {
 
             let step_reasoning_effort: String = if in_computer_fast_gear {
                 "off".to_string()
+            } else if prompt_requests_no_tools && adaptive_mode {
+                "off".to_string()
             } else if adaptive_mode {
                 let has_uninspected_prompt_files = !prompt_file_refs.is_empty()
                     && prompt_file_refs.iter().any(|f| {
@@ -12632,15 +12829,36 @@ impl RunManager {
             // H3.3 Age-based deterministic tool output pruner keeping msgs[0] KV-cache prefix static
             let _pruned_tool_outputs = prune_aged_tool_outputs(&mut msgs, model_ctx_limit, 6, 0.45);
 
-            let step_max_tokens = req.max_tokens.map(|m| m as u64).unwrap_or_else(|| {
-                if in_computer_fast_gear {
-                    2048
-                } else {
-                    resolve_studio_model_route(&step_model_id)
-                        .max_output_tokens
-                        .max(16_384)
-                }
-            });
+            let step_max_tokens = if prompt_requests_no_tools {
+                req.max_tokens.map(|m| (m as u64).min(2048)).unwrap_or(2048)
+            } else {
+                req.max_tokens.map(|m| m as u64).unwrap_or_else(|| {
+                    if in_computer_fast_gear {
+                        2048
+                    } else {
+                        resolve_studio_model_route(&step_model_id)
+                            .max_output_tokens
+                            .max(16_384)
+                    }
+                })
+            };
+
+            if step_model_id != req.model_id && step_model_id != last_effective_model_id {
+                let _ = self.emit_event(
+                    &run_id,
+                    "model_switched",
+                    Some(&bot_name),
+                    None,
+                    &format!("Switched model {} -> {} (step routing)", req.model_id, step_model_id),
+                    None,
+                    json!({
+                        "requested_model": req.model_id,
+                        "effective_model": step_model_id,
+                        "reason": if has_attached_images_in_turn || has_multimodal_msgs { "multimodal_routing" } else { "fast_gear_routing" },
+                    }),
+                );
+            }
+            last_effective_model_id = step_model_id.clone();
 
             let _ = self.emit_event(
                 &run_id,
@@ -12677,8 +12895,61 @@ impl RunManager {
                 self.harness
                     .active_tools_for_run(&run_id, &tools, defer_tools_enabled)
             };
-            let step_temperature = if in_computer_fast_gear { Some(0.1) } else { req.temperature };
-            let stream_fut = chat_completion_stream_with_options(
+            let step_temperature = if in_computer_fast_gear {
+                Some(0.1)
+            } else {
+                normal_chat_temp_override.or(req.temperature)
+            };
+            let disable_thinking_step = in_computer_fast_gear
+                || (prompt_requests_no_tools && step_reasoning_effort == "off");
+
+            // Emit periodic `run_progress` SSE heartbeats while waiting for first token (TTFT).
+            let hb_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hb_done_t = Arc::clone(&hb_done);
+            let hb_ttft_t = Arc::clone(&step_ttft_cell);
+            let hb_bus = self.event_bus.clone();
+            let hb_run_id = run_id.clone();
+            let hb_bot = bot_name.clone();
+            let hb_step = step + 1;
+            let hb_model = step_model_id.clone();
+            let hb_task = tokio::spawn(async move {
+                let mut waited_secs = 0u64;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    waited_secs += 3;
+                    if hb_done_t.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    if hb_ttft_t.lock().ok().and_then(|g| *g).is_some() {
+                        break;
+                    }
+                    let seq = if let Ok(mut seqs) = RUN_SEQ_COUNTERS.lock() {
+                        let next = seqs.get(&hb_run_id).copied().unwrap_or(0) + 1;
+                        seqs.insert(hb_run_id.clone(), next);
+                        next
+                    } else {
+                        1
+                    };
+                    let _ = hb_bus.send(RunEvent {
+                        run_id: hb_run_id.clone(),
+                        seq,
+                        timestamp: Utc::now().to_rfc3339(),
+                        kind: "run_progress".to_string(),
+                        agent_id: Some(hb_bot.clone()),
+                        tool_call_id: None,
+                        summary: format!("Waiting for model response ({waited_secs}s)..."),
+                        artifact_id: None,
+                        payload: json!({
+                            "stage": "pre_ttft",
+                            "waited_secs": waited_secs,
+                            "step": hb_step,
+                            "model": hb_model,
+                        }),
+                    });
+                }
+            });
+
+            let stream_fut = chat_completion_stream_with_options_and_trace(
                 &self.db,
                 &req.provider_id,
                 &step_model_id,
@@ -12688,8 +12959,9 @@ impl RunManager {
                 step_temperature,
                 CompletionRequestOptions {
                     reasoning_effort: Some(step_reasoning_effort.as_str()),
-                    disable_thinking: in_computer_fast_gear,
+                    disable_thinking: disable_thinking_step,
                 },
+                Some(run_id.as_str()),
                 |delta| {
                     let elapsed = step_llm_start.elapsed().as_millis() as u64;
                     if let Ok(mut g) = ttft_c1.lock() {
@@ -12799,11 +13071,10 @@ impl RunManager {
                     if computer_active {
                         let _ = self.desktop.set_phase("idle", "none", "Canceled", Some(&bot_name));
                     }
+                    hb_done.store(true, std::sync::atomic::Ordering::Release);
+                    hb_task.abort();
                     self.flush_stream_deltas(&run_id, Some(&bot_name));
-                    self.cleanup_stream_buffers(&run_id);
-                    self.harness.clear_run_tool_registry(&run_id);
-                    self.teams.cleanup_run(&run_id);
-                    self.run_telemetry.lock().unwrap().remove(&run_id);
+                    let run_total_ms = run_started_instant.elapsed().as_millis() as u64;
                     let _ = crate::analytics::record_run_metric(
                         &self.db,
                         &crate::analytics::RunMetricInput {
@@ -12812,6 +13083,9 @@ impl RunManager {
                             workspace_root: original_workspace_root.clone(),
                             provider_id: req.provider_id.clone(),
                             model_id: req.model_id.clone(),
+                            effective_model_id: Some(last_effective_model_id.clone()),
+                            resolved_provider: last_resolved_provider.clone(),
+                            resolved_model: last_resolved_model.clone(),
                             reasoning_effort: requested_reasoning_effort.clone(),
                             status: "canceled".to_string(),
                             prompt_tokens: agg_prompt_tokens,
@@ -12823,13 +13097,49 @@ impl RunManager {
                             thinking_ms: total_thinking_ms,
                             llm_ms: total_llm_ms,
                             tool_ms: total_tool_ms,
-                            total_ms: run_started_instant.elapsed().as_millis() as u64,
-                            error_message: None,
+                            total_ms: run_total_ms,
+                            context_build_ms,
+                            routing_ms: last_route_ms.unwrap_or(0),
+                            failover_count: last_failover_count,
+                            retry_count: total_retry_count,
+                            prompt_chars: prompt_chars_estimate as u64,
+                            active_tool_count: active_tool_count as u64,
+                            trace_id: Some(run_id.clone()),
+                            ..Default::default()
+                        },
+                    );
+                    let _ = crate::db::record_request_trace(
+                        &self.db,
+                        &crate::db::RequestTraceInput {
+                            trace_id: run_id.clone(),
+                            component: "chat".into(),
+                            requested_model: Some(req.model_id.clone()),
+                            effective_model_id: Some(last_effective_model_id.clone()),
+                            resolved_provider: last_resolved_provider.clone(),
+                            resolved_model: last_resolved_model.clone(),
+                            context_build_ms,
+                            ipc_ms: 0,
+                            routing_ms: last_route_ms.unwrap_or(0),
+                            provider_ttft_ms: first_ttft_ms.unwrap_or(0),
+                            total_ms: run_total_ms,
+                            failover_count: last_failover_count,
+                            retry_count: total_retry_count,
+                            prompt_chars: prompt_chars_estimate as u64,
+                            active_tool_count: active_tool_count as u64,
+                            status: "canceled".into(),
+                            error_code: None,
+                            spans_json: json!([
+                                { "stage": "context_build", "ms": context_build_ms },
+                                { "stage": "provider_ttft", "ms": first_ttft_ms.unwrap_or(0) }
+                            ])
+                            .to_string(),
                         },
                     );
                     return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
                 }
                 res = stream_fut => {
+                    hb_done.store(true, std::sync::atomic::Ordering::Release);
+                    hb_task.abort();
                     self.flush_stream_deltas(&run_id, Some(&bot_name));
                     res
                 }
@@ -12852,7 +13162,7 @@ impl RunManager {
                         let mut cw_v = cancel_rx.clone();
                         let run_id_v = run_id.clone();
                         let bot_v = bot_name.clone();
-                        let retry_vl_fut = chat_completion_stream_with_options(
+                        let retry_vl_fut = chat_completion_stream_with_options_and_trace(
                             &self.db,
                             &req.provider_id,
                             fallback_vl,
@@ -12864,6 +13174,7 @@ impl RunManager {
                                 reasoning_effort: Some(step_reasoning_effort.as_str()),
                                 disable_thinking: in_computer_fast_gear,
                             },
+                            Some(run_id.as_str()),
                             |delta| match delta {
                                 StreamDelta::Content(tok) => {
                                     self.emit_stream_delta(&run_id_v, "token_delta", Some(&bot_v), tok);
@@ -12892,6 +13203,20 @@ impl RunManager {
                         };
                         match retry_res {
                             Ok(r) => {
+                                last_effective_model_id = fallback_vl.to_string();
+                                let _ = self.emit_event(
+                                    &run_id,
+                                    "model_switched",
+                                    Some(&bot_name),
+                                    None,
+                                    &format!("Vision fallback switched model {} -> {}", req.model_id, fallback_vl),
+                                    None,
+                                    json!({
+                                        "requested_model": req.model_id,
+                                        "effective_model": fallback_vl,
+                                        "reason": "vision_failover",
+                                    }),
+                                );
                                 comp = Ok(r);
                                 recovered_vision = true;
                                 break;
@@ -12940,7 +13265,7 @@ impl RunManager {
                         let mut cw_t = cancel_rx.clone();
                         let run_id_t = run_id.clone();
                         let bot_t = bot_name.clone();
-                        let text_fut = chat_completion_stream_with_options(
+                        let text_fut = chat_completion_stream_with_options_and_trace(
                             &self.db,
                             &req.provider_id,
                             text_fallback_model,
@@ -12952,6 +13277,7 @@ impl RunManager {
                                 reasoning_effort: Some(step_reasoning_effort.as_str()),
                                 disable_thinking: in_computer_fast_gear,
                             },
+                            Some(run_id.as_str()),
                             |delta| match delta {
                                 StreamDelta::Content(tok) => {
                                     self.emit_stream_delta(&run_id_t, "token_delta", Some(&bot_t), tok);
@@ -12979,6 +13305,20 @@ impl RunManager {
                             }
                         };
                         if comp.is_ok() {
+                            last_effective_model_id = text_fallback_model.to_string();
+                            let _ = self.emit_event(
+                                &run_id,
+                                "model_switched",
+                                Some(&bot_name),
+                                None,
+                                &format!("Vision degraded; switched model {} -> {}", req.model_id, text_fallback_model),
+                                None,
+                                json!({
+                                    "requested_model": req.model_id,
+                                    "effective_model": text_fallback_model,
+                                    "reason": "vision_degraded_text_fallback",
+                                }),
+                            );
                             msgs = stripped;
                         }
                     }
@@ -12990,7 +13330,20 @@ impl RunManager {
                 if let Some(last_u) = msgs.last_mut() {
                     if last_u.role == "user" && last_u.content_parts.is_some() {
                         last_u.content_parts = None;
-                        if let Ok(explanation) = explain_images_with_vision_model(&self.db, &image_atts, &req.user_prompt).await {
+                        let mut cw_vb = cancel_rx.clone();
+                        let explain_res = tokio::select! {
+                            _ = async {
+                                while !*cw_vb.borrow() {
+                                    if cw_vb.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => {
+                                return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
+                            }
+                            ex = explain_images_with_vision_model(&self.db, &image_atts, &req.user_prompt) => ex
+                        };
+                        if let Ok(explanation) = explain_res {
                             let names: Vec<&str> = image_atts.iter().map(|(n, _)| n.as_str()).collect();
                             last_u.content.push_str(&format!(
                                 "\n\n--- Visual analysis of attached image(s): {} ---\n{}\n",
@@ -12999,7 +13352,8 @@ impl RunManager {
                             ));
                             let run_id_ref2 = run_id.clone();
                             let bot_ref2 = bot_name.clone();
-                            comp = chat_completion_stream_with_reasoning(
+                            let mut cw_vb2 = cancel_rx.clone();
+                            let vb_fut = chat_completion_stream_with_options_and_trace(
                                 &self.db,
                                 &req.provider_id,
                                 &step_model_id,
@@ -13007,7 +13361,11 @@ impl RunManager {
                                 &tools,
                                 step_max_tokens,
                                 req.temperature,
-                                Some(step_reasoning_effort.as_str()),
+                                CompletionRequestOptions {
+                                    reasoning_effort: Some(step_reasoning_effort.as_str()),
+                                    disable_thinking: false,
+                                },
+                                Some(run_id.as_str()),
                                 |delta| match delta {
                                     StreamDelta::Content(tok) => {
                                         self.emit_stream_delta(&run_id_ref2, "token_delta", Some(&bot_ref2), tok);
@@ -13017,9 +13375,23 @@ impl RunManager {
                                     }
                                     StreamDelta::ToolCallProgress { .. } => {}
                                 },
-                            )
-                            .await;
-                            self.flush_stream_deltas(&run_id, Some(&bot_name));
+                            );
+                            comp = tokio::select! {
+                                _ = async {
+                                    while !*cw_vb2.borrow() {
+                                        if cw_vb2.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                } => {
+                                    self.flush_stream_deltas(&run_id, Some(&bot_name));
+                                    return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
+                                }
+                                r = vb_fut => {
+                                    self.flush_stream_deltas(&run_id, Some(&bot_name));
+                                    r
+                                }
+                            };
                         }
                     }
                 }
@@ -13045,25 +13417,31 @@ impl RunManager {
                         || err_l.contains("reset")
                         || err_l.contains("broken pipe")
                         || err_l.contains("unexpected eof")
-                        || err_l.contains("overloaded");
+                        || err_l.contains("overloaded")
+                        || err_l.contains("degenerate multilingual")
+                        || err_l.contains("stream ended without content");
+                    let is_auto_mode = goal_active || teamwork_active || swarm_active || computer_active;
+                    let max_step_retries = if is_auto_mode { 3 } else { 1 };
                     if is_transient
-                        && (goal_active || teamwork_active || swarm_active || computer_active)
-                        && transient_llm_retries < 3
+                        && transient_llm_retries < max_step_retries
                         && step + 1 < max_steps
                         && !*cancel_rx.borrow()
                     {
                         transient_llm_retries += 1;
+                        if err_l.contains("degenerate multilingual") || err_l.contains("stream ended without content") {
+                            normal_chat_temp_override = Some(0.2);
+                        }
                         let wait_secs = match transient_llm_retries {
-                            1 => 2,
-                            2 => 5,
-                            _ => 9,
+                            1 => 1,
+                            2 => 4,
+                            _ => 8,
                         };
                         let _ = self.emit_event(
                             &run_id,
                             "run_retrying",
                             Some(&bot_name),
                             None,
-                            &format!("Transient upstream error, retrying ({transient_llm_retries}/3) in {wait_secs}s..."),
+                            &format!("Transient upstream error, retrying ({transient_llm_retries}/{max_step_retries}) in {wait_secs}s..."),
                             None,
                             json!({ "attempt": transient_llm_retries, "wait_secs": wait_secs, "error": err_str }),
                         );
@@ -13127,6 +13505,7 @@ impl RunManager {
                         params![run_id, err_str, end],
                     )?;
                     drop(conn);
+                    let run_total_ms = run_started_instant.elapsed().as_millis() as u64;
                     let _ = crate::analytics::record_run_metric(
                         &self.db,
                         &crate::analytics::RunMetricInput {
@@ -13135,6 +13514,9 @@ impl RunManager {
                             workspace_root: original_workspace_root.clone(),
                             provider_id: req.provider_id.clone(),
                             model_id: req.model_id.clone(),
+                            effective_model_id: Some(last_effective_model_id.clone()),
+                            resolved_provider: last_resolved_provider.clone(),
+                            resolved_model: last_resolved_model.clone(),
                             reasoning_effort: requested_reasoning_effort.clone(),
                             status: "failed".to_string(),
                             prompt_tokens: agg_prompt_tokens,
@@ -13146,8 +13528,43 @@ impl RunManager {
                             thinking_ms: total_thinking_ms,
                             llm_ms: total_llm_ms + step_llm_ms,
                             tool_ms: total_tool_ms,
-                            total_ms: run_started_instant.elapsed().as_millis() as u64,
+                            total_ms: run_total_ms,
+                            context_build_ms,
+                            routing_ms: last_route_ms.unwrap_or(0),
+                            failover_count: last_failover_count,
+                            retry_count: total_retry_count + transient_llm_retries as u32,
+                            prompt_chars: prompt_chars_estimate as u64,
+                            active_tool_count: active_tool_count as u64,
+                            error_code: Some("upstream_error".into()),
+                            trace_id: Some(run_id.clone()),
                             error_message: Some(err_str.clone()),
+                        },
+                    );
+                    let _ = crate::db::record_request_trace(
+                        &self.db,
+                        &crate::db::RequestTraceInput {
+                            trace_id: run_id.clone(),
+                            component: "chat".into(),
+                            requested_model: Some(req.model_id.clone()),
+                            effective_model_id: Some(last_effective_model_id.clone()),
+                            resolved_provider: last_resolved_provider.clone(),
+                            resolved_model: last_resolved_model.clone(),
+                            context_build_ms,
+                            ipc_ms: 0,
+                            routing_ms: last_route_ms.unwrap_or(0),
+                            provider_ttft_ms: first_ttft_ms.unwrap_or(0),
+                            total_ms: run_total_ms,
+                            failover_count: last_failover_count,
+                            retry_count: total_retry_count + transient_llm_retries as u32,
+                            prompt_chars: prompt_chars_estimate as u64,
+                            active_tool_count: active_tool_count as u64,
+                            status: "failed".into(),
+                            error_code: Some("upstream_error".into()),
+                            spans_json: json!([
+                                { "stage": "context_build", "ms": context_build_ms },
+                                { "stage": "llm_step", "ms": step_llm_ms }
+                            ])
+                            .to_string(),
                         },
                     );
                     let _ = self.emit_event(&run_id, "run_failed", Some(&bot_name), None, &err_str, None, json!({}));
@@ -13185,6 +13602,18 @@ impl RunManager {
             }
             if res.route_ms.is_some() {
                 last_route_ms = res.route_ms;
+            }
+            if res.resolved_provider.is_some() {
+                last_resolved_provider = res.resolved_provider.clone();
+            }
+            if res.resolved_model.is_some() {
+                last_resolved_model = res.resolved_model.clone();
+            }
+            if let Some(fo) = res.failover_count {
+                last_failover_count = last_failover_count.max(fo);
+            }
+            if let Some(rc) = res.retry_count {
+                total_retry_count = total_retry_count.saturating_add(rc);
             }
             if let Some(ref u) = res.usage {
                 agg_prompt_tokens = agg_prompt_tokens.saturating_add(u.prompt_tokens);
@@ -14542,6 +14971,9 @@ impl RunManager {
                         workspace_root: original_workspace_root.clone(),
                         provider_id: req.provider_id.clone(),
                         model_id: req.model_id.clone(),
+                        effective_model_id: Some(last_effective_model_id.clone()),
+                        resolved_provider: last_resolved_provider.clone(),
+                        resolved_model: last_resolved_model.clone(),
                         reasoning_effort: requested_reasoning_effort.clone(),
                         status: "completed".to_string(),
                         prompt_tokens: agg_prompt_tokens,
@@ -14554,7 +14986,44 @@ impl RunManager {
                         llm_ms: total_llm_ms,
                         tool_ms: total_tool_ms,
                         total_ms: run_total_ms,
-                        error_message: None,
+                        context_build_ms,
+                        routing_ms: last_route_ms.unwrap_or(0),
+                        failover_count: last_failover_count,
+                        retry_count: total_retry_count + transient_llm_retries as u32,
+                        prompt_chars: prompt_chars_estimate as u64,
+                        active_tool_count: active_tool_count as u64,
+                        trace_id: Some(run_id.clone()),
+                        ..Default::default()
+                    },
+                );
+                let _ = crate::db::record_request_trace(
+                    &self.db,
+                    &crate::db::RequestTraceInput {
+                        trace_id: run_id.clone(),
+                        component: "chat".into(),
+                        requested_model: Some(req.model_id.clone()),
+                        effective_model_id: Some(last_effective_model_id.clone()),
+                        resolved_provider: last_resolved_provider.clone(),
+                        resolved_model: last_resolved_model.clone(),
+                        context_build_ms,
+                        ipc_ms: 0,
+                        routing_ms: last_route_ms.unwrap_or(0),
+                        provider_ttft_ms: first_ttft_ms.unwrap_or(0),
+                        total_ms: run_total_ms,
+                        failover_count: last_failover_count,
+                        retry_count: total_retry_count + transient_llm_retries as u32,
+                        prompt_chars: prompt_chars_estimate as u64,
+                        active_tool_count: active_tool_count as u64,
+                        status: "completed".into(),
+                        error_code: None,
+                        spans_json: json!([
+                            { "stage": "context_build", "ms": context_build_ms },
+                            { "stage": "routing", "ms": last_route_ms.unwrap_or(0) },
+                            { "stage": "provider_ttft", "ms": first_ttft_ms.unwrap_or(0) },
+                            { "stage": "llm_total", "ms": total_llm_ms },
+                            { "stage": "tool_total", "ms": total_tool_ms }
+                        ])
+                        .to_string(),
                     },
                 );
                 self.flush_stream_deltas(&run_id, Some(&bot_name));
@@ -14573,6 +15042,7 @@ impl RunManager {
                         "bot_id": resolved_bot_id,
                         "bot_name": bot_name,
                         "model_id": req.model_id,
+                        "effective_model_id": last_effective_model_id,
                         "model": req.model_id,
                         "provider_id": req.provider_id,
                         "reasoning_effort": last_step_effort,
@@ -15470,6 +15940,7 @@ async fn run_compare_candidate_isolated(
             tool_ms: total_ms.saturating_sub(llm_ms),
             total_ms,
             error_message: err_out.clone(),
+            ..Default::default()
         },
     );
 
@@ -15913,6 +16384,73 @@ mod tests {
             resolve_step_model_id("gemini_studio", "gemini-4-neon", false, true),
             "claude-fable-5-2"
         );
+    }
+
+    #[test]
+    fn lean_casual_prompt_fast_path_activates_for_greetings_only() {
+        assert!(is_lean_casual_prompt("hello!"));
+        assert!(is_lean_casual_prompt("Salom!!!"));
+        assert!(is_lean_casual_prompt("  thanks.  "));
+        assert!(is_lean_casual_prompt("Assalomu alaykum!"));
+        assert!(is_lean_casual_prompt("привет!"));
+        assert!(is_lean_casual_prompt("ok"));
+        assert!(!is_lean_casual_prompt("fix src/app.ts"));
+        assert!(!is_lean_casual_prompt("hello, check Cargo.toml"));
+        assert!(!is_lean_casual_prompt("/plan hi"));
+        assert!(!is_lean_casual_prompt("@builder hello"));
+        assert!(!is_lean_casual_prompt("hello open chrome"));
+    }
+
+    #[test]
+    fn cancel_raii_cleanup_releases_all_run_state() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let mgr = RunManager::new(db);
+        let rid = "run_raii_cancel_test".to_string();
+
+        let (tx, _rx) = watch::channel(false);
+        mgr.cancel_flags.lock().unwrap().insert(rid.clone(), tx);
+        mgr.live_policies.lock().unwrap().insert(
+            rid.clone(),
+            (ExecutionMode::Execute, PermissionProfile::AutoApprove),
+        );
+        mgr.run_telemetry
+            .lock()
+            .unwrap()
+            .insert(rid.clone(), RunTelemetry::default());
+        mgr.live_partial_text
+            .lock()
+            .unwrap()
+            .insert(rid.clone(), "partial".into());
+        mgr.steering_queues
+            .lock()
+            .unwrap()
+            .entry(rid.clone())
+            .or_default()
+            .push_back("steer".into());
+        let tools = RunManager::coding_tool_definitions_full(true);
+        mgr.harness.init_run_tool_registry_with_context(
+            &rid,
+            "check files",
+            &tools,
+            true,
+            false,
+            &[],
+        );
+
+        {
+            let _guard = mgr.run_cleanup_guard(rid.clone(), "Gemini".into());
+            assert!(mgr.cancel_flags.lock().unwrap().contains_key(&rid));
+            assert!(mgr.live_policies.lock().unwrap().contains_key(&rid));
+            assert!(mgr.run_telemetry.lock().unwrap().contains_key(&rid));
+        }
+
+        assert!(!mgr.cancel_flags.lock().unwrap().contains_key(&rid));
+        assert!(!mgr.live_policies.lock().unwrap().contains_key(&rid));
+        assert!(!mgr.run_telemetry.lock().unwrap().contains_key(&rid));
+        assert!(!mgr.live_partial_text.lock().unwrap().contains_key(&rid));
+        assert!(!mgr.pending_delta_flush.lock().unwrap().contains_key(&rid));
+        assert!(!mgr.steering_queues.lock().unwrap().contains_key(&rid));
     }
 
     #[test]
