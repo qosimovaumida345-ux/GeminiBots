@@ -9,6 +9,7 @@ import {
   Globe,
   Loader2,
   PencilLine,
+  RefreshCw,
   Scale,
   Terminal,
   Users,
@@ -182,6 +183,7 @@ export const LivePlanAndSubagents: React.FC<{
               <div
                 key={sa.task_id}
                 className="subagent-lane"
+                data-status={sa.status}
                 style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8, minWidth: 0 }}
               >
                 <div className="bot-ping-header" data-testid="live-bot-ping-header">
@@ -212,13 +214,27 @@ export const LivePlanAndSubagents: React.FC<{
                     <GeminiBot3D
                       shape={av.shape}
                       finish={normalizeBotFinish(av.finish)}
-                      mood={sa.status === 'running' ? 'working' : 'happy'}
+                      mood={
+                        sa.status === 'running'
+                          ? 'working'
+                          : sa.status === 'completed'
+                            ? 'happy'
+                            : sa.status === 'needs_revision'
+                              ? 'thinking'
+                              : 'idle'
+                      }
                       size={24}
                     />
                     {sa.status === 'running' ? (
                       <span className="pulse-dot" />
-                    ) : (
+                    ) : sa.status === 'completed' ? (
                       <CheckCircle2 size={14} color="var(--ok)" style={{ flexShrink: 0 }} />
+                    ) : sa.status === 'needs_revision' ? (
+                      <RefreshCw size={14} color="var(--warn, #f59e0b)" style={{ flexShrink: 0 }} />
+                    ) : sa.status === 'failed' ? (
+                      <XCircle size={14} color="var(--danger)" style={{ flexShrink: 0 }} />
+                    ) : (
+                      <Circle size={14} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
                     )}
                     <span className="badge">{targetName}</span>
                     {(sa.role || showBotRole) && (
@@ -297,9 +313,16 @@ export const LivePlanAndSubagents: React.FC<{
                   </div>
                 )}
 
-                {(sa.status === 'running' || sa.current_action) && (sa.current_action || sa.current_phase) && (
-                  <div className="subagent-live-action" data-testid="subagent-live-action">
-                    <Loader2 size={11.5} className="studio-spin" color="#38bdf8" />
+                {sa.status === 'running' && (sa.current_action || sa.current_phase) && (
+                  <div
+                    className={`subagent-live-action ${sa.current_phase === 'retrying' ? 'is-retrying' : ''}`}
+                    data-testid="subagent-live-action"
+                  >
+                    {sa.current_phase === 'retrying' ? (
+                      <RefreshCw size={11.5} className="studio-spin" color="var(--warn, #f59e0b)" />
+                    ) : (
+                      <Loader2 size={11.5} className="studio-spin" color="#38bdf8" />
+                    )}
                     <span className="subagent-live-action-text">
                       {sa.current_action || sa.current_phase}
                     </span>

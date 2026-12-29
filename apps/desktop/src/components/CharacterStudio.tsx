@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { StudioSelect } from './StudioSelect';
+import { AUTO_EXTRA_POSES, AUTO_POSE_CATALOG } from '../lib/autoPoses';
 
 const storageKey = 'minis.character.1';
 export const CHARACTER_MIN_SIZE = 104;
@@ -8,8 +9,9 @@ export function characterSize(value: number) {
   return Math.round(Math.max(CHARACTER_MIN_SIZE, Math.min(CHARACTER_MAX_SIZE, Number.isFinite(value) ? value : 224)));
 }
 export const CHARACTER_CLIPS = ['Idle','Wave','Nod','Shake','Celebrate','Reach','Point','Stretch','Walk','Run','Sit','Crouch','Jump','Sleep','Think','Listen','Speak','PickedUp','Land','Turn','Wake','Stand','CrossLegs'] as const;
+export const ALL_CHARACTER_CLIPS = [...AUTO_EXTRA_POSES, ...CHARACTER_CLIPS] as const;
 const defaults = {
-  model: 'B1', revision: 0, size: 224, previewClip: 'Wave', previewNonce: 0, economy: true, quiet: false, voice: '', language: 'uz',
+  model: 'B1', revision: 0, size: 224, previewClip: 'Wave', previewNonce: 0, resetViewNonce: 0, economy: true, quiet: false, voice: '', language: 'uz',
   rate: 1, position: 'free', seat: 'swing', movement: true, fullscreen: true, personality: 'calm',
 };
 export type CharacterSettings = typeof defaults;
@@ -72,6 +74,11 @@ export function CharacterStudio() {
   const select = (label: string, field: 'model'|'language'|'position'|'personality'|'seat', values: string[]) =>
     <div>{label}<StudioSelect ariaLabel={label} value={s[field]} onChange={value => patch({[field]:value})}
       options={values.map(value => ({value,label:value==='B1' ? 'AUTO · B1' : value}))} /></div>;
+  const catalogLabels = new Map<string, string>(AUTO_POSE_CATALOG.map((pose) => [pose.id, pose.label]));
+  const previewOptions = [
+    ...AUTO_EXTRA_POSES.map((id) => ({ value: id, label: catalogLabels.get(id) ?? id })),
+    ...CHARACTER_CLIPS.map((value) => ({ value, label: value })),
+  ];
   return <details style={{margin:'12px 0'}}>
     <summary>Character Studio · AUTO</summary>
     <div style={{display:'grid',gap:10,gridTemplateColumns:'repeat(auto-fit,minmax(170px,1fr))',paddingTop:12}}>
@@ -80,8 +87,11 @@ export function CharacterStudio() {
       {s.position==='window' && select('Seated legs','seat',['swing','crossed'])}
       {select('Gestures','personality',['calm','playful','reserved'])}
       {s.model==='B1' && <div>Preview animation<StudioSelect ariaLabel="Preview animation" value={s.previewClip}
-        onChange={value=>patch({previewClip:value})} options={CHARACTER_CLIPS.map(value=>({value,label:value}))}/>
-        <button type="button" className="pill-btn" onClick={()=>patch({previewNonce:Date.now()})}>Play animation</button>
+        onChange={value=>patch({previewClip:value})} options={previewOptions}/>
+        <div style={{display:'flex',gap:6,flexWrap:'wrap',marginTop:6}}>
+          <button type="button" className="pill-btn" onClick={()=>patch({previewNonce:Date.now()})}>Play animation</button>
+          <button type="button" className="pill-btn" onClick={()=>patch({resetViewNonce:Date.now()})}>Center view</button>
+        </div>
       </div>}
       <label>Height · {s.size}px <input type="range" min={CHARACTER_MIN_SIZE} max={CHARACTER_MAX_SIZE} value={s.size} onChange={e=>patch({size:+e.target.value})}/></label>
       {([['movement','Animate'],['fullscreen','Hide in fullscreen'],['economy','Low power'],['quiet','Silent replies']] as const).map(([k,label]) =>

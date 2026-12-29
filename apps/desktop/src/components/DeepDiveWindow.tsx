@@ -668,8 +668,8 @@ export type VoiceTurnOutcome =
 
 const isFatalVoiceReason = (reason?: string): boolean =>
   reason === 'login_401' ||
-  reason === 'limit_429' ||
   reason === 'deepdive_limit' ||
+  reason === 'quota_exceeded' ||
   reason === 'budget' ||
   reason === 'permission';
 
@@ -774,10 +774,13 @@ export async function runDeepDiveVoiceTurn(params: {
   if (res.text) {
     onAudioCount?.();
   }
+  if (res.reason === 'limit_429') {
+    return { kind: 'error', reason: 'limit_429' };
+  }
   if (
     res.reason === 'login_401' ||
-    res.reason === 'limit_429' ||
     res.reason === 'deepdive_limit' ||
+    res.reason === 'quota_exceeded' ||
     res.reason === 'budget'
   ) {
     return { kind: 'fatal', reason: res.reason };
@@ -825,10 +828,13 @@ export async function runDeepDiveVoiceTurn(params: {
   }
   if (!started.id) {
     const reason = started.reason || 'unverified';
+    if (reason === 'limit_429') {
+      return { kind: 'error', reason };
+    }
     if (
       reason === 'login_401' ||
-      reason === 'limit_429' ||
       reason === 'deepdive_limit' ||
+      reason === 'quota_exceeded' ||
       reason === 'budget'
     ) {
       return { kind: 'fatal', reason };

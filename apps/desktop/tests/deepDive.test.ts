@@ -225,6 +225,26 @@ describe('DeepDive final turn boundary', () => {
       profile: '',
     });
     expect(outcome).toEqual({ kind: 'fatal', reason: 'deepdive_limit' });
+
+    const quotaOutcome = await runDeepDiveVoiceTurn({
+      client: { deepDive: async () => ({ id: 't-q', phase: 'error', reason: 'quota_exceeded' }) } as any,
+      id: 't-q',
+      lang: 'uz',
+      wavBase64: 'UklGRg==',
+      hwnd: 0,
+      profile: '',
+    });
+    expect(quotaOutcome).toEqual({ kind: 'fatal', reason: 'quota_exceeded' });
+
+    const transient429Outcome = await runDeepDiveVoiceTurn({
+      client: { deepDive: async () => ({ id: 't-429', phase: 'error', reason: 'limit_429' }) } as any,
+      id: 't-429',
+      lang: 'uz',
+      wavBase64: 'UklGRg==',
+      hwnd: 0,
+      profile: '',
+    });
+    expect(transient429Outcome).toEqual({ kind: 'error', reason: 'limit_429' });
   });
 
   it('keeps setup languages and lossless audio together, without cloud retry on a missing model', async () => {

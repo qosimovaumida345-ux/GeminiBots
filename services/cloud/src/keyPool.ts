@@ -189,7 +189,31 @@ export function collectEnvApiKeys(
 
 export class ApiKeyPool {
   private readonly states = new Map<string, KeyPoolState>();
+  private readonly inFlight = new Map<string, number>();
   private cursor = 0;
+
+  acquireKey(key: string): void {
+    const cleaned = key.trim();
+    if (!cleaned) return;
+    this.inFlight.set(cleaned, (this.inFlight.get(cleaned) ?? 0) + 1);
+  }
+
+  releaseKey(key: string): void {
+    const cleaned = key.trim();
+    if (!cleaned) return;
+    const next = (this.inFlight.get(cleaned) ?? 0) - 1;
+    if (next <= 0) {
+      this.inFlight.delete(cleaned);
+    } else {
+      this.inFlight.set(cleaned, next);
+    }
+  }
+
+  getInFlight(key: string): number {
+    const cleaned = key.trim();
+    if (!cleaned) return 0;
+    return this.inFlight.get(cleaned) ?? 0;
+  }
 
   getCandidateKeys(
     keys: string[],
@@ -217,6 +241,8 @@ export class ApiKeyPool {
       return !st || st.cooldownUntilMs <= nowMs;
     });
     if (healthy.length > 0) {
+      // Stable sort keeps sequential round-robin intact while spreading concurrent calls onto idle keys.
+      healthy.sort((a, b) => this.getInFlight(a) - this.getInFlight(b));
       return healthy;
     }
 
@@ -331,6 +357,7 @@ export class ApiKeyPool {
 
   reset(): void {
     this.states.clear();
+    this.inFlight.clear();
     this.cursor = 0;
   }
 }

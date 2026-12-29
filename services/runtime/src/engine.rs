@@ -10872,6 +10872,7 @@ impl RunManager {
                 .map(|(p, r)| format!("\n\nWorkspace Project Rules ({p}):\n{r}"))
                 .unwrap_or_default();
             let m_clone = m.clone();
+            let cancel_c = cancel_rx.clone();
             round1_set.spawn(async move {
                 let _ = emit_run_event_raw(
                     &db_c,
@@ -10921,34 +10922,90 @@ impl RunManager {
                 ];
                 let mut stream_acc = String::new();
                 let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                let res = chat_completion_stream(&db_c, &prov_c, &mod_c, &payload, &[], 2048, Some(0.4), |delta| {
-                    if let crate::providers::StreamDelta::Content(tok) = delta {
-                        stream_acc.push_str(&tok);
-                        if last_emit.elapsed() >= std::time::Duration::from_millis(450) {
-                            last_emit = std::time::Instant::now();
-                            let tail: String = stream_acc.chars().rev().take(180).collect::<String>().chars().rev().collect();
-                            let _ = emit_run_event_raw(
-                                &db_c,
-                                &bus_c,
-                                &run_id_c,
-                                "subagent_progress",
-                                Some(&m_clone.name),
-                                None,
-                                &format!("@{}: Round 1 drafting live...", m_clone.name),
-                                None,
-                                json!({
-                                    "task_id": tid_r1,
-                                    "bot_id": m_clone.id,
-                                    "bot_name": m_clone.name,
-                                    "phase": "drafting",
-                                    "detail": "Round 1 — drafting live position...",
-                                    "live_preview": tail,
-                                }),
-                            );
-                        }
+                let mut retry_attempt: u32 = 0;
+                let res = loop {
+                    if *cancel_c.borrow() {
+                        break Err(anyhow!("Council Round 1 canceled"));
                     }
-                })
-                .await;
+                    let permit = {
+                        let mut cw = cancel_c.clone();
+                        tokio::select! {
+                            _ = async {
+                                while !*cw.borrow() {
+                                    if cw.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => break Err(anyhow!("Council Round 1 canceled")),
+                            p = crate::team::shared_multiagent_llm_semaphore().clone().acquire_owned() => match p {
+                                Ok(permit) => permit,
+                                Err(_) => break Err(anyhow!("Council Round 1 canceled")),
+                            }
+                        }
+                    };
+                    stream_acc.clear();
+                    let attempt_res = chat_completion_stream(&db_c, &prov_c, &mod_c, &payload, &[], 2048, Some(0.4), |delta| {
+                        if let crate::providers::StreamDelta::Content(tok) = delta {
+                            stream_acc.push_str(&tok);
+                            if last_emit.elapsed() >= std::time::Duration::from_millis(450) {
+                                last_emit = std::time::Instant::now();
+                                let tail: String = stream_acc.chars().rev().take(180).collect::<String>().chars().rev().collect();
+                                let _ = emit_run_event_raw(
+                                    &db_c,
+                                    &bus_c,
+                                    &run_id_c,
+                                    "subagent_progress",
+                                    Some(&m_clone.name),
+                                    None,
+                                    &format!("@{}: Round 1 drafting live...", m_clone.name),
+                                    None,
+                                    json!({
+                                        "task_id": tid_r1,
+                                        "bot_id": m_clone.id,
+                                        "bot_name": m_clone.name,
+                                        "phase": "drafting",
+                                        "detail": "Round 1 — drafting live position...",
+                                        "live_preview": tail,
+                                    }),
+                                );
+                            }
+                        }
+                    })
+                    .await;
+                    drop(permit);
+                    match attempt_res {
+                        Ok(ok) => break Ok(ok),
+                        Err(e) if retry_attempt < 2 && !*cancel_c.borrow() => {
+                            if let Some(delay) = crate::team::classify_transient_worker_llm_error(&e, retry_attempt) {
+                                let wait_delay = crate::team::jitter_retry_delay(delay, (m_clone.idx as u64) * 17 + retry_attempt as u64);
+                                let _ = emit_run_event_raw(
+                                    &db_c,
+                                    &bus_c,
+                                    &run_id_c,
+                                    "subagent_progress",
+                                    Some(&m_clone.name),
+                                    None,
+                                    &format!("@{}: retrying Round 1 ({}/2)...", m_clone.name, retry_attempt + 1),
+                                    None,
+                                    json!({
+                                        "task_id": tid_r1,
+                                        "bot_id": m_clone.id,
+                                        "bot_name": m_clone.name,
+                                        "phase": "retrying",
+                                        "detail": format!("Transient error — retry {}/2 in {}ms", retry_attempt + 1, wait_delay.as_millis()),
+                                    }),
+                                );
+                                if !crate::team::wait_with_cancel(wait_delay, &cancel_c).await {
+                                    break Err(anyhow!("Council Round 1 canceled"));
+                                }
+                                retry_attempt += 1;
+                                continue;
+                            }
+                            break Err(e);
+                        }
+                        Err(e) => break Err(e),
+                    }
+                };
                 (m_clone, res)
             });
         }
@@ -11155,6 +11212,7 @@ impl RunManager {
                 let m_id = bot_id.clone();
                 let m_slug = slug.clone();
                 let m_name = name.clone();
+                let cancel_c = cancel_rx.clone();
                 round2_set.spawn(async move {
                     let _ = emit_run_event_raw(
                         &db_c,
@@ -11203,34 +11261,90 @@ impl RunManager {
                     ];
                     let mut stream_acc = String::new();
                     let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                    let res = chat_completion_stream(&db_c, &prov_c, &mod_c, &payload, &[], 1400, Some(0.3), |delta| {
-                        if let crate::providers::StreamDelta::Content(tok) = delta {
-                            stream_acc.push_str(&tok);
-                            if last_emit.elapsed() >= std::time::Duration::from_millis(450) {
-                                last_emit = std::time::Instant::now();
-                                let tail: String = stream_acc.chars().rev().take(180).collect::<String>().chars().rev().collect();
-                                let _ = emit_run_event_raw(
-                                    &db_c,
-                                    &bus_c,
-                                    &run_id_c,
-                                    "subagent_progress",
-                                    Some(&m_name),
-                                    None,
-                                    &format!("@{m_name}: Round 2 critique live..."),
-                                    None,
-                                    json!({
-                                        "task_id": tid_r2,
-                                        "bot_id": m_id,
-                                        "bot_name": format!("{m_name} · Critique"),
-                                        "phase": "drafting",
-                                        "detail": "Round 2 — writing peer critique...",
-                                        "live_preview": tail,
-                                    }),
-                                );
-                            }
+                    let mut retry_attempt: u32 = 0;
+                    let res = loop {
+                        if *cancel_c.borrow() {
+                            break Err(anyhow!("Council Round 2 canceled"));
                         }
-                    })
-                    .await;
+                        let permit = {
+                            let mut cw = cancel_c.clone();
+                            tokio::select! {
+                                _ = async {
+                                    while !*cw.borrow() {
+                                        if cw.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                } => break Err(anyhow!("Council Round 2 canceled")),
+                                p = crate::team::shared_multiagent_llm_semaphore().clone().acquire_owned() => match p {
+                                    Ok(permit) => permit,
+                                    Err(_) => break Err(anyhow!("Council Round 2 canceled")),
+                                }
+                            }
+                        };
+                        stream_acc.clear();
+                        let attempt_res = chat_completion_stream(&db_c, &prov_c, &mod_c, &payload, &[], 1400, Some(0.3), |delta| {
+                            if let crate::providers::StreamDelta::Content(tok) = delta {
+                                stream_acc.push_str(&tok);
+                                if last_emit.elapsed() >= std::time::Duration::from_millis(450) {
+                                    last_emit = std::time::Instant::now();
+                                    let tail: String = stream_acc.chars().rev().take(180).collect::<String>().chars().rev().collect();
+                                    let _ = emit_run_event_raw(
+                                        &db_c,
+                                        &bus_c,
+                                        &run_id_c,
+                                        "subagent_progress",
+                                        Some(&m_name),
+                                        None,
+                                        &format!("@{m_name}: Round 2 critique live..."),
+                                        None,
+                                        json!({
+                                            "task_id": tid_r2,
+                                            "bot_id": m_id,
+                                            "bot_name": format!("{m_name} · Critique"),
+                                            "phase": "drafting",
+                                            "detail": "Round 2 — writing peer critique...",
+                                            "live_preview": tail,
+                                        }),
+                                    );
+                                }
+                            }
+                        })
+                        .await;
+                        drop(permit);
+                        match attempt_res {
+                            Ok(ok) => break Ok(ok),
+                            Err(e) if retry_attempt < 2 && !*cancel_c.borrow() => {
+                                if let Some(delay) = crate::team::classify_transient_worker_llm_error(&e, retry_attempt) {
+                                    let wait_delay = crate::team::jitter_retry_delay(delay, (m_idx as u64) * 29 + retry_attempt as u64);
+                                    let _ = emit_run_event_raw(
+                                        &db_c,
+                                        &bus_c,
+                                        &run_id_c,
+                                        "subagent_progress",
+                                        Some(&m_name),
+                                        None,
+                                        &format!("@{m_name}: retrying Round 2 ({}/2)...", retry_attempt + 1),
+                                        None,
+                                        json!({
+                                            "task_id": tid_r2,
+                                            "bot_id": m_id,
+                                            "bot_name": format!("{m_name} · Critique"),
+                                            "phase": "retrying",
+                                            "detail": format!("Transient error — retry {}/2 in {}ms", retry_attempt + 1, wait_delay.as_millis()),
+                                        }),
+                                    );
+                                    if !crate::team::wait_with_cancel(wait_delay, &cancel_c).await {
+                                        break Err(anyhow!("Council Round 2 canceled"));
+                                    }
+                                    retry_attempt += 1;
+                                    continue;
+                                }
+                                break Err(e);
+                            }
+                            Err(e) => break Err(e),
+                        }
+                    };
                     (m_idx, m_id, m_slug, m_name, res)
                 });
             }

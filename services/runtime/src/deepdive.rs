@@ -7925,6 +7925,67 @@ async fn run_local_app_reflex(
 const MAX_CHECKPOINT_RETRIES_PER_TURN: usize = 2;
 const MAX_CHECKPOINT_SINGLE_WAIT_MS: u64 = 12_000;
 const MAX_CHECKPOINT_TOTAL_WAIT_MS: u64 = 18_000;
+const MAX_INITIAL_STEP_SINGLE_WAIT_MS: u64 = 5_000;
+
+fn compute_initial_step_retry_wait_ms(
+    err: &anyhow::Error,
+    initial_retries_used: usize,
+    total_wait_used_ms: u64,
+) -> Option<u64> {
+    if initial_retries_used >= 1 {
+        return None;
+    }
+    let ce = err.downcast_ref::<CloudRequestError>()?;
+    if !ce.retryable {
+        return None;
+    }
+    let r = reason(err);
+    if !matches!(
+        r,
+        "limit_429"
+            | "all_providers_cooldown"
+            | "provider_unavailable"
+            | "timeout"
+            | "waf_blocked"
+    ) {
+        return None;
+    }
+    let is_structured_transient = ce.retry_after_ms.is_some()
+        || ce.cooldown_until_ms.is_some()
+        || matches!(
+            ce.code.as_str(),
+            "all_providers_cooldown"
+                | "provider_circuit_open"
+                | "local_rate_limited"
+                | "upstream_timeout"
+                | "upstream_waf_blocked"
+                | "upstream_5xx"
+        );
+    if !is_structured_transient {
+        return None;
+    }
+    let now_ms = native::now_epoch_ms_u64();
+    let base_wait_ms = if let Some(ra) = ce.retry_after_ms {
+        ra
+    } else if let Some(until) = ce.cooldown_until_ms {
+        until.saturating_sub(now_ms)
+    } else {
+        800
+    };
+    if base_wait_ms > MAX_INITIAL_STEP_SINGLE_WAIT_MS {
+        return None;
+    }
+    let jitter_ms = if base_wait_ms == 0 {
+        0
+    } else {
+        (now_ms % 150).min(MAX_INITIAL_STEP_SINGLE_WAIT_MS.saturating_sub(base_wait_ms))
+    };
+    let wait_ms = base_wait_ms.saturating_add(jitter_ms);
+    if total_wait_used_ms.saturating_add(wait_ms) > MAX_CHECKPOINT_TOTAL_WAIT_MS {
+        return None;
+    }
+    Some(wait_ms)
+}
 
 fn compute_checkpoint_retry_wait_ms(
     step_idx: usize,
@@ -8387,6 +8448,7 @@ async fn plan_and_run_loop(
     let mut repeat_action_sig: Option<(String, String)> = None;
     let mut repeat_action_count: usize = 0;
     let mut repeat_action_outcome: String = String::new();
+    let mut initial_step_retries_used: usize = 0;
     let mut checkpoint_retries_used: usize = 0;
     let mut checkpoint_wait_used_ms: u64 = 0;
 
@@ -8489,14 +8551,29 @@ async fn plan_and_run_loop(
             match call_res {
                 Ok(resp) => break resp,
                 Err(err) => {
-                    if let Some(wait_ms) = compute_checkpoint_retry_wait_ms(
-                        step_idx,
-                        &step_history,
-                        &err,
-                        checkpoint_retries_used,
-                        checkpoint_wait_used_ms,
-                    ) {
-                        checkpoint_retries_used += 1;
+                    let retry_wait_opt = if step_idx == 0 {
+                        compute_initial_step_retry_wait_ms(
+                            &err,
+                            initial_step_retries_used,
+                            checkpoint_wait_used_ms,
+                        )
+                    } else {
+                        compute_checkpoint_retry_wait_ms(
+                            step_idx,
+                            &step_history,
+                            &err,
+                            checkpoint_retries_used,
+                            checkpoint_wait_used_ms,
+                        )
+                    };
+                    if let Some(wait_ms) = retry_wait_opt {
+                        let (retry_count_display, retry_max_display) = if step_idx == 0 {
+                            initial_step_retries_used += 1;
+                            (initial_step_retries_used, 1usize)
+                        } else {
+                            checkpoint_retries_used += 1;
+                            (checkpoint_retries_used, MAX_CHECKPOINT_RETRIES_PER_TURN)
+                        };
                         checkpoint_wait_used_ms = checkpoint_wait_used_ms.saturating_add(wait_ms);
                         let ceil_secs = ((wait_ms + 999) / 1000).max(1);
                         let now_ms = native::now_epoch_ms_u64();
@@ -8517,7 +8594,7 @@ async fn plan_and_run_loop(
                                 t.timing
                                     .attempt_count
                                     .unwrap_or(0)
-                                    .max((checkpoint_retries_used as u32) + 1),
+                                    .max((retry_count_display as u32) + 1),
                             );
                             t.set_phase("waiting");
                             t.status_label_override = Some(format!("Retrying in {ceil_secs}s"));
@@ -8527,8 +8604,8 @@ async fn plan_and_run_loop(
                             "[deepdive] transient {} at step {} checkpoint; retry {}/{} in {}ms",
                             reason(&err),
                             step_idx + 1,
-                            checkpoint_retries_used,
-                            MAX_CHECKPOINT_RETRIES_PER_TURN,
+                            retry_count_display,
+                            retry_max_display,
                             wait_ms
                         );
                         abortable_sleep_session(&id, seq, esc, wait_ms).await?;
@@ -15558,6 +15635,143 @@ mod tests {
             is_high_risk_action_for_input(&send_type, &tg_saved, "salom test deb yoz"),
             Some("message_send")
         );
+    }
+
+    #[test]
+    fn initial_step_retry_policy_accepts_structured_transients_once_and_rejects_fatal_or_bare_429() {
+        use axum::http::HeaderMap;
+        let hdrs = HeaderMap::new();
+
+        let structured_429 = anyhow::Error::new(CloudRequestError::from_response(
+            429,
+            &hdrs,
+            r#"{"code":"provider_rate_limited","retry_after_ms":120,"retryable":true}"#,
+            Some(1),
+        ));
+        let all_cooling = anyhow::Error::new(CloudRequestError::from_response(
+            429,
+            &hdrs,
+            r#"{"code":"all_providers_cooldown","retryable":true}"#,
+            Some(1),
+        ));
+        let timeout_err = anyhow::Error::new(CloudRequestError::synthetic(
+            504,
+            "upstream_timeout",
+            Some("skydive-auto"),
+            Some(1),
+            true,
+            "timeout".into(),
+        ));
+        let waf_err = anyhow::Error::new(CloudRequestError::from_response(
+            403,
+            &hdrs,
+            r#"{"code":"upstream_waf_blocked","retryable":true}"#,
+            Some(1),
+        ));
+        let quota_err = anyhow::Error::new(CloudRequestError::from_response(
+            429,
+            &hdrs,
+            r#"{"code":"quota_exceeded","retryable":false}"#,
+            Some(1),
+        ));
+        let dd_quota_err = anyhow::Error::new(CloudRequestError::from_response(
+            429,
+            &hdrs,
+            r#"{"code":"deepdive_quota_exceeded","retryable":false}"#,
+            Some(1),
+        ));
+        let login_err = anyhow::Error::new(CloudRequestError::from_response(
+            401,
+            &hdrs,
+            r#"{"code":"provider_auth_failed","retryable":false}"#,
+            Some(1),
+        ));
+        let bare_429 = anyhow::Error::new(CloudRequestError::from_response(
+            429,
+            &hdrs,
+            r#"{"error":"rate limit"}"#,
+            Some(1),
+        ));
+
+        assert!(compute_initial_step_retry_wait_ms(&structured_429, 0, 0).is_some());
+        assert!(compute_initial_step_retry_wait_ms(&structured_429, 1, 0).is_none());
+        assert!(compute_initial_step_retry_wait_ms(&all_cooling, 0, 0).is_some());
+        assert!(compute_initial_step_retry_wait_ms(&timeout_err, 0, 0).is_some());
+        assert!(compute_initial_step_retry_wait_ms(&waf_err, 0, 0).is_some());
+        assert!(compute_initial_step_retry_wait_ms(&quota_err, 0, 0).is_none());
+        assert!(compute_initial_step_retry_wait_ms(&dd_quota_err, 0, 0).is_none());
+        assert!(compute_initial_step_retry_wait_ms(&login_err, 0, 0).is_none());
+        assert!(compute_initial_step_retry_wait_ms(&bare_429, 0, 0).is_none());
+    }
+
+    #[tokio::test]
+    async fn initial_step_structured_429_retries_once_and_succeeds() {
+        let _guard = TEST_TURN_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::super::tests::test_app_state(dir.path());
+        let (url, rx) = spawn_mock_loopback_seq_with_headers(vec![
+            (
+                429,
+                vec![("x-studio-provider", "prov-rate".into())],
+                10,
+                json!({
+                    "error": "rate limited",
+                    "code": "provider_rate_limited",
+                    "retryable": true,
+                    "retry_after_ms": 40
+                }),
+            ),
+            (
+                200,
+                vec![("x-studio-provider", "prov-ok".into())],
+                10,
+                json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "tool_calls": [{
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "deepdive_propose",
+                                    "arguments": json!({"action": "done", "text": "Qayta urinish ishladi."}).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+        ]);
+        let (id, seq) = {
+            let mut t = turn();
+            t.cancel("thinking", "");
+            (t.id.clone(), t.action_seq)
+        };
+        plan_and_run_loop(
+            state,
+            id,
+            seq,
+            "Ekranni tekshir".into(),
+            0,
+            String::new(),
+            "typed".into(),
+            String::new(),
+            0,
+            Vec::new(),
+            Some(Scope::default()),
+            None,
+            PlanEndpoint::Loopback {
+                url,
+                auth_ok: true,
+                simulate_exec: true,
+            },
+        )
+        .await
+        .expect("step 0 structured 429 should retry once and succeed");
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert_eq!(sent.len(), 2, "expected 1 initial 429 + 1 successful retry");
+        let st = turn().status();
+        assert_eq!(st["answer"], "Qayta urinish ishladi.");
     }
 }
 

@@ -490,8 +490,8 @@ impl AgentTeamCoordinator {
             }
         }
 
-        // Launch asynchronous background tasks for every newly spawned teammate
-        for (mid, _, worker_ctx) in spawn_specs {
+        // Launch asynchronous background tasks for every newly spawned teammate with bounded stagger
+        for (idx, (mid, _, worker_ctx)) in spawn_specs.into_iter().enumerate() {
             self.launch_member_task(
                 session.clone(),
                 db.clone(),
@@ -499,6 +499,7 @@ impl AgentTeamCoordinator {
                 worker_ctx,
                 mid,
                 cancel_rx.clone(),
+                std::time::Duration::from_millis(200 * idx as u64),
             );
         }
 
@@ -518,10 +519,20 @@ impl AgentTeamCoordinator {
         ctx: TeamContext,
         member_id: String,
         cancel_rx: watch::Receiver<bool>,
+        initial_delay: std::time::Duration,
     ) {
         let sess_c = session.clone();
         let mid_c = member_id.clone();
         let handle = tokio::spawn(async move {
+            if !initial_delay.is_zero() && !wait_with_cancel(initial_delay, &cancel_rx).await {
+                if let Ok(mut g) = sess_c.lock() {
+                    if let Some(m) = g.members.get_mut(&mid_c) {
+                        m.status = "canceled".into();
+                    }
+                    g.notify.notify_waiters();
+                }
+                return;
+            }
             let (
                 display_name,
                 role,
@@ -931,6 +942,7 @@ impl AgentTeamCoordinator {
                 ctx,
                 member_id.clone(),
                 cancel_rx,
+                std::time::Duration::ZERO,
             );
         }
 
@@ -1196,6 +1208,28 @@ pub struct WorkerExecOutput {
 
 const WORKER_LLM_MAX_TRANSIENT_RETRIES: u32 = 2;
 const WORKER_LLM_RETRY_MAX_DELAY_MS: u64 = 8_000;
+const MULTIAGENT_LLM_MAX_CONCURRENCY: usize = 3;
+
+static MULTIAGENT_LLM_SEMAPHORE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn shared_multiagent_llm_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    MULTIAGENT_LLM_SEMAPHORE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MULTIAGENT_LLM_MAX_CONCURRENCY)))
+}
+
+/// Adds bounded 150..550ms jitter to retry delays >= 100ms so concurrent agents never retry in lockstep.
+pub(crate) fn jitter_retry_delay(base: std::time::Duration, salt: u64) -> std::time::Duration {
+    if base < std::time::Duration::from_millis(100) {
+        return base;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let jitter_ms = 150 + ((nanos ^ salt.wrapping_mul(0x9E37_79B9)) % 401);
+    base.saturating_add(std::time::Duration::from_millis(jitter_ms))
+        .min(std::time::Duration::from_millis(WORKER_LLM_RETRY_MAX_DELAY_MS))
+}
 
 /// Sleeps for `delay`, returning `false` immediately if `cancel_rx` becomes `true`.
 pub(crate) async fn wait_with_cancel(
@@ -1268,14 +1302,18 @@ pub(crate) fn classify_transient_worker_llm_error(
         ) {
             return None;
         }
-        let is_transient = matches!(ce.http_status, 429 | 503)
+        let is_transient = matches!(ce.http_status, 429 | 502 | 503 | 504)
             || matches!(
                 ce.code.as_str(),
                 "provider_rate_limited"
+                    | "local_rate_limited"
                     | "all_providers_cooldown"
                     | "provider_circuit_open"
                     | "upstream_waf_blocked"
                     | "upstream_timeout"
+                    | "upstream_5xx"
+                    | "provider_unavailable"
+                    | "upstream_network_error"
             );
         if !is_transient {
             return None;
@@ -1585,6 +1623,25 @@ pub async fn execute_scoped_worker_loop(
         let mut retry_attempt: u32 = 0;
         let resp = loop {
             let mut cw = cancel_rx.clone();
+            let permit = tokio::select! {
+                _ = async {
+                    while !*cw.borrow() {
+                        if cw.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => {
+                    was_canceled = true;
+                    break None;
+                }
+                p = shared_multiagent_llm_semaphore().clone().acquire_owned() => match p {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        was_canceled = true;
+                        break None;
+                    }
+                }
+            };
             let attempt_res = tokio::select! {
                 _ = async {
                     while !*cw.borrow() {
@@ -1593,6 +1650,7 @@ pub async fn execute_scoped_worker_loop(
                         }
                     }
                 } => {
+                    drop(permit);
                     was_canceled = true;
                     break None;
                 }
@@ -1607,6 +1665,7 @@ pub async fn execute_scoped_worker_loop(
                     |_| {},
                 ) => r,
             };
+            drop(permit);
             match attempt_res {
                 Ok(comp) => break Some(Ok(comp)),
                 Err(e) => {
@@ -1616,6 +1675,7 @@ pub async fn execute_scoped_worker_loop(
                     }
                     if retry_attempt < WORKER_LLM_MAX_TRANSIENT_RETRIES {
                         if let Some(delay) = classify_transient_worker_llm_error(&e, retry_attempt) {
+                            let wait_delay = jitter_retry_delay(delay, (_wstep as u64) * 31 + retry_attempt as u64);
                             let clean_e = summarize_html_or_http_error(None, &e.to_string());
                             emit_progress(
                                 "retrying",
@@ -1623,17 +1683,17 @@ pub async fn execute_scoped_worker_loop(
                                     "Transient error ({clean_e}) — retry {}/{} in {}ms",
                                     retry_attempt + 1,
                                     WORKER_LLM_MAX_TRANSIENT_RETRIES,
-                                    delay.as_millis()
+                                    wait_delay.as_millis()
                                 ),
                                 Some(json!({
                                     "step": _wstep + 1,
                                     "retry": retry_attempt + 1,
                                     "max_retries": WORKER_LLM_MAX_TRANSIENT_RETRIES,
-                                    "delay_ms": delay.as_millis() as u64,
+                                    "delay_ms": wait_delay.as_millis() as u64,
                                     "error": clean_e,
                                 })),
                             );
-                            if !wait_with_cancel(delay, &cancel_rx).await {
+                            if !wait_with_cancel(wait_delay, &cancel_rx).await {
                                 was_canceled = true;
                                 break None;
                             }
@@ -2930,5 +2990,63 @@ mod tests {
         assert!(out_fail.error.is_some());
         assert_eq!(out_fail.changed_files, vec!["marker.txt"]);
         assert_eq!(std::fs::read_to_string(ws.join("marker.txt")).unwrap(), "once");
+    }
+
+    #[tokio::test]
+    async fn expands_transient_codes_jitter_and_bounds_shared_multiagent_semaphore() {
+        use axum::http::HeaderMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hdrs = HeaderMap::new();
+        for (status, body, expected_ms) in [
+            (429, r#"{"code":"local_rate_limited","retry_after_ms":300}"#, 300),
+            (502, r#"{"code":"upstream_5xx","retry_after_ms":450}"#, 450),
+            (504, r#"{"code":"upstream_timeout","retry_after_ms":600}"#, 600),
+            (503, r#"{"code":"provider_unavailable","retry_after_ms":700}"#, 700),
+            (502, r#"{"code":"upstream_network_error","retry_after_ms":250}"#, 250),
+        ] {
+            let err = anyhow::Error::new(CloudRequestError::from_response(status, &hdrs, body, Some(1)));
+            assert_eq!(
+                classify_transient_worker_llm_error(&err, 0),
+                Some(std::time::Duration::from_millis(expected_ms)),
+                "expected transient retry for status={status} body={body}"
+            );
+        }
+
+        // Fast delays stay un-jittered; normal delays receive bounded 150..550ms jitter capped at 8s.
+        assert_eq!(
+            jitter_retry_delay(std::time::Duration::from_millis(25), 1),
+            std::time::Duration::from_millis(25)
+        );
+        let j = jitter_retry_delay(std::time::Duration::from_millis(500), 7);
+        assert!(j >= std::time::Duration::from_millis(650) && j <= std::time::Duration::from_millis(1050));
+        assert_eq!(
+            jitter_retry_delay(std::time::Duration::from_millis(7_900), 3),
+            std::time::Duration::from_millis(WORKER_LLM_RETRY_MAX_DELAY_MS)
+        );
+
+        // Shared semaphore bounds concurrent multi-agent LLM calls to <= 3 and releases cleanly.
+        let sem = shared_multiagent_llm_semaphore();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let sem_c = sem.clone();
+            let active_c = active.clone();
+            let peak_c = peak.clone();
+            set.spawn(async move {
+                let _permit = sem_c.acquire_owned().await.unwrap();
+                let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_c.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                active_c.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= MULTIAGENT_LLM_MAX_CONCURRENCY);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(sem.available_permits(), MULTIAGENT_LLM_MAX_CONCURRENCY);
     }
 }

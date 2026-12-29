@@ -4,6 +4,14 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { inspectCharacter, type CharacterSettings } from './CharacterStudio';
 import { watchMotion, motionFrame, cancelMotion } from '../lib/motionClock';
+import {
+  buildProceduralAutoClips,
+  applyCharSpaceBoneDelta,
+  AUTO_POSE_META_BY_ID,
+  AUTO_CALM_IDLE_POOL,
+  AUTO_PLAYFUL_IDLE_POOL,
+  AUTO_RESERVED_IDLE_POOL,
+} from '../lib/autoPoses';
 
 const gestures = ['Wave','Nod','Shake','Reach','Point','Stretch','Crouch','Jump','Turn','CrossLegs','Celebrate','Run','Laugh','Shy','Confused','Sad','Surprised','Worried','Frustrated','Determined','Delighted','Relaxed'] as const;
 const ONE_SHOT_CLIPS = new Set([
@@ -31,7 +39,24 @@ type Props = {
   speaking: boolean; viseme: string; mouthLevel: React.MutableRefObject<number | null>;
   seated: boolean; walking: boolean; walkDir?: -1 | 0 | 1; hidden?: boolean; reply: string;
   fallback: React.ReactNode;
+  forcedClip?: string; forcedTimeSec?: number; resetViewNonce?: number;
 };
+
+function pickIdlePool(personality: string) {
+  if (personality === 'playful') return AUTO_PLAYFUL_IDLE_POOL;
+  if (personality === 'reserved') return AUTO_RESERVED_IDLE_POOL;
+  return AUTO_CALM_IDLE_POOL;
+}
+
+function pickIdleDelay(personality: string) {
+  if (personality === 'playful') return 8000 + Math.random() * 5000;
+  if (personality === 'reserved') return 26000 + Math.random() * 12000;
+  return 13000 + Math.random() * 7000;
+}
+
+function isOneShotClip(name: string) {
+  return ONE_SHOT_CLIPS.has(name) || Boolean(AUTO_POSE_META_BY_ID[name]?.oneShot);
+}
 
 function dispose(root: any) {
   root?.traverse((node: any) => {
@@ -130,10 +155,23 @@ export default function AutoCharacter(props: Props) {
   const [failed, fail] = useState(false);
   const { model, size, economy, movement } = props.config;
   const orbit = useRef({ angle: 0, target: 0, pointer: -1, x: 0 });
+  const resetViewRef = useRef(props.resetViewNonce);
 
   useEffect(() => {
+    if (props.resetViewNonce !== resetViewRef.current) {
+      resetViewRef.current = props.resetViewNonce;
+      orbit.current.target = 0;
+    }
     syncLoopRef.current?.();
-  }, [props.hidden, props.config.previewNonce, props.config.size, props.seated]);
+  }, [
+    props.hidden,
+    props.config.previewNonce,
+    props.config.size,
+    props.seated,
+    props.forcedClip,
+    props.forcedTimeSec,
+    props.resetViewNonce,
+  ]);
 
   useEffect(() => {
     const canvas = ref.current;
@@ -167,6 +205,10 @@ export default function AutoCharacter(props: Props) {
       dragView.pointer = -1;
       delete canvas.dataset.orbiting;
       if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+      if (Math.abs(dragView.target) < 0.18) {
+        dragView.target = 0;
+        redraw?.();
+      }
     };
     const noMenu = (e: Event) => e.preventDefault();
     const point = (e: PointerEvent) => {
@@ -256,31 +298,40 @@ export default function AutoCharacter(props: Props) {
       light.position.set(1, 3, 4);
       scene.add(light);
 
+      character.updateMatrixWorld(true);
       mixer = new THREE.AnimationMixer(scene);
       const clips = new Map<string, any>(gltf.animations.map((a: any) => [a.name, a]));
+      for (const [name, clip] of buildProceduralAutoClips(character)) {
+        clips.set(name, clip);
+      }
+      const defaultIdle = clips.has('RelaxedIdle') ? 'RelaxedIdle' : 'Idle';
       const faces: any[] = [];
       scene.traverse((n: any) => { if (n.morphTargetDictionary) faces.push(n); });
       const head = scene.getObjectByName('Head');
+      const headBindLocal = head?.isBone ? head.quaternion.clone() : null;
+      const headBindWorld = head?.isBone ? head.getWorldQuaternion(new THREE.Quaternion()) : null;
 
       // Layer bounded angular springs over keyed braid and hem motion.
-      const springs: { bone: any; base: any; angle: number; speed: number; weight: number; side: number }[] = [];
-      // Track leg bones for natural PickedUp knee-bend & gentle Sit sway.
-      const legBones: { bone: any; base: any; kind: 'thigh' | 'shin' | 'foot'; side: number }[] = [];
+      const springs: { bone: any; base: any; bindWorld: any; angle: number; speed: number; weight: number; side: number }[] = [];
+      // Track leg bones for natural symmetric PickedUp knee-bend & gentle Sit sway.
+      const legBones: { bone: any; base: any; bindWorld: any; kind: 'thigh' | 'shin' | 'foot'; side: number }[] = [];
       if (model === 'B1') scene.traverse((bone: any) => {
         if (!bone.isBone) return;
         if (/^(Braid(Tip)?|Hem)\.?[LR]$/.test(bone.name)) {
           springs.push({
             bone,
             base: bone.quaternion.clone(),
+            bindWorld: bone.getWorldQuaternion(new THREE.Quaternion()),
             angle: 0,
             speed: 0,
             weight: bone.name.includes('Tip') ? 1 : bone.name.startsWith('Hem') ? 0.35 : 0.55,
             side: bone.name.endsWith('L') ? 1 : -1,
           });
-        } else if (/^(Thigh|Shin|Foot)\.[LR]$/.test(bone.name)) {
+        } else if (/^(Thigh|Shin|Foot)\.?[LR]$/.test(bone.name)) {
           legBones.push({
             bone,
             base: bone.quaternion.clone(),
+            bindWorld: bone.getWorldQuaternion(new THREE.Quaternion()),
             kind: bone.name.startsWith('Thigh') ? 'thigh' : bone.name.startsWith('Shin') ? 'shin' : 'foot',
             side: bone.name.endsWith('L') ? 1 : -1,
           });
@@ -289,18 +340,33 @@ export default function AutoCharacter(props: Props) {
 
       const restore = new THREE.Quaternion();
       let tracked = false, previous = '', previewNonce = 0;
+      let idlePose = '', idlePoseUntil = 0, idleNextAt = 0, lastIdlePose = '';
+      let lastPersonality = latest.current.config.personality;
+      let lastForcedKey = '';
       const thumb = document.createElement('canvas');
       thumb.width = 32;
       thumb.height = 44;
       const mask = thumb.getContext('2d', { willReadFrequently: true });
       let nextMask = 0;
 
-      const render = (now: number, freeze = false) => {
+      const render = (now: number, freezeArg = false) => {
         const p = latest.current;
         if (p.hidden) return;
+        const isForced = Boolean(p.forcedClip && clips.has(p.forcedClip));
+        const freeze = freezeArg || isForced;
         const dt = Math.min(0.08, Math.max(0.001, (now - last) / 1000));
         last = now;
-        if (!started) { started = now; blink = now + 2300; }
+        if (!started) {
+          started = now;
+          blink = now + 2300;
+          idleNextAt = now + pickIdleDelay(p.config.personality);
+        }
+        if (p.config.personality !== lastPersonality) {
+          lastPersonality = p.config.personality;
+          idlePose = '';
+          idlePoseUntil = 0;
+          idleNextAt = now + pickIdleDelay(lastPersonality);
+        }
         if (now - lastMove > 1500 || freeze) clear();
         const ease = freeze ? 1 : 1 - Math.exp(-10 * dt);
         const blinkEase = freeze ? 1 : 1 - Math.exp(-26 * dt);
@@ -310,67 +376,127 @@ export default function AutoCharacter(props: Props) {
         const cmd = lastReply !== p.reply ? gesture(p.reply) : '';
         lastReply = p.reply;
 
-        if (p.config.previewNonce !== previewNonce) {
+        if (!isForced && p.config.previewNonce !== previewNonce) {
           previewNonce = p.config.previewNonce;
           const reqPreview = p.config.previewClip;
           if (Date.now() - previewNonce < 3000 && clips.has(reqPreview)) {
             previewClip = reqPreview;
-            previewUntil = now + Math.min(5500, Math.max(1500, (clips.get(reqPreview)?.duration || 2) * 1000));
+            const metaDur = AUTO_POSE_META_BY_ID[reqPreview]?.durationSec;
+            const clipDur = metaDur ?? clips.get(reqPreview)?.duration ?? 2;
+            previewUntil = now + Math.min(6000, Math.max(1500, clipDur * 1000));
+            idlePose = '';
+            idlePoseUntil = 0;
           }
         }
-        if ((wasHeld && !p.dragging) || (wasSleeping && !sleep) || (wasSeated && !p.seated) || cmd) {
+        if (previewClip && now >= previewUntil) {
+          previewClip = '';
+          idleNextAt = now + pickIdleDelay(p.config.personality);
+        }
+        if (!isForced && ((wasHeld && !p.dragging) || (wasSleeping && !sleep) || (wasSeated && !p.seated) || cmd)) {
           transition = wasHeld ? 'Land' : wasSleeping ? 'Wake' : wasSeated ? 'Stand' : cmd;
-          until = now + 1950;
+          const trClip = clips.get(transition);
+          const trMs = transition === 'Turn' && trClip?.duration
+            ? Math.max(1950, trClip.duration * 1000 - 160)
+            : 1950;
+          until = now + trMs;
+          idlePose = '';
+          idlePoseUntil = 0;
         }
         wasHeld = p.dragging;
         wasSleeping = sleep;
         wasSeated = p.seated;
 
-        // Prioritize Character Studio previewNonce over seated/idle/mood clips.
-        const requested = freeze
-          ? (p.seated ? 'Sit' : 'Idle')
-          : p.dragging
-            ? 'PickedUp'
-            : (now < previewUntil && previewClip)
-              ? previewClip
-              : p.seated
-                ? (p.config.seat === 'crossed' ? 'CrossLegs' : 'Sit')
-                : sleep
-                  ? 'Sleep'
-                  : p.mood === 'listening'
-                    ? 'Listen'
-                    : p.speaking
-                      ? 'Speak'
-                      : p.celebrating
-                        ? 'Celebrate'
-                        : p.mood === 'working' || p.mood === 'thinking'
-                          ? 'Think'
-                          : now < until
-                            ? transition
-                            : p.walking
-                              ? 'Walk'
-                              : now - started < 1900 && p.config.personality !== 'reserved'
-                                ? 'Wave'
-                                : p.config.personality === 'playful' && (now - started) % 26000 > 24000
-                                  ? 'Stretch'
-                                  : 'Idle';
-        const next = clips.has(requested) ? requested : 'Idle';
+        const canIdleCycle = !freeze && !p.dragging && !p.seated && !sleep && !p.walking &&
+          !p.speaking && !p.celebrating && p.mood === 'idle' &&
+          now >= until && now >= previewUntil && !p.forcedClip &&
+          (now - started >= 2100 || p.config.personality === 'reserved');
 
-        if (previous !== next || freeze) {
+        if (!canIdleCycle) {
+          if (idlePose) {
+            idlePose = '';
+            idlePoseUntil = 0;
+          }
+        } else if (idlePose && now >= idlePoseUntil) {
+          idlePose = '';
+          idlePoseUntil = 0;
+          idleNextAt = now + pickIdleDelay(p.config.personality);
+        } else if (!idlePose && now >= idleNextAt) {
+          const pool = pickIdlePool(p.config.personality).filter((id) => clips.has(id));
+          const choices = pool.length > 1 ? pool.filter((id) => id !== lastIdlePose) : pool;
+          if (choices.length > 0) {
+            const chosen = choices[Math.floor(Math.random() * choices.length)];
+            idlePose = chosen;
+            lastIdlePose = chosen;
+            const durSec = AUTO_POSE_META_BY_ID[chosen]?.durationSec ?? clips.get(chosen)?.duration ?? 2.6;
+            idlePoseUntil = now + durSec * 1000;
+          } else {
+            idleNextAt = now + pickIdleDelay(p.config.personality);
+          }
+        }
+
+        // Prioritize forced QA showcase clip, then previewNonce, seated/mood/idle cycling.
+        const requested = isForced
+          ? p.forcedClip!
+          : freeze
+            ? (p.seated ? 'Sit' : defaultIdle)
+            : p.dragging
+              ? 'PickedUp'
+              : (now < previewUntil && previewClip)
+                ? previewClip
+                : p.seated
+                  ? (p.config.seat === 'crossed' ? 'CrossLegs' : 'Sit')
+                  : sleep
+                    ? 'Sleep'
+                    : p.mood === 'listening'
+                      ? 'Listen'
+                      : p.speaking
+                        ? 'Speak'
+                        : p.celebrating
+                          ? 'Celebrate'
+                          : p.mood === 'working' || p.mood === 'thinking'
+                            ? 'Think'
+                            : now < until
+                              ? transition
+                              : p.walking
+                                ? 'Walk'
+                                : now - started < 1900 && p.config.personality !== 'reserved'
+                                  ? 'Wave'
+                                  : idlePose
+                                    ? idlePose
+                                    : defaultIdle;
+        const next = clips.has(requested) ? requested : defaultIdle;
+        const activeClip = clips.get(next);
+        const forcedKey = isForced ? `${next}@${p.forcedTimeSec ?? 1.0}` : '';
+
+        if (previous !== next || (isForced && forcedKey !== lastForcedKey) || (freeze && !isForced)) {
+          const prevName = previous;
           previous = next;
-          const action = mixer.clipAction(clips.get(next));
+          lastForcedKey = forcedKey;
+          const fadeSec = (prevName === 'Turn' || AUTO_POSE_META_BY_ID[prevName]?.oneShot || AUTO_POSE_META_BY_ID[next]?.oneShot) ? 0.32 : 0.22;
+          const action = mixer.clipAction(activeClip);
           if (freeze) mixer.stopAllAction();
-          else current?.fadeOut(0.22);
-          if (ONE_SHOT_CLIPS.has(next)) {
+          else current?.fadeOut(fadeSec);
+          if (isForced) {
             action.setLoop(THREE.LoopOnce, 1);
             action.clampWhenFinished = true;
+            current = action.reset().play();
+            current.paused = true;
+            const dur = activeClip?.duration ?? 1;
+            current.time = Math.max(0, Math.min(dur, p.forcedTimeSec ?? 1.0));
           } else {
-            action.setLoop(THREE.LoopRepeat, Infinity);
-            action.clampWhenFinished = false;
+            if (isOneShotClip(next)) {
+              action.setLoop(THREE.LoopOnce, 1);
+              // Keep Turn from staying frozen 180deg backwards when it finishes.
+              action.clampWhenFinished = next !== 'Turn';
+            } else {
+              action.setLoop(THREE.LoopRepeat, Infinity);
+              action.clampWhenFinished = false;
+            }
+            current = action.reset().play();
+            current.paused = false;
+            current.setEffectiveTimeScale(next === 'Walk' ? 1.6 : next === 'Run' ? 2 : 1);
+            if (!freeze && started !== now) current.fadeIn(fadeSec);
           }
-          current = action.reset().play();
-          current.setEffectiveTimeScale(next === 'Walk' ? 1.6 : next === 'Run' ? 2 : 1);
-          if (!freeze && started !== now) current.fadeIn(0.22);
         }
 
         if (tracked) head.quaternion.copy(restore);
@@ -379,72 +505,89 @@ export default function AutoCharacter(props: Props) {
 
         mixer.update(freeze ? 0 : dt);
 
-        // Save fresh keyed pose before applying procedural secondary offsets.
+        // Save fresh keyed pose before applying character-space secondary offsets.
         for (const leg of legBones) {
           leg.base.copy(leg.bone.quaternion);
           if (freeze) continue;
           if (next === 'PickedUp') {
-            const phase = now * 0.0046 + (leg.side > 0 ? 0 : 1.35);
+            const phase = now * 0.0046 + (leg.side > 0 ? 0 : Math.PI * 0.45);
             const sway = Math.sin(phase);
             if (leg.kind === 'thigh') {
-              // Negative X lifts thigh forward (+Z), staggered gently left vs right.
-              leg.bone.rotateX((leg.side > 0 ? -0.24 : -0.34) - 0.07 * sway);
-              leg.bone.rotateZ(leg.side * 0.06 + impulse * 0.14);
+              // Negative character-space X lifts thigh forward (+Z) symmetrically with soft sway.
+              applyCharSpaceBoneDelta(leg.bone, leg.bindWorld, -0.26 - 0.06 * sway, 0, -impulse * 0.10);
             } else if (leg.kind === 'shin') {
-              // Positive X bends knee backward (-Z) naturally against gravity.
-              leg.bone.rotateX((leg.side > 0 ? 0.50 : 0.64) + 0.15 * Math.sin(phase - 0.6));
+              // Positive character-space X bends knee backward (-Z) naturally against gravity.
+              applyCharSpaceBoneDelta(leg.bone, leg.bindWorld, 0.52 + 0.14 * Math.sin(phase - 0.55), 0, 0);
             } else if (leg.kind === 'foot') {
-              leg.bone.rotateX(0.10 + 0.05 * sway);
+              applyCharSpaceBoneDelta(leg.bone, leg.bindWorld, 0.18 + 0.05 * sway, 0, 0);
             }
           } else if (next === 'Sit' && leg.kind === 'shin') {
-            leg.bone.rotateX(0.055 * Math.sin(now * 0.0024 + (leg.side > 0 ? 0 : Math.PI)));
+            applyCharSpaceBoneDelta(leg.bone, leg.bindWorld, 0.055 * Math.sin(now * 0.0024 + (leg.side > 0 ? 0 : Math.PI)), 0, 0);
           }
         }
 
         const moving = next === 'Walk' || next === 'Run';
         for (const j of springs) {
           j.base.copy(j.bone.quaternion);
-          const target = j.weight * (0.06 * lookX + 0.15 * impulse + (moving ? 0.065 * Math.sin(now * 0.006) * j.side : 0));
+          const target = j.weight * (0.06 * lookX - 0.14 * impulse + (moving ? 0.065 * Math.sin(now * 0.006) * j.side : 0));
           const steps = Math.ceil(dt * 90);
           for (let i = 0; i < steps; i++) {
             j.speed += (95 * (target - j.angle) - 15 * j.speed) * dt / steps;
             j.angle = THREE.MathUtils.clamp(j.angle + j.speed * dt / steps, -0.18, 0.18);
           }
           if (freeze) j.speed = j.angle = 0;
-          j.bone.rotateZ(j.angle);
+          else if (j.angle !== 0) applyCharSpaceBoneDelta(j.bone, j.bindWorld, 0, 0, j.angle);
         }
         impulse *= Math.exp(-7 * dt);
 
-        if (head?.isBone) {
+        if (head?.isBone && headBindWorld) {
           tracked = true;
           restore.copy(head.quaternion);
-          head.rotateY(0.12 * lookX);
-          head.rotateX(0.07 * lookY);
+          if (next === 'Listen' && headBindLocal) {
+            // Keep Listen head upright with a gentle attentive nod instead of baked sideways tilt.
+            head.quaternion.copy(headBindLocal);
+            const nod = freeze ? 0.04 : 0.055 * Math.sin(now * 0.0024) + 0.07 * lookY;
+            applyCharSpaceBoneDelta(head, headBindWorld, nod, freeze ? 0 : 0.12 * lookX, 0);
+          } else if (!freeze) {
+            applyCharSpaceBoneDelta(head, headBindWorld, 0.07 * lookY, 0.12 * lookX, 0);
+          }
         }
 
         if (now > blink + 160) blink = now + 2200 + Math.random() * 3000;
         const lid = freeze || sleep ? 0 : Math.max(0, 1 - Math.abs(now - blink - 80) / 80);
         const faceGesture = now < until && !clips.has(transition) && !freeze ? transition : '';
-        const expression = sleep
-          ? 'Sleep'
-          : p.celebrating
-            ? 'Delighted'
-            : p.mood === 'happy'
-              ? 'Happy'
-              : p.mood === 'error'
-                ? 'Worried'
-                : next === 'Listen'
-                  ? 'Listening'
-                  : next === 'Think'
-                    ? 'Thinking'
-                    : p.mood === 'waiting'
-                      ? 'Curious'
-                      : faceGesture || 'Calm';
-        const exprTarget = sleep ? 1 : 0.76 * (1 - lid * 0.65);
+        const activePoseMeta = AUTO_POSE_META_BY_ID[next];
+        const expression = isForced
+          ? (activePoseMeta?.expression || (next === 'Sleep' ? 'Sleep' : next === 'Listen' ? 'Listening' : next === 'Think' ? 'Thinking' : 'Calm'))
+          : sleep
+            ? 'Sleep'
+            : p.celebrating
+              ? 'Delighted'
+              : p.mood === 'happy'
+                ? 'Happy'
+                : p.mood === 'error'
+                  ? 'Worried'
+                  : (next !== defaultIdle && activePoseMeta?.expression)
+                    ? activePoseMeta.expression
+                    : next === 'Listen'
+                      ? 'Listening'
+                      : next === 'Think'
+                        ? 'Thinking'
+                        : p.mood === 'waiting'
+                          ? 'Curious'
+                          : faceGesture || 'Calm';
+        const exprTarget = sleep ? 1 : (isForced ? 0.84 : 0.76 * (1 - lid * 0.65));
         const weights: Record<string, number> = { [expression]: exprTarget };
+        if (next === 'SleepyYawn') {
+          const clipDur = Math.max(0.001, activeClip?.duration || 3.2);
+          const curT = isForced ? Math.max(0, Math.min(clipDur, p.forcedTimeSec ?? 1.0)) : (current?.time || 0);
+          const yawnT = Math.max(0, Math.min(1, (curT / clipDur - 0.18) / 0.56));
+          const yawnOpen = Math.sin(yawnT * Math.PI);
+          weights.O = Math.max(weights.O || 0, yawnOpen * 0.78);
+        }
         for (const side of ['.L', '.R']) {
-          weights[(lookX > 0 ? 'LookLeft' : 'LookRight') + side] = sleep ? 0 : Math.abs(lookX) * (1 - lid);
-          weights[(lookY > 0 ? 'LookDown' : 'LookUp') + side] = sleep ? 0 : Math.abs(lookY) * (1 - lid);
+          weights[(lookX > 0 ? 'LookLeft' : 'LookRight') + side] = sleep || isForced ? 0 : Math.abs(lookX) * (1 - lid);
+          weights[(lookY > 0 ? 'LookDown' : 'LookUp') + side] = sleep || isForced ? 0 : Math.abs(lookY) * (1 - lid);
         }
         if (p.speaking && !freeze) {
           const level = p.mouthLevel.current;
@@ -466,7 +609,7 @@ export default function AutoCharacter(props: Props) {
           }
           // Clamp Blink.L / Blink.R against active baked expression lids so sum never exceeds 1.0.
           const maxBlink = Math.max(0, 1 - bakedLid);
-          const blinkTarget = sleep ? 0 : Math.min(lid, maxBlink);
+          const blinkTarget = sleep || isForced ? 0 : Math.min(lid, maxBlink);
           for (const side of ['.L', '.R']) {
             const idx = dict['Blink' + side];
             if (idx === undefined) continue;
@@ -482,12 +625,17 @@ export default function AutoCharacter(props: Props) {
         }
 
         // Smoothly turn character facing yaw toward horizontal walk direction.
-        const targetYaw = moving && p.walkDir ? p.walkDir * 0.92 : 0;
+        const targetYaw = isForced ? 0 : (moving && p.walkDir ? p.walkDir * 0.92 : 0);
         walkYaw += (targetYaw - walkYaw) * (freeze ? 1 : 1 - Math.exp(-7 * dt));
         character.rotation.y = walkYaw;
 
         // Orbit the camera around the model without rotating the rig lights or anchor.
-        dragView.angle += (dragView.target - dragView.angle) * (freeze ? 1 : 1 - Math.exp(-13 * dt));
+        if (isForced) {
+          dragView.angle = 0;
+          dragView.target = 0;
+        } else {
+          dragView.angle += (dragView.target - dragView.angle) * (freeze ? 1 : 1 - Math.exp(-13 * dt));
+        }
         const radius = height * 3;
         camera.position.x = center.x + radius * Math.sin(dragView.angle);
         camera.position.z = center.z + radius * Math.cos(dragView.angle);
@@ -502,6 +650,11 @@ export default function AutoCharacter(props: Props) {
 
       const tick = (now: number) => {
         if (latest.current.hidden) {
+          frame = 0;
+          return;
+        }
+        if (latest.current.forcedClip && clips.has(latest.current.forcedClip)) {
+          render(now, true);
           frame = 0;
           return;
         }
@@ -521,7 +674,8 @@ export default function AutoCharacter(props: Props) {
           return;
         }
         last = performance.now();
-        if (manualOnly && last >= previewUntil) {
+        const hasForced = Boolean(latest.current.forcedClip && clips.has(latest.current.forcedClip));
+        if (hasForced || (manualOnly && last >= previewUntil)) {
           render(last, true);
         } else {
           frame = motionFrame(tick);
@@ -529,7 +683,8 @@ export default function AutoCharacter(props: Props) {
       };
       redraw = () => {
         if (disposed || !visible || latest.current.hidden) return;
-        if (manualOnly) render(performance.now(), true);
+        const hasForced = Boolean(latest.current.forcedClip && clips.has(latest.current.forcedClip));
+        if (manualOnly || hasForced) render(performance.now(), true);
       };
       syncLoopRef.current = updatePlayback;
 

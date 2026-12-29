@@ -561,6 +561,24 @@ export class ProviderCircuitBreaker {
   private readonly records = new Map<UpstreamProviderId, BreakerRecord>();
   private readonly rapidSamples = new Map<string,{ ms:number; at:number }>();
   private readonly limitedUntil = new Map<UpstreamProviderId,number>();
+  private readonly inFlight = new Map<UpstreamProviderId, number>();
+
+  acquireInFlight(provider: UpstreamProviderId): void {
+    this.inFlight.set(provider, (this.inFlight.get(provider) ?? 0) + 1);
+  }
+
+  releaseInFlight(provider: UpstreamProviderId): void {
+    const next = (this.inFlight.get(provider) ?? 0) - 1;
+    if (next <= 0) {
+      this.inFlight.delete(provider);
+    } else {
+      this.inFlight.set(provider, next);
+    }
+  }
+
+  getInFlight(provider: UpstreamProviderId): number {
+    return this.inFlight.get(provider) ?? 0;
+  }
 
   observeRapid(
     provider: UpstreamProviderId,
@@ -760,6 +778,7 @@ export class ProviderCircuitBreaker {
         rec.consecutiveFailures = 0;
       }
       this.limitedUntil.delete(provider);
+      this.inFlight.delete(provider);
       this.rapidSamples.delete(`${provider}/vision`);
       this.rapidSamples.delete(`${provider}/text`);
       if (provider === 'nvidia_nim') nimKeyPool.reset();
@@ -775,6 +794,7 @@ export class ProviderCircuitBreaker {
       rec.consecutiveFailures = 0;
     }
     this.limitedUntil.clear();
+    this.inFlight.clear();
     this.rapidSamples.clear();
     nimKeyPool.reset();
     geminiKeyPool.reset();
@@ -1159,6 +1179,7 @@ export interface MultiProviderDispatchResult {
   retryAfterMs?: number | null;
   cooldownUntilMs?: number | null;
   providerCooldowns?: Record<string, number>;
+  attemptTrace?: string[];
   noProvidersConfigured: boolean;
 }
 
@@ -1447,6 +1468,27 @@ async function checkFirstOutput(
   }
 }
 
+export function selectDeepDiveKeys(
+  provider: UpstreamProviderId,
+  allowedKeys: string[],
+): string[] {
+  if (provider === 'groq_free') {
+    return allowedKeys.slice(0, 3);
+  }
+  if (provider === 'gemini_free') {
+    if (allowedKeys.length <= 2) {
+      return allowedKeys;
+    }
+    const firstAiza = allowedKeys.find((k) => !isVertexExpressKey(k));
+    const firstVertex = allowedKeys.find((k) => isVertexExpressKey(k));
+    if (firstAiza !== undefined && firstVertex !== undefined) {
+      return [firstAiza, firstVertex];
+    }
+    return allowedKeys.slice(0, 2);
+  }
+  return allowedKeys.slice(0, 2);
+}
+
 export async function dispatchMultiProviderChat(params: {
   fetchFn: typeof fetch;
   body: Record<string, unknown>;
@@ -1509,6 +1551,7 @@ export async function dispatchMultiProviderChat(params: {
       retryAfterMs: null,
       cooldownUntilMs: null,
       providerCooldowns: {},
+      attemptTrace: [],
       noProvidersConfigured: true,
     };
   }
@@ -1516,24 +1559,55 @@ export async function dispatchMultiProviderChat(params: {
   let candidateProviders = isPinned
     ? configured
     : configured.filter((p) => !params.breaker.isOpen(p, nowMs));
+  let effectiveNowMs = nowMs;
   if (deepdive) {
     candidateProviders = candidateProviders.filter(
-      (p) => !params.breaker.rapidLimited(p, nowMs) && !params.breaker.isOpen(p, nowMs),
+      (p) => !params.breaker.rapidLimited(p, effectiveNowMs) && !params.breaker.isOpen(p, effectiveNowMs),
     );
     if (!candidateProviders.length) {
-      const blocked = configured.map((p) => params.breaker.blockedStatus(p, nowMs));
+      let providerCooldowns = params.breaker.getProviderCooldowns(configured, effectiveNowMs);
+      let cooldownValues = Object.values(providerCooldowns).filter((v) => v > 0);
+      let soonestReadyMs =
+        cooldownValues.length > 0
+          ? Math.min(...cooldownValues)
+          : DEFAULT_PROVIDER_429_COOLDOWN_MS;
+      if (
+        params.nowMs === undefined &&
+        !params.signal?.aborted &&
+        soonestReadyMs > 0 &&
+        soonestReadyMs <= 3_500
+      ) {
+        await sleepWithAbort(soonestReadyMs + 50, params.signal);
+        effectiveNowMs = Date.now();
+        if (!params.signal?.aborted) {
+          candidateProviders = configured.filter(
+            (p) => !params.breaker.rapidLimited(p, effectiveNowMs) && !params.breaker.isOpen(p, effectiveNowMs),
+          );
+          if (!candidateProviders.length) {
+            providerCooldowns = params.breaker.getProviderCooldowns(configured, effectiveNowMs);
+            cooldownValues = Object.values(providerCooldowns).filter((v) => v > 0);
+            soonestReadyMs =
+              cooldownValues.length > 0
+                ? Math.min(...cooldownValues)
+                : DEFAULT_PROVIDER_429_COOLDOWN_MS;
+          }
+        }
+      }
+    }
+    if (!candidateProviders.length) {
+      const blocked = configured.map((p) => params.breaker.blockedStatus(p, effectiveNowMs));
       const has429 = blocked.includes(429);
       const status = has429 ? 429 : 503;
       const errorCode: CloudChatErrorCode = has429
         ? 'all_providers_cooldown'
         : 'provider_circuit_open';
-      const providerCooldowns = params.breaker.getProviderCooldowns(configured, nowMs);
+      const providerCooldowns = params.breaker.getProviderCooldowns(configured, effectiveNowMs);
       const cooldownValues = Object.values(providerCooldowns).filter((v) => v > 0);
       const soonestReadyMs =
         cooldownValues.length > 0
           ? Math.min(...cooldownValues)
           : DEFAULT_PROVIDER_429_COOLDOWN_MS;
-      const cooldownUntilMs = nowMs + soonestReadyMs;
+      const cooldownUntilMs = effectiveNowMs + soonestReadyMs;
       const retryAfterSec = Math.max(1, Math.ceil(soonestReadyMs / 1000));
       const message = has429
         ? `All AI providers are cooling down after rate limits. Retry in ${retryAfterSec}s.`
@@ -1566,6 +1640,7 @@ export async function dispatchMultiProviderChat(params: {
         retryAfterMs: soonestReadyMs,
         cooldownUntilMs,
         providerCooldowns,
+        attemptTrace: [],
         noProvidersConfigured: false,
       };
     }
@@ -1623,7 +1698,7 @@ export async function dispatchMultiProviderChat(params: {
       // so an untried route is never assigned a synthetic latency.
       const order: UpstreamProviderId[] = ['cloudflare_ai','groq_free','gemini_free','zai_free','nvidia_nim','opencode'];
       candidateProviders.sort((a,b)=>order.indexOf(a)-order.indexOf(b));
-      const samples = candidateProviders.map((p,i)=>({p,i,ms:params.breaker.rapidLatency(p,!!params.hasImages,nowMs)}))
+      const samples = candidateProviders.map((p,i)=>({p,i,ms:params.breaker.rapidLatency(p,!!params.hasImages,effectiveNowMs)}))
         .filter(x=>x.ms!==undefined);
       const sorted = [...samples].sort((a,b)=>a.ms! - b.ms!);
       samples.forEach(({i},j)=>{ candidateProviders[i]=sorted[j].p; });
@@ -1631,11 +1706,34 @@ export async function dispatchMultiProviderChat(params: {
       candidateProviders.sort((a, b) => Number(b === 'gemini_free') - Number(a === 'gemini_free'));
     }
   }
+  if (!isPinned && !overrideModel && candidateProviders.length > 1) {
+    const hasActiveLoad = candidateProviders.some((p) => params.breaker.getInFlight(p) > 0);
+    if (hasActiveLoad) {
+      candidateProviders.sort((a, b) => {
+        const aKeys = Math.max(1, getProviderApiKeysAndPool(a, env).keys.length);
+        const bKeys = Math.max(1, getProviderApiKeysAndPool(b, env).keys.length);
+        return (params.breaker.getInFlight(a) / aKeys) - (params.breaker.getInFlight(b) / bKeys);
+      });
+    }
+  }
   const dispatchStartMs = Date.now();
   const deadline = dispatchStartMs + (rapid ? 18_000 : deep ? 40_000 : 25_000);
   let lastAttemptWafBlocked = false;
   let failedAttemptCount = 0;
   let allFailedWaf = true;
+  const attemptTrace: string[] = [];
+  const pushAttemptTrace = (
+    provider: UpstreamProviderId,
+    model: string,
+    statusTag: string,
+    elapsedMs: number,
+  ) => {
+    if (attemptTrace.length < 12) {
+      attemptTrace.push(
+        `${provider}:${model}:${statusTag}@${Math.max(0, Math.round(elapsedMs))}ms`,
+      );
+    }
+  };
 
   for (let pIdx = 0; pIdx < candidateProviders.length; pIdx++) {
     const provider = candidateProviders[pIdx];
@@ -1643,7 +1741,7 @@ export async function dispatchMultiProviderChat(params: {
     const { keys: allKeys, pool } = getProviderApiKeysAndPool(provider, env);
     if (allKeys.length === 0) continue;
     const keyMultiplier = Math.max(1, allKeys.length);
-    const candidateKeys = pool ? pool.getCandidateKeys(allKeys, nowMs) : allKeys;
+    const candidateKeys = pool ? pool.getCandidateKeys(allKeys, effectiveNowMs) : allKeys;
     if (candidateKeys.length === 0) continue;
     const baseUrl = getProviderBaseUrl(provider, env);
     const defaultModels =
@@ -1701,6 +1799,15 @@ export async function dispatchMultiProviderChat(params: {
     if (rapid && provider === 'gemini_free' && !usableOverride) {
       models = [...DEEPDIVE_FLASH].filter((m) => isModelCapable(provider, m, params.hasImages, hasTools));
     }
+    if (deepdive && provider === 'nvidia_nim' && !usableOverride && params.hasImages) {
+      const fastNimVisionOrder = [
+        'nvidia/nemotron-3.5-super-vl-120b-a12b',
+        'qwen/qwen4-35b-a3b',
+      ];
+      models = fastNimVisionOrder.filter(
+        (m) => models.includes(m) && isModelCapable(provider, m, params.hasImages, hasTools),
+      );
+    }
     if (
       deepdive &&
       (provider === 'cloudflare_ai' || provider === 'nvidia_nim' || provider === 'gemini_free')
@@ -1718,7 +1825,7 @@ export async function dispatchMultiProviderChat(params: {
     }
     if (deadline - Date.now() <= 0) break;
     const preAllowedKeys = candidateKeys.filter((k) => !authFailedKeys.has(k));
-    const preUsableKeys = deepdive ? preAllowedKeys.slice(0, 2) : preAllowedKeys;
+    const preUsableKeys = deepdive ? selectDeepDiveKeys(provider, preAllowedKeys) : preAllowedKeys;
     if (preUsableKeys.length === 0) continue;
     // Consume one rateLimiter token per provider attempt slot (never double-charge model fallbacks).
     if (!rateLimiter.tryConsume(provider, effectiveNow(), 1, keyMultiplier)) {
@@ -1748,7 +1855,7 @@ export async function dispatchMultiProviderChat(params: {
       const remainingAtModel = deadline - Date.now();
       if (remainingAtModel <= 0) break;
       const allowedKeys = candidateKeys.filter(k => !authFailedKeys.has(k));
-      const usableKeys = deepdive ? allowedKeys.slice(0, 2) : allowedKeys;
+      const usableKeys = deepdive ? selectDeepDiveKeys(provider, allowedKeys) : allowedKeys;
       if (usableKeys.length === 0) break;
 
       const payload =
@@ -1783,13 +1890,27 @@ export async function dispatchMultiProviderChat(params: {
           }
           params.signal.addEventListener('abort', onOuterAbort, { once: true });
         }
-        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, rapid ? 6500 : deep ? 12_000 : 8_000);
+        const rapidAttemptCapMs = provider === 'gemini_free' ? 8_500 : 6_500;
+        const attemptTimeoutMs = Math.min(
+          remaining,
+          params.firstOutputTimeoutMs ?? Infinity,
+          rapid ? rapidAttemptCapMs : deep ? 12_000 : 8_000,
+        );
         const attemptTimer = setTimeout(() => {
           attemptController.abort(new Error(`Upstream attempt timed out after ${attemptTimeoutMs}ms`));
         }, attemptTimeoutMs);
         if (typeof (attemptTimer as any)?.unref === 'function') (attemptTimer as any).unref();
         let keepAbortWired = false;
         let activeModel = modelId;
+        pool?.acquireKey(apiKey);
+        params.breaker.acquireInFlight(provider);
+        let leaseReleased = false;
+        const releaseLease = () => {
+          if (leaseReleased) return;
+          leaseReleased = true;
+          pool?.releaseKey(apiKey);
+          params.breaker.releaseInFlight(provider);
+        };
 
         try {
           const isVertexKey = provider === 'gemini_free' && isVertexExpressKey(apiKey);
@@ -1962,7 +2083,10 @@ export async function dispatchMultiProviderChat(params: {
               attemptController.signal,
               rapid && params.effectiveEffort === 'off',
               idleTimeoutMs,
-              () => params.signal?.removeEventListener('abort', onOuterAbort),
+              () => {
+                releaseLease();
+                params.signal?.removeEventListener('abort', onOuterAbort);
+              },
             );
           }
           const latencyMs = Date.now() - started;
@@ -2011,6 +2135,12 @@ export async function dispatchMultiProviderChat(params: {
           const errPreview = await resp.text().catch(() => '');
           const errContentType = resp.headers.get('content-type') || '';
           const wafBlockedHere = isUpstreamWafOrHtmlBlock(resp.status, errContentType, errPreview);
+          pushAttemptTrace(
+            provider,
+            activeModel,
+            wafBlockedHere ? 'waf' : resp.status === 504 ? 'timeout' : String(resp.status),
+            latencyMs,
+          );
           failedAttemptCount += 1;
           lastAttemptWafBlocked = wafBlockedHere;
           if (!wafBlockedHere) {
@@ -2149,6 +2279,7 @@ export async function dispatchMultiProviderChat(params: {
             retryAfterMs: lastRetryAfterMs,
             cooldownUntilMs: null,
             providerCooldowns: params.breaker.getProviderCooldowns(configured, attemptTs),
+            attemptTrace,
             noProvidersConfigured: false,
           };
         } catch (err) {
@@ -2168,6 +2299,7 @@ export async function dispatchMultiProviderChat(params: {
           lastModel = activeModel;
           lastNetworkErr = attemptController.signal.reason ?? err;
           if (attemptController.signal.aborted) {
+            pushAttemptTrace(provider, activeModel, 'timeout', Date.now() - started);
             pool?.recordFailure(apiKey, 0, null, attemptTs);
             providerErroredStatus = 504;
             providerErrSummary = 'First output timed out';
@@ -2188,6 +2320,7 @@ export async function dispatchMultiProviderChat(params: {
             break;
           }
           lastResp = null;
+          pushAttemptTrace(provider, activeModel, 'net_err', Date.now() - started);
           lastTimedOut = false;
           lastErrorCode = 'upstream_network_error';
           lastRetryable = true;
@@ -2200,6 +2333,7 @@ export async function dispatchMultiProviderChat(params: {
         } finally {
           clearTimeout(attemptTimer);
           if (!keepAbortWired) {
+            releaseLease();
             params.signal?.removeEventListener('abort', onOuterAbort);
           }
         }
@@ -2303,6 +2437,7 @@ export async function dispatchMultiProviderChat(params: {
       retryAfterMs: null,
       cooldownUntilMs: null,
       providerCooldowns,
+      attemptTrace,
       noProvidersConfigured: false,
     };
   }
@@ -2344,6 +2479,7 @@ export async function dispatchMultiProviderChat(params: {
     retryAfterMs: resolvedRetryAfterMs,
     cooldownUntilMs: resolvedCooldownUntilMs,
     providerCooldowns,
+    attemptTrace,
     noProvidersConfigured: false,
   };
 }

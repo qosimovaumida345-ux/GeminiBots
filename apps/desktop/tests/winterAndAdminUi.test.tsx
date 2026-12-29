@@ -462,6 +462,42 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     expect(teamHtml).toContain('data-testid="subagent-activity-log"');
     expect(teamHtml).toContain('$ npm run test:desktop');
     expect(teamHtml).toContain('Read services/runtime/src/engine.rs');
+
+    const laneStatesHtml = renderToStaticMarkup(
+      React.createElement(LivePlanAndSubagents, {
+        planSteps: [],
+        subagents: [
+          {
+            task_id: 't_done',
+            bot_name: 'Done Bot',
+            status: 'completed',
+            current_phase: 'tool_started',
+            current_action: 'Should stay hidden',
+          },
+          {
+            task_id: 't_retry',
+            bot_name: 'Retry Bot',
+            status: 'running',
+            current_phase: 'retrying',
+            current_action: 'Transient 429 — retry 1/2 in 1200ms',
+          },
+          {
+            task_id: 't_fail',
+            bot_name: 'Fail Bot',
+            status: 'failed',
+            current_phase: 'error',
+            current_action: 'Hidden when failed',
+          },
+        ],
+      }),
+    );
+    expect(laneStatesHtml).toContain('data-status="completed"');
+    expect(laneStatesHtml).toContain('data-status="failed"');
+    expect(laneStatesHtml).toContain('subagent-live-action is-retrying');
+    expect(laneStatesHtml).not.toContain('Should stay hidden');
+    expect(laneStatesHtml).not.toContain('Hidden when failed');
+    const failLaneSlice = laneStatesHtml.slice(laneStatesHtml.indexOf('data-status="failed"'));
+    expect(failLaneSlice).not.toContain('var(--ok)');
   });
 
   it('supports v1.1.0 Admin Live Routing panel, glacial freeze chat overlay, composable Cloud modes, live Steer client, and streaming deltas', async () => {

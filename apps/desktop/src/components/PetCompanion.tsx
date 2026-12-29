@@ -1,4 +1,5 @@
-import { useCharacter, characterSize, readCharacter } from './CharacterStudio';
+import { useCharacter, characterSize, readCharacter, type CharacterSettings } from './CharacterStudio';
+import { AUTO_EXTRA_POSES, AUTO_POSE_CATALOG } from '../lib/autoPoses';
 import { useCompanionSurface, computeSeatMetrics } from './companionSurface';
 import { stopActiveAudio } from '../lib/voiceRecorder';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -12,6 +13,8 @@ import {
   ExternalLink,
   GripHorizontal,
   Mic,
+  RotateCcw,
+  Sparkles,
   X,
 } from 'lucide-react';
 import {
@@ -170,7 +173,151 @@ export function buildClipboardMicroReply(rawText: string, mode: ClipboardMode): 
   return `**${kindLabel}** (${lineCount} line${lineCount > 1 ? 's' : ''}, ${text.length} chars):\n\n\`${preview}\``;
 }
 
+const AUTO_POSE_SHORT_LABELS: Record<string, string> = {
+  RelaxedIdle: 'Idle',
+  PeaceSign: 'Peace',
+  HandsOnHips: 'Hips',
+  Salute: 'Salute',
+  Bow: 'Bow',
+  HeartCheer: 'Cheer',
+  CatPaws: 'Cat Paws',
+  ShyFidget: 'Shy',
+  DeepThink: 'Think',
+  LookAround: 'Look',
+  CozyStretch: 'Stretch',
+  HappyBounce: 'Bounce',
+  VictorySpin: 'Spin',
+  DanceSway: 'Dance',
+  GreetingWave: 'Wave',
+  SleepyYawn: 'Yawn',
+};
+
+const AUTO_POSE_DRAWER_ORDER: readonly string[] = [
+  'PeaceSign',
+  'GreetingWave',
+  'HandsOnHips',
+  'Salute',
+  'Bow',
+  'CatPaws',
+  'HeartCheer',
+  'DanceSway',
+  'VictorySpin',
+  'CozyStretch',
+  'HappyBounce',
+  'ShyFidget',
+  'DeepThink',
+  'LookAround',
+  'SleepyYawn',
+  'RelaxedIdle',
+];
+
+const AUTO_POSE_SHOWCASE_ITEMS: readonly { clip: string; timeSec: number; fallbackLabel: string }[] = [
+  { clip: 'RelaxedIdle', timeSec: 1.0, fallbackLabel: 'Relaxed Idle' },
+  { clip: 'PeaceSign', timeSec: 1.3, fallbackLabel: 'Peace Sign' },
+  { clip: 'HandsOnHips', timeSec: 1.4, fallbackLabel: 'Hands on Hips' },
+  { clip: 'Salute', timeSec: 1.2, fallbackLabel: 'Salute' },
+  { clip: 'Bow', timeSec: 1.25, fallbackLabel: 'Bow' },
+  { clip: 'CatPaws', timeSec: 1.3, fallbackLabel: 'Cat Paws' },
+  { clip: 'HeartCheer', timeSec: 1.2, fallbackLabel: 'Heart Cheer' },
+  { clip: 'CozyStretch', timeSec: 1.4, fallbackLabel: 'Cozy Stretch' },
+  { clip: 'DanceSway', timeSec: 0.8, fallbackLabel: 'Dance Sway' },
+];
+
+const SHOWCASE_AUTO_CONFIG: CharacterSettings = {
+  model: 'B1',
+  revision: 0,
+  size: 200,
+  previewClip: 'Wave',
+  previewNonce: 0,
+  resetViewNonce: 0,
+  economy: true,
+  quiet: true,
+  voice: '',
+  language: 'uz',
+  rate: 1,
+  position: 'free',
+  seat: 'swing',
+  movement: true,
+  fullscreen: false,
+  personality: 'calm',
+};
+
+function getAutoPoseDrawerItems() {
+  const byId = new Map<string, (typeof AUTO_POSE_CATALOG)[number]>(
+    AUTO_POSE_CATALOG.map((pose) => [pose.id, pose]),
+  );
+  const ordered = AUTO_POSE_DRAWER_ORDER.filter((id) => byId.has(id)).map((id) => byId.get(id)!);
+  for (const id of AUTO_EXTRA_POSES) {
+    if (!ordered.some((p) => p.id === id) && byId.has(id)) ordered.push(byId.get(id)!);
+  }
+  return ordered;
+}
+
+const AutoPoseShowcase: React.FC = () => {
+  const mouthLevel = useRef<number | null>(null);
+  const catalogById = useMemo(
+    () => new Map<string, (typeof AUTO_POSE_CATALOG)[number]>(AUTO_POSE_CATALOG.map((pose) => [pose.id, pose])),
+    [],
+  );
+
+  return (
+    <main className="auto-pose-showcase" data-testid="auto-pose-showcase">
+      <header className="auto-pose-showcase-header">
+        <span className="auto-pose-showcase-badge">QA</span>
+        <h1>AUTO · B1 Anime Pose Gallery</h1>
+      </header>
+      <section className="auto-pose-showcase-grid" aria-label="AUTO B1 anime pose showcase">
+        {AUTO_POSE_SHOWCASE_ITEMS.map((item) => {
+          const meta = catalogById.get(item.clip);
+          const label = meta?.label ?? item.fallbackLabel;
+          return (
+            <article className="auto-pose-showcase-card" key={item.clip} data-pose={item.clip}>
+              <div className="auto-pose-showcase-canvas-wrap">
+                <React.Suspense fallback={<span className="auto-pose-showcase-loading">Loading…</span>}>
+                  <AutoCharacter
+                    config={SHOWCASE_AUTO_CONFIG}
+                    mood="idle"
+                    celebrating={false}
+                    dragging={false}
+                    speaking={false}
+                    viseme=""
+                    mouthLevel={mouthLevel}
+                    seated={false}
+                    walking={false}
+                    hidden={false}
+                    reply=""
+                    forcedClip={item.clip}
+                    forcedTimeSec={item.timeSec}
+                    resetViewNonce={0}
+                    fallback={<span className="auto-pose-showcase-loading">Unavailable</span>}
+                  />
+                </React.Suspense>
+              </div>
+              <div className="auto-pose-showcase-meta">
+                <span className="auto-pose-showcase-label">{label}</span>
+                <span className="auto-pose-showcase-sub">
+                  {item.clip} · {item.timeSec.toFixed(2).replace(/0$/, '')}s
+                </span>
+              </div>
+            </article>
+          );
+        })}
+      </section>
+    </main>
+  );
+};
+
 export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
+  initialPet = null,
+}) => {
+  const isPoseShowcase =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('auto_pose_showcase') === '1';
+  if (isPoseShowcase) return <AutoPoseShowcase />;
+  return <PetCompanionStage initialPet={initialPet} />;
+};
+
+const PetCompanionStage: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   initialPet = null,
 }) => {
   const clientRef = useRef<RuntimeApiClient | null>(null);
@@ -253,6 +400,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   });
 
   const [clipOpen, setClipOpen] = useState(false);
+  const [poseDrawerOpen, setPoseDrawerOpen] = useState(false);
   const [clipBusy, setClipBusy] = useState(false);
   const [clipText, setClipText] = useState('');
   const [clipMode, setClipMode] = useState<ClipboardMode>('explain');
@@ -481,17 +629,17 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     };
   }, []);
 
-  // Pointer-drag inertia tilt physics (±8deg)
+  // Pointer-drag inertia tilt physics (±8deg); completely disabled for AUTO 3D companion.
   const ensureDragLoop = useCallback(() => {
     const dp = dragPhysRef.current;
-    if (dp.rafId || dp.reducedMotion) return;
+    if (dp.rafId || dp.reducedMotion || autoRef.current) return;
     let prevMs = performance.now();
 
     const step = (nowMs: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (nowMs - prevMs) / 1000));
       prevMs = nowMs;
 
-      if (dp.reducedMotion) {
+      if (dp.reducedMotion || autoRef.current) {
         dp.tilt = 0;
         dp.targetTilt = 0;
         dp.rafId = 0;
@@ -528,6 +676,19 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
 
   const autoRef = useRef(auto);
   autoRef.current = auto;
+  useEffect(() => {
+    if (!auto) return;
+    const dp = dragPhysRef.current;
+    if (dp.rafId) {
+      cancelAnimationFrame(dp.rafId);
+      dp.rafId = 0;
+    }
+    dp.tilt = 0;
+    dp.targetTilt = 0;
+    if (dragTiltWrapRef.current) {
+      dragTiltWrapRef.current.style.transform = 'rotate(0deg)';
+    }
+  }, [auto]);
   const saveConfigRef = useRef(saveConfig);
   saveConfigRef.current = saveConfig;
   const configPosRef = useRef(config.position);
@@ -541,7 +702,13 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     setDragging(true);
     dp.dragging = true;
     dp.lastX = clientX;
-    if (!dp.reducedMotion) {
+    if (isAuto) {
+      dp.tilt = 0;
+      dp.targetTilt = 0;
+      if (dragTiltWrapRef.current) {
+        dragTiltWrapRef.current.style.transform = 'rotate(0deg)';
+      }
+    } else if (!dp.reducedMotion) {
       dp.targetTilt = -2.4;
       ensureDragLoop();
     }
@@ -585,6 +752,14 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       }
       const dp = dragPhysRef.current;
       if (!dp.dragging || dp.reducedMotion) return;
+      if (autoRef.current) {
+        dp.tilt = 0;
+        dp.targetTilt = 0;
+        if (dragTiltWrapRef.current) {
+          dragTiltWrapRef.current.style.transform = 'rotate(0deg)';
+        }
+        return;
+      }
       const dx = e.clientX - dp.lastX;
       dp.lastX = e.clientX;
       dp.targetTilt = Math.max(-8, Math.min(8, dx * 0.65));
@@ -733,6 +908,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     setMacroError('');
     setMacroNotice('');
     setClipOpen(false);
+    setPoseDrawerOpen(false);
     setHandsfreeStage('listening');
     setHandsfreeText('Listening...');
 
@@ -991,6 +1167,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
 
   const handleCaptureScreenMacro = async () => {
     markActivity();
+    setPoseDrawerOpen(false);
     setMacroBusy(true);
     setMacroError('');
     setMacroNotice('');
@@ -1104,12 +1281,14 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
 
   const handleOpenChat = async () => {
     markActivity();
+    setPoseDrawerOpen(false);
     const convId = pet?.run?.conversation_id || pet?.latest_reply?.conversation_id || null;
     await openMainWindowFromPet(convId);
   };
 
   const handleHidePet = async (e: React.MouseEvent) => {
     stopVoice();
+    setPoseDrawerOpen(false);
     e.stopPropagation();
     await setPetWindowVisible(false);
   };
@@ -1124,6 +1303,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
 
   const handleAnalyzeClipboardClick = async (modeOverride?: ClipboardMode) => {
     markActivity();
+    setPoseDrawerOpen(false);
     if (modeOverride) {
       setClipMode(modeOverride);
     }
@@ -1200,9 +1380,31 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     petVisible,
     seatRatio,
   );
+  const bubbleVisible =
+    clipOpen ||
+    handsfreeStage !== 'idle' ||
+    Boolean(macroError) ||
+    Boolean(macroNotice) ||
+    showWorking ||
+    showReplyBubble;
   useEffect(() => {
-    if (!petVisible || surface.hidden) stopVoice();
+    if (!petVisible || surface.hidden) {
+      stopVoice();
+      setPoseDrawerOpen(false);
+    }
   }, [petVisible, surface.hidden, stopVoice]);
+  useEffect(() => {
+    if (!auto || bubbleVisible) setPoseDrawerOpen(false);
+  }, [auto, bubbleVisible]);
+  useEffect(() => {
+    if (!poseDrawerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPoseDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [poseDrawerOpen]);
+  const poseDrawerItems = useMemo(() => getAutoPoseDrawerItems(), []);
   const avatarNode = (
     <GeminiBot3D shape={avatar.shape} finish={avatar.finish} mood={effectiveMood}
       size={104} interactive celebrating={celebrating} label={pet?.bot_name || 'Gemini'} />
@@ -1213,7 +1415,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       style={auto && surface.hidden ? { visibility: 'hidden' } : undefined}
       data-testid="pet-companion-stage"
       data-mood={effectiveMood}
-      data-controls={(hovering && !dragging) || macroBusy || speaking || handsfreeStage==='listening' ? 'shown' : 'hidden'}
+      data-controls={(hovering && !dragging) || macroBusy || speaking || handsfreeStage==='listening' || poseDrawerOpen ? 'shown' : 'hidden'}
       data-celebrating={celebrating ? 'true' : 'false'}
       onMouseEnter={() => {
         clearTimeout(leaveTimer.current);
@@ -1394,7 +1596,11 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
           </div>
         )}
         <div className={auto ? 'auto-body' : `pet-float-motion ${effectiveMood}`}>
-          <div ref={dragTiltWrapRef} className="pet-drag-tilt">
+          <div
+            ref={dragTiltWrapRef}
+            className="pet-drag-tilt"
+            style={auto ? { transform: 'rotate(0deg)' } : undefined}
+          >
             {auto ? <React.Suspense fallback={<span role="status">Loading AUTO…</span>}>
               {hasBeenShown && (
                 <AutoCharacter
@@ -1411,6 +1617,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
                   walkDir={surface.walkDir}
                   hidden={!petVisible || surface.hidden}
                   reply={pet?.latest_reply?.preview || ''}
+                  resetViewNonce={config.resetViewNonce}
                   fallback={avatarNode}
                 />
               )}
@@ -1418,6 +1625,53 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
           </div>
         </div>
       </div>
+
+      {auto && poseDrawerOpen && (
+        <div
+          className="auto-pose-drawer"
+          role="dialog"
+          aria-label="AUTO anime poses"
+          data-testid="auto-pose-drawer"
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onWheel={(e) => e.stopPropagation()}
+        >
+          <div className="auto-pose-drawer-head">
+            <span className="auto-pose-drawer-title">
+              <Sparkles size={11} /> Poses
+            </span>
+            <button
+              type="button"
+              className="pet-mini-icon-btn"
+              aria-label="Close pose drawer"
+              onClick={() => setPoseDrawerOpen(false)}
+            >
+              <X size={11} />
+            </button>
+          </div>
+          <div className="auto-pose-drawer-grid">
+            {poseDrawerItems.map((pose) => {
+              const active = config.previewClip === pose.id;
+              const shortLabel = AUTO_POSE_SHORT_LABELS[pose.id] ?? pose.label;
+              return (
+                <button
+                  key={pose.id}
+                  type="button"
+                  className={`auto-pose-chip ${active ? 'active' : ''}`}
+                  data-testid={`auto-pose-chip-${pose.id}`}
+                  title={pose.label}
+                  onClick={() => {
+                    markActivity();
+                    saveConfig({ previewClip: pose.id, previewNonce: Date.now() });
+                  }}
+                >
+                  {shortLabel}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div className="pet-quick-macros" data-testid="pet-quick-macros">
         <button
@@ -1451,6 +1705,36 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
         {auto && <button type="button" className="pet-macro-btn"
           disabled={!intro.current && (speaking || !!diveMood || !!pet?.computer_active || handsfreeStage==='listening' || handsfreeStage==='working')}
           onClick={() => void playIntroduction()}>{intro.current ? 'Stop intro' : 'Hear AUTO'}</button>}
+        {auto && (
+          <button
+            type="button"
+            className={`pet-macro-btn ${poseDrawerOpen ? 'active' : ''}`}
+            data-testid="pet-macro-poses"
+            aria-expanded={poseDrawerOpen}
+            onClick={() => {
+              markActivity();
+              setClipOpen(false);
+              setPoseDrawerOpen((prev) => !prev);
+            }}
+            title="Anime poses"
+          >
+            <Sparkles size={11} /> Poses
+          </button>
+        )}
+        {auto && (
+          <button
+            type="button"
+            className="pet-macro-btn"
+            data-testid="pet-macro-center"
+            onClick={() => {
+              markActivity();
+              saveConfig({ resetViewNonce: Date.now() });
+            }}
+            title="Center view"
+          >
+            <RotateCcw size={11} /> Center
+          </button>
+        )}
         <button
           type="button"
           className="pet-macro-btn"

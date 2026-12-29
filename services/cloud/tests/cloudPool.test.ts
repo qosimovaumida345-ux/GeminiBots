@@ -5,6 +5,7 @@ import {
   callNimWithFallback,
   hasImageUrlParts,
   NIM_VISION_CAPABLE_MODELS,
+  NIM_VISION_FAILOVER_CHAIN,
   NIM_VISION_FALLBACK_MODEL,
   resolveNimFallbackModels,
   resolveNimUpstreamModel,
@@ -30,6 +31,7 @@ import {
   resolveGroqFreeModels,
   resolveZaiFreeModels,
   sanitizeProviderErrorText,
+  selectDeepDiveKeys,
 } from '../src/upstreamRouter.js';
 import {
   ApiKeyPool,
@@ -2148,7 +2150,12 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
     };
 
     try {
-      // 1. nvidia_nim DeepDive vision: 503 on super-vl -> immediately tries nano-omni (2nd vision model) even with 2 keys
+      // 1. nvidia_nim DeepDive vision: 503 on super-vl -> skips slow nano-omni reasoning and tries qwen4-35b-a3b
+      expect(NIM_VISION_FAILOVER_CHAIN).toEqual([
+        'nvidia/nemotron-3.5-super-vl-120b-a12b',
+        'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+        'qwen/qwen4-35b-a3b',
+      ]);
       const nimCalls: Array<{ model: string; auth: string }> = [];
       const nimRes = await dispatchMultiProviderChat({
         env: { NVIDIA_NIM_API_KEYS: 'nvapi-dd503-1, nvapi-dd503-2' },
@@ -2167,17 +2174,20 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
             return new Response(JSON.stringify({ error: 'overloaded' }), { status: 503 });
           }
           return Response.json({
-            choices: [{ message: { role: 'assistant', content: 'omni ok' }, finish_reason: 'stop' }],
+            choices: [{ message: { role: 'assistant', content: 'qwen4 vision ok' }, finish_reason: 'stop' }],
           });
         },
       });
       expect(nimRes.upstreamResp?.status).toBe(200);
       expect(nimRes.provider).toBe('nvidia_nim');
-      expect(nimRes.upstreamModel).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+      expect(nimRes.upstreamModel).toBe('qwen/qwen4-35b-a3b');
       expect(nimCalls.map((c) => c.model)).toEqual([
         'nvidia/nemotron-3.5-super-vl-120b-a12b',
-        'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+        'qwen/qwen4-35b-a3b',
       ]);
+      expect(nimCalls.map((c) => c.model)).not.toContain(
+        'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      );
       // Switched immediately to 2nd model instead of burning 2nd key on 1st model
       expect(nimCalls[0].auth).toBe(nimCalls[1].auth);
 
@@ -2347,15 +2357,22 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
     expect(seenKeys1).toEqual(['AQ.badAuthKey00001', 'AIzaGoodAuthKey00002']);
     expect(breaker1.isOpen('gemini_free', t0)).toBe(false);
 
-    // 2. 3-key pool [AQ.bad1, AQ.bad2, AIzaGood]: both tried keys return 403 -> breaker stays closed, next turn succeeds with AIzaGood
+    // 2. 3-key mixed-backend pool [AQ.bad1, AQ.bad2, AIzaGood]: backend diversification picks AIza first and succeeds on Turn 1
+    expect(
+      selectDeepDiveKeys('gemini_free', [
+        'AQ.badAuthKeyOne0001',
+        'AQ.badAuthKeyTwo0002',
+        'AIzaGoodAuthKeyThree3',
+      ]),
+    ).toEqual(['AIzaGoodAuthKeyThree3', 'AQ.badAuthKeyOne0001']);
     geminiKeyPool.reset();
     const breaker2 = new ProviderCircuitBreaker();
-    const threeKeysEnv = {
+    const threeMixedEnv = {
       GEMINI_API_KEYS: 'AQ.badAuthKeyOne0001, AQ.badAuthKeyTwo0002, AIzaGoodAuthKeyThree3',
     };
-    const seenTurn1: string[] = [];
-    const turn1 = await dispatchMultiProviderChat({
-      env: threeKeysEnv,
+    const seenMixedTurn1: string[] = [];
+    const mixedTurn1 = await dispatchMultiProviderChat({
+      env: threeMixedEnv,
       breaker: breaker2,
       nowMs: t0,
       requestedModel: 'skydive-auto',
@@ -2365,19 +2382,61 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       backoffOpts: { baseMs: 0, maxMs: 0 },
       fetchFn: async (_url, init) => {
         const key = new Headers(init?.headers).get('x-goog-api-key') || '';
-        seenTurn1.push(key);
+        seenMixedTurn1.push(key);
+        if (key.startsWith('AQ.')) {
+          return new Response(JSON.stringify({ error: { message: 'forbidden' } }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return Response.json({
+          candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'AIza turn 1 ok' }] } }],
+        });
+      },
+    });
+    expect(mixedTurn1.upstreamResp?.status).toBe(200);
+    expect(mixedTurn1.provider).toBe('gemini_free');
+    expect(seenMixedTurn1).toEqual(['AIzaGoodAuthKeyThree3']);
+    expect(breaker2.isOpen('gemini_free', t0)).toBe(false);
+
+    // 3. 3-key same-backend pool [AQ.bad1, AQ.bad2, AQ.good3]: tries 2 keys, leaves breaker closed, succeeds on Turn 2
+    expect(
+      selectDeepDiveKeys('gemini_free', [
+        'AQ.badSameOne00001',
+        'AQ.badSameTwo00002',
+        'AQ.goodSameThree03',
+      ]),
+    ).toEqual(['AQ.badSameOne00001', 'AQ.badSameTwo00002']);
+    geminiKeyPool.reset();
+    const breaker3 = new ProviderCircuitBreaker();
+    const threeSameEnv = {
+      GEMINI_API_KEYS: 'AQ.badSameOne00001, AQ.badSameTwo00002, AQ.goodSameThree03',
+    };
+    const seenSameTurn1: string[] = [];
+    const sameTurn1 = await dispatchMultiProviderChat({
+      env: threeSameEnv,
+      breaker: breaker3,
+      nowMs: t0,
+      requestedModel: 'skydive-auto',
+      effectiveEffort: 'off',
+      hasImages: false,
+      body: { deepdive: true, messages: [{ role: 'user', content: 'same turn 1' }] },
+      backoffOpts: { baseMs: 0, maxMs: 0 },
+      fetchFn: async (_url, init) => {
+        const key = new Headers(init?.headers).get('x-goog-api-key') || '';
+        seenSameTurn1.push(key);
         return new Response(JSON.stringify({ error: { message: 'forbidden' } }), {
           status: 403,
           headers: { 'Content-Type': 'application/json' },
         });
       },
     });
-    expect(turn1.upstreamResp?.status).toBe(403);
-    expect(seenTurn1).toEqual(['AQ.badAuthKeyOne0001', 'AQ.badAuthKeyTwo0002']);
-    expect(breaker2.isOpen('gemini_free', t0)).toBe(false);
+    expect(sameTurn1.upstreamResp?.status).toBe(403);
+    expect(seenSameTurn1).toEqual(['AQ.badSameOne00001', 'AQ.badSameTwo00002']);
+    expect(breaker3.isOpen('gemini_free', t0)).toBe(false);
     expect(
       geminiKeyPool.getStats(
-        ['AQ.badAuthKeyOne0001', 'AQ.badAuthKeyTwo0002', 'AIzaGoodAuthKeyThree3'],
+        ['AQ.badSameOne00001', 'AQ.badSameTwo00002', 'AQ.goodSameThree03'],
         t0,
       ),
     ).toEqual({
@@ -2386,27 +2445,27 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       cooling_keys: 2,
     });
 
-    const seenTurn2: string[] = [];
-    const turn2 = await dispatchMultiProviderChat({
-      env: threeKeysEnv,
-      breaker: breaker2,
+    const seenSameTurn2: string[] = [];
+    const sameTurn2 = await dispatchMultiProviderChat({
+      env: threeSameEnv,
+      breaker: breaker3,
       nowMs: t0 + 1_000,
       requestedModel: 'skydive-auto',
       effectiveEffort: 'off',
       hasImages: false,
-      body: { deepdive: true, messages: [{ role: 'user', content: 'turn 2' }] },
+      body: { deepdive: true, messages: [{ role: 'user', content: 'same turn 2' }] },
       backoffOpts: { baseMs: 0, maxMs: 0 },
       fetchFn: async (_url, init) => {
         const key = new Headers(init?.headers).get('x-goog-api-key') || '';
-        seenTurn2.push(key);
+        seenSameTurn2.push(key);
         return Response.json({
-          candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'AIza turn 2 ok' }] } }],
+          candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'AQ turn 2 ok' }] } }],
         });
       },
     });
-    expect(turn2.upstreamResp?.status).toBe(200);
-    expect(seenTurn2).toEqual(['AIzaGoodAuthKeyThree3']);
-    expect(breaker2.isOpen('gemini_free', t0 + 1_000)).toBe(false);
+    expect(sameTurn2.upstreamResp?.status).toBe(200);
+    expect(seenSameTurn2).toEqual(['AQ.goodSameThree03']);
+    expect(breaker3.isOpen('gemini_free', t0 + 1_000)).toBe(false);
     geminiKeyPool.reset();
   });
 
@@ -2626,5 +2685,596 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       restoreEnv(snap);
       nimKeyPool.reset();
     }
+  });
+
+  it('tries up to 3 groq_free keys on DeepDive 429 before failing over', async () => {
+    groqKeyPool.reset();
+    nimKeyPool.reset();
+    const t0 = 1_800_006_000_000;
+    expect(selectDeepDiveKeys('groq_free', ['g1', 'g2', 'g3', 'g4'])).toEqual(['g1', 'g2', 'g3']);
+    expect(selectDeepDiveKeys('nvidia_nim', ['n1', 'n2', 'n3'])).toEqual(['n1', 'n2']);
+
+    const groqAuths: string[] = [];
+    const nimAuths: string[] = [];
+    const res = await dispatchMultiProviderChat({
+      env: {
+        GROQ_API_KEYS: 'gsk_dd429_1, gsk_dd429_2, gsk_dd429_3, gsk_dd429_4',
+        NVIDIA_NIM_API_KEY: 'nvapi-dd429-backup',
+      },
+      breaker: new ProviderCircuitBreaker(),
+      nowMs: t0,
+      requestedModel: 'skydive-auto',
+      effectiveEffort: 'off',
+      hasImages: false,
+      body: { deepdive: true, messages: [{ role: 'user', content: 'hi' }] },
+      backoffOpts: { baseMs: 0, maxMs: 0 },
+      fetchFn: async (url, init) => {
+        const u = String(url);
+        const auth = new Headers(init?.headers).get('authorization') || '';
+        if (u.includes('api.groq.com')) {
+          groqAuths.push(auth);
+          return new Response(JSON.stringify({ error: 'rate limited' }), {
+            status: 429,
+            headers: { 'Retry-After': '10' },
+          });
+        }
+        nimAuths.push(auth);
+        return Response.json({
+          choices: [{ message: { role: 'assistant', content: 'nim ok' }, finish_reason: 'stop' }],
+        });
+      },
+    });
+    expect(res.upstreamResp?.status).toBe(200);
+    expect(res.provider).toBe('nvidia_nim');
+    expect(groqAuths).toEqual([
+      'Bearer gsk_dd429_1',
+      'Bearer gsk_dd429_2',
+      'Bearer gsk_dd429_3',
+    ]);
+    expect(nimAuths).toEqual(['Bearer nvapi-dd429-backup']);
+    groqKeyPool.reset();
+    nimKeyPool.reset();
+  });
+
+  it('uses 8_500ms rapid timeout cap for gemini_free while keeping cloudflare_ai at 6_500ms', async () => {
+    geminiKeyPool.reset();
+    const t0 = 1_800_007_000_000;
+    const realSetTimeout = globalThis.setTimeout;
+    const recordedMs: number[] = [];
+    const toSpy = vi
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation(((fn: TimerHandler, ms?: number, ...args: any[]) => {
+        if (typeof ms === 'number') recordedMs.push(ms);
+        const clamped = ms === 8_500 || ms === 6_500 ? 25 : ms;
+        return realSetTimeout(fn, clamped, ...args);
+      }) as typeof setTimeout);
+    const hangingFetch: typeof fetch = async (_url, init) =>
+      await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(new DOMException('aborted', 'AbortError')),
+          { once: true },
+        );
+      });
+
+    try {
+      const gemRes = await dispatchMultiProviderChat({
+        env: { GEMINI_API_KEY: 'AIzaTimeoutCapKey0001' },
+        breaker: new ProviderCircuitBreaker(),
+        nowMs: t0,
+        requestedModel: 'skydive-auto',
+        effectiveEffort: 'off',
+        hasImages: false,
+        body: { deepdive: true, messages: [{ role: 'user', content: 'hang gem' }] },
+        fetchFn: hangingFetch,
+      });
+      expect(gemRes.upstreamResp?.status).toBe(504);
+      expect(gemRes.timedOut).toBe(true);
+      expect(recordedMs).toContain(8_500);
+      expect(recordedMs).not.toContain(6_500);
+      expect(gemRes.attemptTrace?.some((t) => /^gemini_free:gemini-3\.5-flash-lite:timeout@\d+ms$/.test(t))).toBe(true);
+
+      recordedMs.length = 0;
+      const cfRes = await dispatchMultiProviderChat({
+        env: { CLOUDFLARE_ACCOUNT_ID: 'acc_cap_test', CLOUDFLARE_API_TOKEN: 'cf_cap_tok' },
+        breaker: new ProviderCircuitBreaker(),
+        nowMs: t0,
+        requestedModel: 'skydive-auto',
+        effectiveEffort: 'off',
+        hasImages: false,
+        body: { deepdive: true, messages: [{ role: 'user', content: 'hang cf' }] },
+        fetchFn: hangingFetch,
+      });
+      expect(cfRes.upstreamResp?.status).toBe(504);
+      expect(cfRes.timedOut).toBe(true);
+      expect(recordedMs).toContain(6_500);
+      expect(recordedMs).not.toContain(8_500);
+      expect(
+        cfRes.attemptTrace?.some((t) => /^cloudflare_ai:@cf\/google\/gemma-4-26b-a4b-it:timeout@\d+ms$/.test(t)),
+      ).toBe(true);
+    } finally {
+      toSpy.mockRestore();
+      geminiKeyPool.reset();
+    }
+  });
+
+  it('populates safe attemptTrace on multi-provider failures and logs attempt_trace in req.log.warn without secret leaks', async () => {
+    const snap = snapshotEnv();
+    clearEnv();
+    nimKeyPool.reset();
+    geminiKeyPool.reset();
+    groqKeyPool.reset();
+    const t0 = 1_800_008_000_000;
+    const wafHtml = '<!DOCTYPE html><html><title>Attention Required | Cloudflare</title><body>WAF blocked</body></html>';
+    const secretPrompt = 'SUPER_SECRET_USER_PROMPT_DO_NOT_LOG';
+    const secretCf = 'cf_trace_secret_token_999';
+    const secretGroq = 'gsk_trace_secret_key_888';
+    const secretGem = 'AIzaTraceSecretKey77777';
+    const secretNim = 'nvapi-trace-secret-666';
+
+    try {
+      // 1. Direct multi-provider failure captures waf, 429, net_err, and 503 with zero secrets/URLs/prompts
+      const traceRes = await dispatchMultiProviderChat({
+        env: {
+          CLOUDFLARE_ACCOUNT_ID: 'acc_trace_1',
+          CLOUDFLARE_API_TOKEN: secretCf,
+          GROQ_API_KEY: secretGroq,
+          GEMINI_API_KEY: secretGem,
+          NVIDIA_NIM_API_KEY: secretNim,
+        },
+        breaker: new ProviderCircuitBreaker(),
+        nowMs: t0,
+        requestedModel: 'skydive-auto',
+        effectiveEffort: 'off',
+        hasImages: false,
+        body: { deepdive: true, messages: [{ role: 'user', content: secretPrompt }] },
+        backoffOpts: { baseMs: 0, maxMs: 0 },
+        fetchFn: async (url) => {
+          const u = String(url);
+          if (u.includes('api.cloudflare.com')) {
+            return new Response(wafHtml, { status: 403, headers: { 'Content-Type': 'text/html' } });
+          }
+          if (u.includes('api.groq.com')) {
+            return new Response(JSON.stringify({ error: secretGroq }), { status: 429 });
+          }
+          if (u.includes('generativelanguage.googleapis.com')) {
+            throw new Error(`ECONNRESET ${secretGem} https://generativelanguage.googleapis.com`);
+          }
+          return new Response(JSON.stringify({ error: secretNim }), { status: 503 });
+        },
+      });
+      expect(traceRes.attemptTrace).toBeDefined();
+      expect(traceRes.attemptTrace!.length).toBeGreaterThanOrEqual(4);
+      expect(traceRes.attemptTrace![0]).toMatch(/^cloudflare_ai:.+:waf@\d+ms$/);
+      expect(traceRes.attemptTrace![1]).toMatch(/^groq_free:.+:429@\d+ms$/);
+      expect(traceRes.attemptTrace![2]).toMatch(/^gemini_free:.+:net_err@\d+ms$/);
+      expect(traceRes.attemptTrace![3]).toMatch(/^nvidia_nim:.+:503@\d+ms$/);
+      const serializedDirect = JSON.stringify(traceRes.attemptTrace);
+      for (const forbidden of [secretPrompt, secretCf, secretGroq, secretGem, secretNim, 'https://', 'http://']) {
+        expect(serializedDirect).not.toContain(forbidden);
+      }
+
+      // 2. Empty/cooldown early returns carry attemptTrace: []
+      const emptyRes = await dispatchMultiProviderChat({
+        env: {},
+        breaker: new ProviderCircuitBreaker(),
+        nowMs: t0,
+        requestedModel: 'skydive-auto',
+        effectiveEffort: 'off',
+        hasImages: false,
+        body: { deepdive: true, messages: [{ role: 'user', content: 'hi' }] },
+        fetchFn: async () => new Response('unused'),
+      });
+      expect(emptyRes.attemptTrace).toEqual([]);
+
+      const coolingBreaker = new ProviderCircuitBreaker();
+      coolingBreaker.recordFailure('nvidia_nim', 429, 'rate limited', t0, 15_000);
+      const coolRes = await dispatchMultiProviderChat({
+        env: { NVIDIA_NIM_API_KEY: secretNim },
+        breaker: coolingBreaker,
+        nowMs: t0,
+        requestedModel: 'skydive-auto',
+        effectiveEffort: 'off',
+        hasImages: false,
+        body: { deepdive: true, messages: [{ role: 'user', content: 'hi' }] },
+        fetchFn: async () => new Response('unused'),
+      });
+      expect(coolRes.attemptTrace).toEqual([]);
+
+      // 3. HTTP app logs attempt_trace on both !upstreamResp.ok and !upstreamResp warnings
+      nimKeyPool.reset();
+      geminiKeyPool.reset();
+      groqKeyPool.reset();
+      process.env.JWT_SECRET = 'test-attempt-trace-log-secret-012345';
+      process.env.CLOUD_REQUIRE_CLIENT_PROOF = 'false';
+      process.env.CLOUDFLARE_ACCOUNT_ID = 'acc_trace_http';
+      process.env.CLOUDFLARE_API_TOKEN = secretCf;
+      process.env.NVIDIA_NIM_API_KEY = secretNim;
+
+      let httpMode: 'non_ok' | 'net_err' = 'non_ok';
+      const logChunks: string[] = [];
+      const loggerStream = new Writable({
+        write(chunk, _enc, cb) {
+          logChunks.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
+          cb();
+        },
+      });
+      const db = await createDatabase();
+      const app = await buildCloudApp(db, {
+        loggerStream,
+        verifyGoogleToken: async () => ({ email: 'trace@example.com', name: 'Trace' }),
+        fetchFn: async (url) => {
+          if (httpMode === 'net_err') {
+            throw new Error(`socket hang up ${secretNim}`);
+          }
+          if (String(url).includes('api.cloudflare.com')) {
+            return new Response(JSON.stringify({ error: secretCf }), { status: 429 });
+          }
+          return new Response(JSON.stringify({ error: secretNim }), { status: 503 });
+        },
+      });
+      try {
+        const token = (
+          await app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'ok' } })
+        ).json().access_token as string;
+
+        const nonOkRes = await app.inject({
+          method: 'POST',
+          url: '/v1/ai/chat/completions',
+          headers: { Authorization: `Bearer ${token}`, 'x-correlation-id': 'trc-trace-nonok' },
+          payload: {
+            model: 'skydive-auto',
+            deepdive: true,
+            messages: [{ role: 'user', content: secretPrompt }],
+          },
+        });
+        expect(nonOkRes.statusCode).toBe(503);
+
+        httpMode = 'net_err';
+        nimKeyPool.reset();
+        delete process.env.CLOUDFLARE_ACCOUNT_ID;
+        delete process.env.CLOUDFLARE_API_TOKEN;
+        const netErrDb = await createDatabase();
+        const netErrApp = await buildCloudApp(netErrDb, {
+          loggerStream,
+          verifyGoogleToken: async () => ({ email: 'trace2@example.com', name: 'Trace2' }),
+          fetchFn: async () => {
+            throw new Error(`ECONNRESET ${secretNim}`);
+          },
+        });
+        try {
+          const token2 = (
+            await netErrApp.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'ok' } })
+          ).json().access_token as string;
+          const netRes = await netErrApp.inject({
+            method: 'POST',
+            url: '/v1/ai/chat/completions',
+            headers: { Authorization: `Bearer ${token2}`, 'x-correlation-id': 'trc-trace-neterr' },
+            payload: {
+              model: 'skydive-auto',
+              deepdive: true,
+              messages: [{ role: 'user', content: secretPrompt }],
+            },
+          });
+          expect(netRes.statusCode).toBe(502);
+        } finally {
+          await netErrApp.close();
+          await netErrDb.close();
+        }
+
+        const entries = logChunks
+          .join('')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        const warnNonOk = entries.find((e) => e.trace_id === 'trc-trace-nonok' && e.level === 40);
+        const warnNetErr = entries.find((e) => e.trace_id === 'trc-trace-neterr' && e.level === 40);
+        expect(warnNonOk).toBeDefined();
+        expect(warnNetErr).toBeDefined();
+        expect(Array.isArray(warnNonOk!.attempt_trace)).toBe(true);
+        expect((warnNonOk!.attempt_trace as string[]).some((t) => /^cloudflare_ai:.+:429@\d+ms$/.test(t))).toBe(true);
+        expect((warnNonOk!.attempt_trace as string[]).some((t) => /^nvidia_nim:.+:503@\d+ms$/.test(t))).toBe(true);
+        expect(Array.isArray(warnNetErr!.attempt_trace)).toBe(true);
+        expect((warnNetErr!.attempt_trace as string[]).some((t) => /^nvidia_nim:.+:net_err@\d+ms$/.test(t))).toBe(true);
+
+        const serializedLogs = JSON.stringify([warnNonOk!.attempt_trace, warnNetErr!.attempt_trace]);
+        for (const forbidden of [secretPrompt, secretCf, secretNim, 'https://', 'http://']) {
+          expect(serializedLogs).not.toContain(forbidden);
+        }
+      } finally {
+        await app.close();
+        await db.close();
+      }
+    } finally {
+      restoreEnv(snap);
+      nimKeyPool.reset();
+      geminiKeyPool.reset();
+      groqKeyPool.reset();
+    }
+  });
+
+  it('fans out concurrent requests across idle keys in groq_free and releases all inFlight leases', async () => {
+    groqKeyPool.reset();
+    const breaker = new ProviderCircuitBreaker();
+    const env: NodeJS.ProcessEnv = {
+      GROQ_API_KEYS: 'gsk_fan_1,gsk_fan_2,gsk_fan_3',
+    };
+
+    const usedAuths: string[] = [];
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    let arrived = 0;
+
+    const runOne = (idx: number) =>
+      dispatchMultiProviderChat({
+        fetchFn: (async (_url: string, init?: RequestInit) => {
+          const auth = String(((init?.headers || {}) as Record<string, string>).Authorization || '');
+          usedAuths.push(auth);
+          arrived += 1;
+          if (arrived === 3) releaseBarrier();
+          await barrier;
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: `ok-${idx}` } }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }) as unknown as typeof fetch,
+        body: { model: 'skydive-auto', messages: [{ role: 'user', content: `hi-${idx}` }] },
+        requestedModel: 'skydive-auto',
+        effectiveEffort: 'low',
+        hasImages: false,
+        breaker,
+        env,
+      });
+
+    const results = await Promise.all([runOne(1), runOne(2), runOne(3)]);
+    for (const r of results) {
+      expect(r.upstreamResp?.status).toBe(200);
+    }
+    expect(new Set(usedAuths)).toEqual(
+      new Set(['Bearer gsk_fan_1', 'Bearer gsk_fan_2', 'Bearer gsk_fan_3']),
+    );
+    for (const k of ['gsk_fan_1', 'gsk_fan_2', 'gsk_fan_3']) {
+      expect(groqKeyPool.getInFlight(k)).toBe(0);
+    }
+    expect(breaker.getInFlight('groq_free')).toBe(0);
+  });
+
+  it('spreads 4 concurrent multi-agent requests across 4 distinct providers with zero 429s', async () => {
+    geminiKeyPool.reset();
+    groqKeyPool.reset();
+    nimKeyPool.reset();
+    const breaker = new ProviderCircuitBreaker();
+    const env: NodeJS.ProcessEnv = {
+      NVIDIA_NIM_API_KEY: 'nvapi_spread_1',
+      GEMINI_API_KEY: 'AIzaSpreadKey1234567890',
+      GROQ_API_KEY: 'gsk_spread_1',
+      OPENCODE_API_KEY: 'oc_spread_1',
+    };
+
+    const seenProviders: string[] = [];
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    let arrived = 0;
+
+    const runOne = (idx: number) =>
+      dispatchMultiProviderChat({
+        fetchFn: (async (url: string) => {
+          const u = String(url);
+          const p = u.includes('integrate.api.nvidia.com')
+            ? 'nvidia_nim'
+            : u.includes('generativelanguage.googleapis.com')
+              ? 'gemini_free'
+              : u.includes('api.groq.com')
+                ? 'groq_free'
+                : 'opencode';
+          seenProviders.push(p);
+          arrived += 1;
+          if (arrived === 4) releaseBarrier();
+          await barrier;
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: `agent-${idx}` } }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }) as unknown as typeof fetch,
+        body: { model: 'gemini-4-neon', messages: [{ role: 'user', content: `task-${idx}` }] },
+        requestedModel: 'gemini-4-neon',
+        effectiveEffort: 'medium',
+        hasImages: false,
+        breaker,
+        env,
+      });
+
+    const results = await Promise.all([runOne(1), runOne(2), runOne(3), runOne(4)]);
+    expect(results.every((r) => r.upstreamResp?.status === 200)).toBe(true);
+    expect(new Set(seenProviders)).toEqual(
+      new Set(['nvidia_nim', 'gemini_free', 'groq_free', 'opencode']),
+    );
+    for (const p of ['nvidia_nim', 'gemini_free', 'groq_free', 'opencode'] as const) {
+      expect(breaker.getInFlight(p)).toBe(0);
+    }
+    expect(nimKeyPool.getInFlight('nvapi_spread_1')).toBe(0);
+    expect(geminiKeyPool.getInFlight('AIzaSpreadKey1234567890')).toBe(0);
+    expect(groqKeyPool.getInFlight('gsk_spread_1')).toBe(0);
+  });
+
+  it('waits out a brief DeepDive all_providers_cooldown window and recovers transparently', async () => {
+    geminiKeyPool.reset();
+    const breaker = new ProviderCircuitBreaker();
+    const env: NodeJS.ProcessEnv = {
+      GEMINI_API_KEY: 'AIzaShortCooldown123456',
+    };
+    const until = Date.now() + 120;
+    breaker.recordPoolCooldown('gemini_free', 429, 'rate limit', until, Date.now());
+
+    const start = Date.now();
+    const res = await dispatchMultiProviderChat({
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'recovered-after-cooldown' }] } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as unknown as typeof fetch,
+      body: {
+        model: 'skydive-auto',
+        deepdive: true,
+        messages: [{ role: 'user', content: 'click search' }],
+      },
+      requestedModel: 'skydive-auto',
+      effectiveEffort: 'off',
+      hasImages: false,
+      breaker,
+      env,
+    });
+    const elapsed = Date.now() - start;
+    expect(res.upstreamResp?.status).toBe(200);
+    expect(elapsed).toBeGreaterThanOrEqual(100);
+    expect(breaker.getInFlight('gemini_free')).toBe(0);
+    expect(geminiKeyPool.getInFlight('AIzaShortCooldown123456')).toBe(0);
+  });
+
+  it('survives a 60-request sustained DeepDive + 3-way parallel Teamwork soak with realistic 429/504 faults and zero leaked leases', async () => {
+    geminiKeyPool.reset();
+    groqKeyPool.reset();
+    nimKeyPool.reset();
+    const breaker = new ProviderCircuitBreaker();
+    const env: NodeJS.ProcessEnv = {
+      NVIDIA_NIM_API_KEY: 'nvapi_soak_1',
+      GEMINI_API_KEYS: 'AIzaSoakKeyOne12345678,AIzaSoakKeyTwo12345678',
+      GROQ_API_KEYS: 'gsk_soak_1,gsk_soak_2,gsk_soak_3',
+      OPENCODE_API_KEY: 'oc_soak_1',
+    };
+
+    const hits = new Map<string, number>();
+    const bump = (k: string) => {
+      const n = (hits.get(k) ?? 0) + 1;
+      hits.set(k, n);
+      return n;
+    };
+
+    const soakFetch = (async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      const auth = String(((init?.headers || {}) as Record<string, string>).Authorization || '');
+      const xKey = String(((init?.headers || {}) as Record<string, string>)['x-goog-api-key'] || '');
+      const keyTag = auth || xKey;
+
+      await new Promise((r) => setTimeout(r, 4 + (Math.random() * 6)));
+
+      if (u.includes('api.groq.com')) {
+        const n = bump(`groq:${keyTag}`);
+        if (n % 4 === 0) {
+          return new Response(JSON.stringify({ error: 'rate limit' }), {
+            status: 429,
+            headers: { 'retry-after': '1' },
+          });
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'groq-ok' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (u.includes('generativelanguage.googleapis.com')) {
+        const n = bump(`gemini:${keyTag}`);
+        if (n % 5 === 0) {
+          return new Response(JSON.stringify({ error: 'resource exhausted' }), {
+            status: 429,
+            headers: { 'retry-after': '1' },
+          });
+        }
+        if (u.includes(':generateContent')) {
+          return new Response(
+            JSON.stringify({ candidates: [{ content: { parts: [{ text: 'gem-native-ok' }] } }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'gem-ok' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (u.includes('integrate.api.nvidia.com')) {
+        const n = bump('nim');
+        if (n % 5 === 0) {
+          return new Response(JSON.stringify({ error: 'gateway timeout' }), { status: 504 });
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'nim-ok' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: 'opencode-ok' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const outcomes: number[] = [];
+    // 10 waves x (3 sequential/bursty DeepDive vision turns + 3-way parallel Teamwork calls) = 60 requests
+    for (let wave = 0; wave < 10; wave++) {
+      const batch = [
+        ...[0, 1, 2].map((i) =>
+          dispatchMultiProviderChat({
+            fetchFn: soakFetch,
+            body: {
+              model: 'skydive-auto',
+              deepdive: true,
+              messages: [
+                {
+                  role: 'user',
+                  content: [
+                    { type: 'text', text: `dd-${wave}-${i}` },
+                    { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } },
+                  ],
+                },
+              ],
+            },
+            requestedModel: 'skydive-auto',
+            effectiveEffort: 'off',
+            hasImages: true,
+            breaker,
+            backoffOpts: { baseMs: 0, maxMs: 0 },
+            env,
+          }),
+        ),
+        ...[0, 1, 2].map((i) =>
+          dispatchMultiProviderChat({
+            fetchFn: soakFetch,
+            body: {
+              model: 'gemini-4-neon',
+              messages: [{ role: 'user', content: `team-${wave}-${i}` }],
+            },
+            requestedModel: 'gemini-4-neon',
+            effectiveEffort: 'medium',
+            hasImages: false,
+            breaker,
+            backoffOpts: { baseMs: 0, maxMs: 0 },
+            env,
+          }),
+        ),
+      ];
+      const waveResults = await Promise.all(batch);
+      for (const r of waveResults) {
+        outcomes.push(r.upstreamResp?.status ?? 0);
+      }
+    }
+
+    const okCount = outcomes.filter((s) => s === 200).length;
+    expect(outcomes.length).toBe(60);
+    expect(okCount).toBeGreaterThanOrEqual(59); // >= 98% success rate under continuous 429/504 churn
+    for (const p of ['nvidia_nim', 'gemini_free', 'groq_free', 'opencode'] as const) {
+      expect(breaker.getInFlight(p)).toBe(0);
+    }
+    for (const k of ['gsk_soak_1', 'gsk_soak_2', 'gsk_soak_3']) {
+      expect(groqKeyPool.getInFlight(k)).toBe(0);
+    }
+    for (const k of ['AIzaSoakKeyOne12345678', 'AIzaSoakKeyTwo12345678']) {
+      expect(geminiKeyPool.getInFlight(k)).toBe(0);
+    }
+    expect(nimKeyPool.getInFlight('nvapi_soak_1')).toBe(0);
   });
 });
