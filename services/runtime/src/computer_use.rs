@@ -5733,6 +5733,208 @@ pub fn bring_window_to_foreground_for_input(hwnd: isize) -> bool {
     }
 }
 
+pub fn launch_visible_executable(exe: &str, args: &[&str]) -> Result<u32> {
+    let exe_clean = exe.trim();
+    if exe_clean.is_empty() {
+        return Err(anyhow!("Executable path must not be empty"));
+    }
+    if exe_clean.contains('\0') || args.iter().any(|a| a.contains('\0')) {
+        return Err(anyhow!("Executable path or arguments contain NUL byte"));
+    }
+    #[cfg(windows)]
+    {
+        return win32_desktop::launch_visible_executable_impl(exe_clean, args);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        Err(anyhow!("Visible executable launch requires Windows host"))
+    }
+}
+
+pub fn restore_and_activate_window(raw_hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        return win32_desktop::restore_and_activate_window_impl(raw_hwnd);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = raw_hwnd;
+        false
+    }
+}
+
+pub(crate) fn quote_win32_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    let needs_quotes = arg
+        .chars()
+        .any(|c| c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"');
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+            }
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn format_win32_command_line(exe: &str, args: &[&str]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(quote_win32_arg(exe));
+    for arg in args {
+        parts.push(quote_win32_arg(arg));
+    }
+    parts.join(" ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RestorePlan {
+    pub show_cmd: Option<i32>,
+    pub restores_maximized: bool,
+}
+
+pub(crate) fn plan_window_restore(
+    is_iconic: bool,
+    is_visible: bool,
+    wp_flags: u32,
+    wp_show_cmd: u32,
+) -> RestorePlan {
+    const SW_SHOWMINIMIZED_U32: u32 = 2;
+    const SW_SHOWMAXIMIZED_U32: u32 = 3;
+    const SW_SHOW_I32: i32 = 5;
+    const SW_RESTORE_I32: i32 = 9;
+    const WPF_RESTORETOMAXIMIZED_U32: u32 = 2;
+
+    let restores_maximized =
+        (wp_flags & WPF_RESTORETOMAXIMIZED_U32) != 0 || wp_show_cmd == SW_SHOWMAXIMIZED_U32;
+    if is_iconic || wp_show_cmd == SW_SHOWMINIMIZED_U32 {
+        RestorePlan {
+            show_cmd: Some(SW_RESTORE_I32),
+            restores_maximized,
+        }
+    } else if !is_visible {
+        RestorePlan {
+            show_cmd: Some(SW_SHOW_I32),
+            restores_maximized,
+        }
+    } else {
+        RestorePlan {
+            show_cmd: None,
+            restores_maximized,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LaunchWindowCandidate {
+    pub title: String,
+    pub class_name: String,
+    pub width: i32,
+    pub height: i32,
+    pub is_visible: bool,
+    pub is_iconic: bool,
+    pub is_new: bool,
+    pub matches_spawned_pid: bool,
+    pub matches_query: bool,
+    pub was_before_iconic: bool,
+}
+
+pub(crate) fn is_browser_launch_query(app_lower: &str) -> bool {
+    matches!(
+        app_lower.trim(),
+        "chrome"
+            | "google chrome"
+            | "chrome.exe"
+            | "edge"
+            | "microsoft edge"
+            | "msedge"
+            | "msedge.exe"
+            | "brave"
+            | "browser"
+    )
+}
+
+pub(crate) fn is_usable_chrome_window(c: &LaunchWindowCandidate) -> bool {
+    if !c.is_visible || c.title.trim().is_empty() {
+        return false;
+    }
+    if c.class_name.eq_ignore_ascii_case("Chrome_WidgetWin_0") {
+        return false;
+    }
+    if !c.is_iconic {
+        if c.width <= 0 || c.height <= 0 {
+            return false;
+        }
+        if c.class_name.eq_ignore_ascii_case("Chrome_WidgetWin_1")
+            && (c.width < 200 || c.height < 120)
+        {
+            return false;
+        }
+        if c.width <= 80 || c.height <= 50 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn select_best_launch_window_idx(
+    candidates: &[LaunchWindowCandidate],
+    app_lower: &str,
+) -> Option<usize> {
+    let browser_q = is_browser_launch_query(app_lower);
+    let usable = |c: &LaunchWindowCandidate| {
+        if browser_q {
+            is_usable_chrome_window(c)
+        } else {
+            c.is_visible && (c.is_iconic || (c.width > 80 && c.height > 50))
+        }
+    };
+    let area = |c: &LaunchWindowCandidate| -> i64 {
+        (c.width.max(0) as i64) * (c.height.max(0) as i64)
+    };
+    let pick_max = |pred: &dyn Fn(&LaunchWindowCandidate) -> bool| -> Option<usize> {
+        candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| usable(c) && pred(c))
+            .max_by_key(|(_, c)| area(c))
+            .map(|(i, _)| i)
+    };
+    pick_max(&|c| c.matches_spawned_pid && !c.is_iconic && c.is_new)
+        .or_else(|| pick_max(&|c| c.matches_spawned_pid && !c.is_iconic))
+        .or_else(|| pick_max(&|c| c.is_new && c.matches_query && !c.is_iconic))
+        .or_else(|| pick_max(&|c| c.was_before_iconic && !c.is_iconic && c.matches_query))
+        .or_else(|| pick_max(&|c| c.matches_spawned_pid && c.is_iconic))
+        .or_else(|| pick_max(&|c| c.is_new && c.matches_query && c.is_iconic))
+}
+
 pub fn capture_point_patch_signature(px: i32, py: i32, radius: i32) -> Option<Vec<u8>> {
     #[cfg(windows)]
     {
@@ -6682,16 +6884,17 @@ mod win32_desktop {
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, ChildWindowFromPointEx, CWP_SKIPINVISIBLE, EnumChildWindows, EnumWindows,
-        GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowInfo,
-        GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsChild,
-        IsIconic, IsWindow, IsWindowVisible, PeekMessageW, PostMessageW, SendMessageTimeoutW,
-        SetForegroundWindow, SetWindowPos, ShowWindow, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG,
+        AllowSetForegroundWindow, BringWindowToTop, ChildWindowFromPointEx, CWP_SKIPINVISIBLE,
+        EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow,
+        GetSystemMetrics, GetWindowInfo, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible, PeekMessageW,
+        PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
+        SwitchToThisWindow, HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE,
-        SW_RESTORE, SW_SHOWNORMAL, WINDOWINFO, WINDOWPLACEMENT, WM_CLOSE, WM_GETTEXT,
-        WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE,
+        SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WINDOWINFO, WINDOWPLACEMENT, WM_CLOSE,
+        WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT,
     };
 
     const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
@@ -7150,6 +7353,48 @@ mod win32_desktop {
         }
     }
 
+    pub(super) fn launch_visible_executable_impl(exe: &str, args: &[&str]) -> Result<u32> {
+        let cmd_str = format_win32_command_line(exe, args);
+        let mut cmd_wide = to_wide(&cmd_str);
+        let app_wide = if Path::new(exe).is_file() {
+            Some(to_wide(exe))
+        } else {
+            None
+        };
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_SHOWNORMAL as u16;
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            CreateProcessW(
+                app_wide.as_ref().map(|v| v.as_ptr()).unwrap_or(ptr::null()),
+                cmd_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                CREATE_NEW_PROCESS_GROUP,
+                ptr::null(),
+                ptr::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(anyhow!(
+                "Failed to launch visible executable '{exe}': {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let pid = pi.dwProcessId;
+        unsafe {
+            let _ = AllowSetForegroundWindow(pid);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        Ok(pid)
+    }
+
     pub fn launch_visible_browser_process_with_profile(
         browser_exe: &Path,
         cdp_port: u16,
@@ -7604,6 +7849,24 @@ mod win32_desktop {
         profile_directory: Option<&str>,
         executable_path: Option<&str>,
     ) -> Result<Vec<(String, bool)>> {
+        resolve_allowed_app_candidates_with_profile_in_root(
+            app_name,
+            url_or_arg,
+            profile_dir,
+            profile_directory,
+            executable_path,
+            None,
+        )
+    }
+
+    pub(super) fn resolve_allowed_app_candidates_with_profile_in_root(
+        app_name: &str,
+        url_or_arg: Option<&str>,
+        profile_dir: Option<&str>,
+        profile_directory: Option<&str>,
+        executable_path: Option<&str>,
+        default_chrome_user_data_override: Option<&Path>,
+    ) -> Result<Vec<(String, bool)>> {
         let lower = app_name.trim().to_ascii_lowercase();
         let arg_clean = url_or_arg.unwrap_or("").trim();
         if app_name.contains('&') || app_name.contains('|') || app_name.contains(';') {
@@ -7659,9 +7922,13 @@ mod win32_desktop {
                     }
                 }
                 let chrome_default_user_data = if family == "chrome" {
-                    std::env::var("LOCALAPPDATA")
-                        .ok()
-                        .map(|l| PathBuf::from(l).join("Google").join("Chrome").join("User Data"))
+                    default_chrome_user_data_override
+                        .map(Path::to_path_buf)
+                        .or_else(|| {
+                            std::env::var("LOCALAPPDATA")
+                                .ok()
+                                .map(|l| PathBuf::from(l).join("Google").join("Chrome").join("User Data"))
+                        })
                 } else {
                     None
                 };
@@ -7838,10 +8105,17 @@ mod win32_desktop {
 
     pub(super) fn set_window_state_by_hwnd_impl(hwnd: isize, state: &str) -> Result<()> {
         let h = validate_external_target_hwnd(hwnd, "change state of")?;
+        if state == "restore" {
+            if !restore_and_activate_window_impl(h as isize) {
+                return Err(anyhow!(
+                    "Failed to restore window hwnd=0x{hwnd:x}: window remained minimized or hidden"
+                ));
+            }
+            return Ok(());
+        }
         let cmd = match state {
             "minimize" => SW_MINIMIZE,
             "maximize" => SW_MAXIMIZE,
-            "restore" => SW_RESTORE,
             other => {
                 return Err(anyhow!(
                     "Invalid window state '{other}' (expected minimize, maximize, or restore)"
@@ -10244,6 +10518,87 @@ mod win32_desktop {
         Ok(())
     }
 
+    pub(super) fn restore_and_activate_window_impl(raw_hwnd: isize) -> bool {
+        const WS_EX_TOPMOST_FLAG: u32 = 0x0000_0008;
+        if raw_hwnd == 0 {
+            return false;
+        }
+        let hwnd = raw_hwnd as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            let got_wp = GetWindowPlacement(hwnd, &mut wp) != 0;
+            let is_iconic = IsIconic(hwnd) != 0;
+            let is_visible = IsWindowVisible(hwnd) != 0;
+            let plan = plan_window_restore(
+                is_iconic,
+                is_visible,
+                if got_wp { wp.flags } else { 0 },
+                if got_wp { wp.showCmd } else { 0 },
+            );
+            if let Some(show_cmd) = plan.show_cmd {
+                let _ = ShowWindow(hwnd, show_cmd);
+                let mut elapsed = 0u64;
+                while elapsed < 250 {
+                    if IsWindow(hwnd) == 0 {
+                        return false;
+                    }
+                    if IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    elapsed += 20;
+                }
+            }
+            if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            if GetForegroundWindow() != hwnd {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                bring_window_foreground_with_attach(hwnd);
+                if !wait_until_foreground(hwnd, 40) && IsWindow(hwnd) != 0 {
+                    let mut wi: WINDOWINFO = std::mem::zeroed();
+                    wi.cbSize = std::mem::size_of::<WINDOWINFO>() as u32;
+                    let already_topmost = GetWindowInfo(hwnd, &mut wi) != 0
+                        && (wi.dwExStyle & WS_EX_TOPMOST_FLAG) != 0;
+                    if !already_topmost {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                        );
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_NOTOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                        );
+                    }
+                    SwitchToThisWindow(hwnd, 1);
+                    let _ = BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = wait_until_foreground(hwnd, 120);
+                }
+            }
+            let _ = GetForegroundWindow() == hwnd;
+            IsWindow(hwnd) != 0 && IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0
+        }
+    }
+
     pub(super) fn bring_window_to_foreground_for_input_impl(raw_hwnd: isize) -> bool {
         if raw_hwnd == 0 {
             return false;
@@ -10253,16 +10608,16 @@ mod win32_desktop {
             if IsWindow(hwnd) == 0 {
                 return false;
             }
-            if IsIconic(hwnd) != 0 {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                std::thread::sleep(Duration::from_millis(60));
-            }
-            for attempt in 0..3 {
+            let _ = restore_and_activate_window_impl(raw_hwnd);
+            for attempt in 0..2 {
+                if GetForegroundWindow() == hwnd {
+                    return true;
+                }
                 bring_window_foreground_with_attach(hwnd);
                 if GetForegroundWindow() == hwnd {
                     return true;
                 }
-                if attempt < 2 {
+                if attempt == 0 {
                     std::thread::sleep(Duration::from_millis(40));
                 }
             }
@@ -11302,9 +11657,12 @@ mod win32_desktop {
             }
 
             let app_lower = app.trim().to_ascii_lowercase();
+            let is_browser_launch = is_browser_launch_query(&app_lower);
             let poll_timeout_ms = launch_poll_timeout_ms(&app_lower);
             let mut found_win: Option<WinInfo> = None;
             let mut launch_found_new_window = false;
+            let mut fallback_iconic_win: Option<(WinInfo, bool)> = None;
+            let mut iconic_wait_ms = 0u64;
             let mut elapsed_ms = 0u64;
             let mut step_idx = 0usize;
             let schedule = [25u64, 25, 50, 50, 50, 100];
@@ -11314,37 +11672,82 @@ mod win32_desktop {
                 std::thread::sleep(Duration::from_millis(wait_ms));
                 elapsed_ms += wait_ms;
                 let cur = collect_visible_windows(isolated_hdesk);
-                if spawned_pid != 0 {
-                    if let Some(w) = cur.iter().find(|w| w.pid == spawned_pid) {
-                        launch_found_new_window = !before_hwnds.contains(&(w.hwnd as isize));
-                        found_win = Some(w.clone());
+                let launch_cands: Vec<LaunchWindowCandidate> = cur
+                    .iter()
+                    .map(|w| {
+                        let h = w.hwnd as isize;
+                        LaunchWindowCandidate {
+                            title: w.title.clone(),
+                            class_name: w.class_name.clone(),
+                            width: w.rect.right - w.rect.left,
+                            height: w.rect.bottom - w.rect.top,
+                            is_visible: unsafe { IsWindowVisible(w.hwnd) != 0 },
+                            is_iconic: unsafe { IsIconic(w.hwnd) != 0 },
+                            is_new: !before_hwnds.contains(&h),
+                            matches_spawned_pid: spawned_pid != 0 && w.pid == spawned_pid,
+                            matches_query: window_matches_query(w, &app_lower),
+                            was_before_iconic: before_iconic_hwnds.contains(&h),
+                        }
+                    })
+                    .collect();
+                if let Some(best_idx) = select_best_launch_window_idx(&launch_cands, &app_lower) {
+                    let picked = &cur[best_idx];
+                    let picked_is_iconic = launch_cands[best_idx].is_iconic;
+                    let picked_is_new = launch_cands[best_idx].is_new;
+                    if !picked_is_iconic || !is_browser_launch {
+                        launch_found_new_window = picked_is_new;
+                        found_win = Some(picked.clone());
+                        break;
+                    }
+                    fallback_iconic_win = Some((picked.clone(), picked_is_new));
+                    iconic_wait_ms += wait_ms;
+                    if iconic_wait_ms >= 600 {
                         break;
                     }
                 }
-                if let Some(w) = cur.iter().find(|w| {
-                    !before_hwnds.contains(&(w.hwnd as isize)) && window_matches_query(w, &app_lower)
-                }) {
-                    launch_found_new_window = true;
-                    found_win = Some(w.clone());
-                    break;
-                }
-                // Detect Chrome single-instance handoff un-minimizing an existing window.
-                if let Some(w) = cur.iter().find(|w| {
-                    before_iconic_hwnds.contains(&(w.hwnd as isize))
-                        && unsafe { IsIconic(w.hwnd) == 0 }
-                        && window_matches_query(w, &app_lower)
-                }) {
-                    launch_found_new_window = false;
-                    found_win = Some(w.clone());
-                    break;
+            }
+            if found_win.is_none() {
+                if let Some((fb, fb_new)) = fallback_iconic_win {
+                    found_win = Some(fb);
+                    launch_found_new_window = fb_new;
                 }
             }
             if found_win.is_none() {
                 let cur = collect_visible_windows(isolated_hdesk);
+                let area = |w: &WinInfo| -> i64 {
+                    ((w.rect.right - w.rect.left).max(0) as i64)
+                        * ((w.rect.bottom - w.rect.top).max(0) as i64)
+                };
+                let usable_fallback = |w: &WinInfo| -> bool {
+                    if !is_browser_launch {
+                        return true;
+                    }
+                    is_usable_chrome_window(&LaunchWindowCandidate {
+                        title: w.title.clone(),
+                        class_name: w.class_name.clone(),
+                        width: w.rect.right - w.rect.left,
+                        height: w.rect.bottom - w.rect.top,
+                        is_visible: unsafe { IsWindowVisible(w.hwnd) != 0 },
+                        is_iconic: unsafe { IsIconic(w.hwnd) != 0 },
+                        is_new: !before_hwnds.contains(&(w.hwnd as isize)),
+                        matches_spawned_pid: spawned_pid != 0 && w.pid == spawned_pid,
+                        matches_query: true,
+                        was_before_iconic: before_iconic_hwnds.contains(&(w.hwnd as isize)),
+                    })
+                };
                 found_win = cur
                     .iter()
-                    .find(|w| unsafe { IsIconic(w.hwnd) == 0 } && window_matches_query(w, &app_lower))
-                    .or_else(|| cur.iter().find(|w| window_matches_query(w, &app_lower)))
+                    .filter(|w| {
+                        (unsafe { IsIconic(w.hwnd) == 0 })
+                            && window_matches_query(w, &app_lower)
+                            && usable_fallback(w)
+                    })
+                    .max_by_key(|w| area(w))
+                    .or_else(|| {
+                        cur.iter()
+                            .filter(|w| window_matches_query(w, &app_lower) && usable_fallback(w))
+                            .max_by_key(|w| area(w))
+                    })
                     .cloned();
                 if let Some(ref fw) = found_win {
                     launch_found_new_window = !before_hwnds.contains(&(fw.hwnd as isize));
@@ -11411,15 +11814,37 @@ mod win32_desktop {
                         }
                     }
                 }
+                let mut visible_verified = true;
                 if !isolated {
+                    visible_verified = restore_and_activate_window_impl(fw.hwnd as isize);
+                    if !visible_verified && is_browser_launch {
+                        let cur = collect_visible_windows(isolated_hdesk);
+                        let retry_cands: Vec<LaunchWindowCandidate> = cur
+                            .iter()
+                            .map(|w| {
+                                let h = w.hwnd as isize;
+                                LaunchWindowCandidate {
+                                    title: w.title.clone(),
+                                    class_name: w.class_name.clone(),
+                                    width: w.rect.right - w.rect.left,
+                                    height: w.rect.bottom - w.rect.top,
+                                    is_visible: unsafe { IsWindowVisible(w.hwnd) != 0 },
+                                    is_iconic: unsafe { IsIconic(w.hwnd) != 0 },
+                                    is_new: !before_hwnds.contains(&h),
+                                    matches_spawned_pid: spawned_pid != 0 && w.pid == spawned_pid,
+                                    matches_query: window_matches_query(w, &app_lower),
+                                    was_before_iconic: before_iconic_hwnds.contains(&h),
+                                }
+                            })
+                            .collect();
+                        if let Some(idx) = select_best_launch_window_idx(&retry_cands, &app_lower) {
+                            if cur[idx].hwnd != fw.hwnd {
+                                fw = cur[idx].clone();
+                                visible_verified = restore_and_activate_window_impl(fw.hwnd as isize);
+                            }
+                        }
+                    }
                     unsafe {
-                        if IsIconic(fw.hwnd) != 0 {
-                            let _ = ShowWindow(fw.hwnd, SW_RESTORE);
-                            std::thread::sleep(Duration::from_millis(60));
-                        }
-                        if GetForegroundWindow() != fw.hwnd {
-                            let _ = bring_window_to_foreground_for_input_impl(fw.hwnd as isize);
-                        }
                         let mut refreshed: RECT = std::mem::zeroed();
                         if get_accurate_window_rect(fw.hwnd, &mut refreshed)
                             && (refreshed.right - refreshed.left) > 80
@@ -11428,13 +11853,23 @@ mod win32_desktop {
                             fw.rect = refreshed;
                         }
                     }
+                    verification_ok = Some(visible_verified);
                 }
                 save_target_ref(hwnd_arc, meta_arc, &fw);
                 cursor_x = ((fw.rect.right - fw.rect.left) / 2).max(10);
                 cursor_y = ((fw.rect.bottom - fw.rect.top) / 2).max(10);
                 screen_cursor_x = fw.rect.left + cursor_x;
                 screen_cursor_y = fw.rect.top + cursor_y;
-                log_summary = format!("Launched '{}' ({})", app, fw.title);
+                log_summary = if visible_verified {
+                    format!("Launched '{}' ({})", app, fw.title)
+                } else {
+                    tracing::warn!(
+                        hwnd = fw.hwnd as isize,
+                        app = %app,
+                        "launch_app window did not verify as visible and non-iconic"
+                    );
+                    format!("Launched '{}' ({}) [window still minimized/hidden]", app, fw.title)
+                };
             } else {
                 clear_target_ref(hwnd_arc, meta_arc);
                 log_summary = format!("Launched '{app}' (waiting for window)");
@@ -11566,8 +12001,7 @@ mod win32_desktop {
             unsafe {
                 if IsIconic(hwnd) != 0 {
                     if !isolated && matches!(action, "launch_app" | "attach_window") {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = bring_window_to_foreground_for_input_impl(hwnd as isize);
+                        let _ = restore_and_activate_window_impl(hwnd as isize);
                     } else {
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE_VAL);
                     }
@@ -13806,27 +14240,95 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn resolve_chrome_launch_preserves_profile_and_avoids_no_profile_trap() {
-        let (default_cmd, is_shell) = win32_desktop::resolve_allowed_app_command_with_profile(
-            "chrome",
-            Some("https://example.com"),
-            Some(r"C:\Users\demo\AppData\Local\Google\Chrome\User Data"),
-            Some("Profile 1"),
-            None,
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_chrome_root = tmp.path().join("Google").join("Chrome").join("User Data");
+        std::fs::create_dir_all(fake_chrome_root.join("Profile 1")).unwrap();
+        std::fs::create_dir_all(fake_chrome_root.join("Default")).unwrap();
+        std::fs::write(
+            fake_chrome_root.join("Local State"),
+            r#"{"profile":{"last_used":"Profile 1"}}"#,
         )
         .unwrap();
+
+        // (a) Existing Profile 1 emits --profile-directory="Profile 1" and NO --user-data-dir=
+        let (default_cmd, is_shell) =
+            win32_desktop::resolve_allowed_app_candidates_with_profile_in_root(
+                "chrome",
+                Some("https://example.com"),
+                Some(fake_chrome_root.to_str().unwrap()),
+                Some("Profile 1"),
+                None,
+                Some(&fake_chrome_root),
+            )
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
         assert!(!is_shell);
         assert!(default_cmd.contains("--profile-directory=\"Profile 1\""));
         assert!(!default_cmd.contains("--user-data-dir="));
         assert!(default_cmd.contains("\"https://example.com\""));
 
-        let (studio_copy_cmd, _) = win32_desktop::resolve_allowed_app_command_with_profile(
-            "chrome",
-            Some("https://example.com"),
-            Some(r"C:\Users\demo\AppData\Local\GeminiBots\browser-profiles\prof_clone_1"),
-            Some("Default"),
-            None,
+        // (b) Missing Profile 99 falls back safely to Local State last_used (Profile 1)
+        let (missing_last_used_cmd, _) =
+            win32_desktop::resolve_allowed_app_candidates_with_profile_in_root(
+                "chrome",
+                Some("https://example.com"),
+                Some(fake_chrome_root.to_str().unwrap()),
+                Some("Profile 99"),
+                None,
+                Some(&fake_chrome_root),
+            )
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(!missing_last_used_cmd.contains("Profile 99"));
+        assert!(missing_last_used_cmd.contains("--profile-directory=\"Profile 1\""));
+        assert!(!missing_last_used_cmd.contains("--user-data-dir="));
+
+        // (b2) Missing Profile 99 with stale last_used falls back safely to Default
+        let tmp_def = tempfile::tempdir().unwrap();
+        let def_chrome_root = tmp_def.path().join("Google").join("Chrome").join("User Data");
+        std::fs::create_dir_all(def_chrome_root.join("Default")).unwrap();
+        std::fs::write(
+            def_chrome_root.join("Local State"),
+            r#"{"profile":{"last_used":"Profile 77"}}"#,
         )
         .unwrap();
+        let (missing_def_cmd, _) =
+            win32_desktop::resolve_allowed_app_candidates_with_profile_in_root(
+                "chrome",
+                Some("https://example.com"),
+                Some(def_chrome_root.to_str().unwrap()),
+                Some("Profile 99"),
+                None,
+                Some(&def_chrome_root),
+            )
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(!missing_def_cmd.contains("Profile 99"));
+        assert!(missing_def_cmd.contains("--profile-directory=\"Default\""));
+        assert!(!missing_def_cmd.contains("--user-data-dir="));
+
+        // (c) Isolated Studio clone emits --user-data-dir= + --profile-directory="Default"
+        let clone_root = tmp.path().join("GeminiBots").join("browser-profiles").join("prof_clone_1");
+        std::fs::create_dir_all(clone_root.join("Default")).unwrap();
+        let (studio_copy_cmd, _) =
+            win32_desktop::resolve_allowed_app_candidates_with_profile_in_root(
+                "chrome",
+                Some("https://example.com"),
+                Some(clone_root.to_str().unwrap()),
+                Some("Default"),
+                None,
+                Some(&fake_chrome_root),
+            )
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
         assert!(studio_copy_cmd.contains("--user-data-dir="));
         assert!(studio_copy_cmd.contains("--profile-directory=\"Default\""));
 
@@ -13837,6 +14339,78 @@ mod tests {
         .unwrap();
         assert!(!plain_chrome_cmd.contains("--user-data-dir="));
         assert!(plain_chrome_cmd.contains("\"https://example.com\""));
+    }
+
+    #[test]
+    fn restore_plan_and_cmdline_quoting_preserve_window_state() {
+        // Minimized normal window -> SW_RESTORE, restores_maximized = false
+        let normal_min = plan_window_restore(true, true, 0, 2);
+        assert_eq!(normal_min.show_cmd, Some(9));
+        assert!(!normal_min.restores_maximized);
+
+        // Minimized maximized window (WPF_RESTORETOMAXIMIZED=2) -> SW_RESTORE, preserves maximized
+        let max_min = plan_window_restore(true, true, 2, 2);
+        assert_eq!(max_min.show_cmd, Some(9));
+        assert!(max_min.restores_maximized);
+
+        // Already visible maximized window -> no ShowWindow call, preserves maximized
+        let max_vis = plan_window_restore(false, true, 0, 3);
+        assert_eq!(max_vis.show_cmd, None);
+        assert!(max_vis.restores_maximized);
+
+        // Hidden non-iconic window -> SW_SHOW (5), never SW_MINIMIZE/SW_MAXIMIZE
+        let hidden = plan_window_restore(false, false, 0, 1);
+        assert_eq!(hidden.show_cmd, Some(5));
+        assert!(!hidden.restores_maximized);
+
+        // MSVC CommandLineToArgvW quoting
+        assert_eq!(
+            format_win32_command_line(
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                &["--profile-directory=Profile 1", "--no-first-run", "https://example.com"]
+            ),
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" "--profile-directory=Profile 1" --no-first-run https://example.com"#
+        );
+        assert_eq!(quote_win32_arg(""), "\"\"");
+        assert_eq!(quote_win32_arg(r"C:\dir\"), r"C:\dir\");
+        assert_eq!(quote_win32_arg(r"C:\dir with space\"), r#""C:\dir with space\\""#);
+        assert_eq!(quote_win32_arg(r#"a"b"#), r#""a\"b""#);
+        assert!(launch_visible_executable("   ", &[]).is_err());
+        assert!(restore_and_activate_window(0) == false);
+    }
+
+    #[test]
+    fn chrome_launch_window_selection_prefers_non_iconic_main_over_helpers() {
+        let mk = |class_name: &str, title: &str, w: i32, h: i32, vis: bool, iconic: bool, new: bool, spawned: bool| {
+            LaunchWindowCandidate {
+                title: title.to_string(),
+                class_name: class_name.to_string(),
+                width: w,
+                height: h,
+                is_visible: vis,
+                is_iconic: iconic,
+                is_new: new,
+                matches_spawned_pid: spawned,
+                matches_query: true,
+                was_before_iconic: false,
+            }
+        };
+        let cands = vec![
+            mk("Chrome_WidgetWin_1", "Google Chrome", 0, 0, false, false, true, true),      // hidden 0x0
+            mk("Chrome_WidgetWin_1", "Google Chrome", 120, 40, true, false, true, true),    // tiny helper
+            mk("Chrome_WidgetWin_0", "Helper", 1280, 720, true, false, true, true),         // message/helper class
+            mk("Chrome_WidgetWin_1", "Google Chrome", 160, 28, true, true, true, true),     // iconic
+            mk("Chrome_WidgetWin_1", "New Tab - Google Chrome", 1280, 800, true, false, true, false), // real non-iconic
+        ];
+        assert_eq!(select_best_launch_window_idx(&cands, "chrome"), Some(4));
+
+        // When only hidden/tiny helpers exist, return None so polling keeps waiting
+        let only_helpers = vec![cands[0].clone(), cands[1].clone(), cands[2].clone()];
+        assert_eq!(select_best_launch_window_idx(&only_helpers, "chrome"), None);
+
+        // Iconic real window is still chosen only when no non-iconic usable window exists
+        let only_iconic = vec![cands[0].clone(), cands[1].clone(), cands[3].clone()];
+        assert_eq!(select_best_launch_window_idx(&only_iconic, "chrome"), Some(2));
     }
 
     #[test]

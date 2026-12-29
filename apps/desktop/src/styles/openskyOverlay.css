@@ -130,7 +130,7 @@
 .dd-svg-halo {
   animation: dd-stroke-draw 280ms var(--dd-ease-out) forwards;
   fill: none;
-  stroke: rgba(3, 12, 28, 0.34);
+  stroke: rgba(6, 20, 17, 0.36);
   stroke-dasharray: 1;
   stroke-dashoffset: 1;
   stroke-linecap: round;
@@ -190,11 +190,11 @@
 }
 
 .dd-pointer-dot {
-  background: #e0f7ff;
+  background: #ECFDF5;
   border: 2.5px solid var(--dd-sky);
   border-radius: 999px;
   box-shadow:
-    0 0 0 2px rgba(3, 12, 28, 0.8),
+    0 0 0 2px rgba(6, 20, 17, 0.8),
     0 0 14px var(--dd-glow);
   height: 14px;
   left: -7px;
@@ -205,11 +205,11 @@
 }
 
 .dd-overlay-root .dd-mark-pointer .dd-pointer-dot {
-  background: #e0f7ff;
+  background: #ECFDF5;
   border: 2.5px solid var(--dd-sky);
   border-radius: 999px;
   box-shadow:
-    0 0 0 2px rgba(3, 12, 28, 0.8),
+    0 0 0 2px rgba(6, 20, 17, 0.8),
     0 0 14px var(--dd-glow);
   height: 14px;
   left: -7px;
@@ -235,7 +235,7 @@
 }
 
 .dd-overlay-root .dd-mark-pointer .dd-pointer-ring.is-delay {
-  border-color: rgba(155, 227, 251, 0.72);
+  border-color: rgba(110, 231, 183, 0.72);
 }
 
 .dd-pointer-ring {
@@ -253,7 +253,7 @@
 
 .dd-pointer-ring.is-delay {
   animation-delay: 0.65s;
-  border-color: rgba(155, 227, 251, 0.72);
+  border-color: rgba(110, 231, 183, 0.72);
 }
 
 @keyframes dd-pointer-radar {

@@ -77,19 +77,66 @@ jobs:
             services/runtime
             apps/desktop/src-tauri
 
-      - name: Install dependencies and verify tests
+      - name: Install dependencies
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           npm install
-          npm run test:runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run runtime tests (Rust)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --manifest-path services/runtime/Cargo.toml -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run desktop tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           npm run test:desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run web tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           npm run test:web
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run cloud tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           npm run test:cloud
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run cloud-worker tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           npm run test:cloud-worker
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run sandbox tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           npm run test:sandbox
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run coding model eval harness
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node tools/eval-coding-models/harness.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage sidecar placeholder and run Tauri tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force apps/desktop/src-tauri/binaries | Out-Null
           if (-not (Test-Path apps/desktop/src-tauri/binaries/gemini-bots-runtime-x86_64-pc-windows-msvc.exe)) {
             New-Item -ItemType File -Force apps/desktop/src-tauri/binaries/gemini-bots-runtime-x86_64-pc-windows-msvc.exe | Out-Null

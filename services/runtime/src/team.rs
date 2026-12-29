@@ -4,7 +4,10 @@ use crate::engine::{emit_run_event_raw, extract_patch_line_range, load_workspace
 use crate::models::RunEvent;
 use crate::harness::{build_repo_map, format_dual_form_tool_output, run_post_edit_hooks, search_symbols_in_workspace};
 use crate::orchestrator::resolve_bot_for_target;
-use crate::providers::{chat_completion_stream, ChatMessagePayload, ToolDefinition};
+use crate::providers::{
+    chat_completion_stream, is_blocked_html_or_waf_page, summarize_html_or_http_error,
+    ChatMessagePayload, CloudRequestError, ToolDefinition,
+};
 use crate::search::search_and_verify;
 use crate::tools::{
     apply_patch, build_folder_tree, check_pre_tool_hooks_in_workspace, git_inspect, glob_files, grep_text,
@@ -582,23 +585,40 @@ impl AgentTeamCoordinator {
             )
             .await;
 
-            let (final_status, report_text, evidence, changed_files, next_msgs, timed_out) = match res {
-                Ok(out) => (
-                    if out.canceled { "canceled".to_string() } else { "completed".to_string() },
-                    out.report,
-                    out.evidence,
-                    out.changed_files,
-                    out.messages,
-                    false,
-                ),
-                Err(_) => (
-                    "completed".to_string(),
-                    format!("[{display_name}] Timed out after {}s while executing subtasks. Review partial files/reports.", timeout_dur.as_secs()),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    true,
-                ),
+            let (final_status, report_text, evidence, changed_files, next_msgs, timed_out, error_opt) = match res {
+                Ok(out) => {
+                    let st = if out.canceled {
+                        "canceled"
+                    } else if out.failed {
+                        "failed"
+                    } else {
+                        "completed"
+                    };
+                    (
+                        st.to_string(),
+                        out.report,
+                        out.evidence,
+                        out.changed_files,
+                        out.messages,
+                        false,
+                        out.error,
+                    )
+                }
+                Err(_) => {
+                    let err_msg = format!(
+                        "Timed out after {}s while executing subtasks.",
+                        timeout_dur.as_secs()
+                    );
+                    (
+                        "failed".to_string(),
+                        format!("[{display_name}] {err_msg} Review partial files/reports."),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        true,
+                        Some(err_msg),
+                    )
+                }
             };
 
             let now = Utc::now().to_rfc3339();
@@ -640,6 +660,44 @@ impl AgentTeamCoordinator {
             }
 
             let joined_notice = format!("{} ({} · {}) reported back", display_name, role, mode);
+            let event_summary = match final_status.as_str() {
+                "canceled" => format!("@{display_name} canceled round {rounds}"),
+                "failed" => {
+                    let brief = error_opt
+                        .as_deref()
+                        .unwrap_or("worker failed")
+                        .chars()
+                        .take(140)
+                        .collect::<String>();
+                    format!("@{display_name} failed round {rounds}: {brief}")
+                }
+                _ => format!(
+                    "@{display_name} finished round {rounds} ({} file(s) modified)",
+                    changed_files.len()
+                ),
+            };
+            let mut completed_payload = json!({
+                "task_id": mid_c,
+                "bot_id": bot_id,
+                "bot_slug": bot_slug,
+                "bot_name": display_name,
+                "role": role,
+                "mode": mode,
+                "caller_bot_id": caller_bot_id,
+                "caller_bot_name": caller_bot_name,
+                "status": final_status,
+                "goal": goal,
+                "delegated_goal": goal,
+                "report": report_text,
+                "evidence_count": changed_files.len(),
+                "changed_files": changed_files,
+                "rounds": rounds,
+                "timed_out": timed_out,
+                "joined_notice": joined_notice,
+            });
+            if let (Some(obj), Some(err_s)) = (completed_payload.as_object_mut(), error_opt.as_ref()) {
+                obj.insert("error".into(), json!(err_s));
+            }
             let _ = emit_run_event_raw(
                 &db,
                 &event_bus,
@@ -647,27 +705,9 @@ impl AgentTeamCoordinator {
                 "subagent_completed",
                 Some(&display_name),
                 None,
-                &format!("@{display_name} finished round {rounds} ({} file(s) modified)", changed_files.len()),
+                &event_summary,
                 None,
-                json!({
-                    "task_id": mid_c,
-                    "bot_id": bot_id,
-                    "bot_slug": bot_slug,
-                    "bot_name": display_name,
-                    "role": role,
-                    "mode": mode,
-                    "caller_bot_id": caller_bot_id,
-                    "caller_bot_name": caller_bot_name,
-                    "status": final_status,
-                    "goal": goal,
-                    "delegated_goal": goal,
-                    "report": report_text,
-                    "evidence_count": changed_files.len(),
-                    "changed_files": changed_files,
-                    "rounds": rounds,
-                    "timed_out": timed_out,
-                    "joined_notice": joined_notice,
-                }),
+                completed_payload,
             );
             notify.notify_waiters();
         })
@@ -1150,6 +1190,134 @@ pub struct WorkerExecOutput {
     pub changed_files: Vec<String>,
     pub messages: Vec<ChatMessagePayload>,
     pub canceled: bool,
+    pub failed: bool,
+    pub error: Option<String>,
+}
+
+const WORKER_LLM_MAX_TRANSIENT_RETRIES: u32 = 2;
+const WORKER_LLM_RETRY_MAX_DELAY_MS: u64 = 8_000;
+
+/// Sleeps for `delay`, returning `false` immediately if `cancel_rx` becomes `true`.
+pub(crate) async fn wait_with_cancel(
+    delay: std::time::Duration,
+    cancel_rx: &watch::Receiver<bool>,
+) -> bool {
+    if *cancel_rx.borrow() {
+        return false;
+    }
+    if delay.is_zero() {
+        return true;
+    }
+    let mut cw = cancel_rx.clone();
+    tokio::select! {
+        _ = async {
+            while !*cw.borrow() {
+                if cw.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => false,
+        _ = tokio::time::sleep(delay) => !*cw.borrow(),
+    }
+}
+
+fn parse_retry_after_ms_from_text(lower_msg: &str) -> Option<u64> {
+    if let Some(idx) = lower_msg.find("retry_after_ms") {
+        let digits: String = lower_msg[idx + "retry_after_ms".len()..]
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(ms) = digits.parse::<u64>() {
+            return Some(ms.min(WORKER_LLM_RETRY_MAX_DELAY_MS));
+        }
+    }
+    for marker in ["retry-after:", "retry-after ", "retry after "] {
+        if let Some(idx) = lower_msg.find(marker) {
+            let tail = lower_msg[idx + marker.len()..].trim_start();
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(val) = digits.parse::<u64>() {
+                let after = tail[digits.len()..].trim_start();
+                let ms = if after.starts_with("ms") {
+                    val
+                } else {
+                    val.saturating_mul(1_000)
+                };
+                return Some(ms.min(WORKER_LLM_RETRY_MAX_DELAY_MS));
+            }
+        }
+    }
+    None
+}
+
+/// Returns the bounded retry delay (<= 8s) if `err` is a transient worker LLM error eligible for retry.
+pub(crate) fn classify_transient_worker_llm_error(
+    err: &anyhow::Error,
+    attempt: u32,
+) -> Option<std::time::Duration> {
+    let default_ms = (1_000u64 << attempt.min(3)).min(WORKER_LLM_RETRY_MAX_DELAY_MS);
+    if let Some(ce) = err.downcast_ref::<CloudRequestError>() {
+        if matches!(
+            ce.code.as_str(),
+            "quota_exceeded"
+                | "deepdive_quota_exceeded"
+                | "provider_auth_failed"
+                | "unsupported_capability"
+                | "client_canceled"
+                | "provider_forbidden"
+        ) {
+            return None;
+        }
+        let is_transient = matches!(ce.http_status, 429 | 503)
+            || matches!(
+                ce.code.as_str(),
+                "provider_rate_limited"
+                    | "all_providers_cooldown"
+                    | "provider_circuit_open"
+                    | "upstream_waf_blocked"
+                    | "upstream_timeout"
+            );
+        if !is_transient {
+            return None;
+        }
+        let ms = ce
+            .retry_after_ms
+            .unwrap_or(default_ms)
+            .min(WORKER_LLM_RETRY_MAX_DELAY_MS);
+        return Some(std::time::Duration::from_millis(ms));
+    }
+
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("quota_exceeded")
+        || lower.contains("deepdive_quota_exceeded")
+        || lower.contains("insufficient_quota")
+        || lower.contains("provider_auth_failed")
+    {
+        return None;
+    }
+    let is_transient = lower.contains("provider_rate_limited")
+        || lower.contains("all_providers_cooldown")
+        || lower.contains("upstream_waf_blocked")
+        || lower.contains("upstream_timeout")
+        || lower.contains("http 429")
+        || lower.contains("(429")
+        || lower.contains("status 429")
+        || lower.contains("error 429")
+        || lower.contains("429 too many")
+        || lower.contains("http 503")
+        || lower.contains("(503")
+        || lower.contains("status 503")
+        || lower.contains("error 503")
+        || lower.contains("503 service")
+        || is_blocked_html_or_waf_page(None, &raw);
+    if !is_transient {
+        return None;
+    }
+    let ms = parse_retry_after_ms_from_text(&lower)
+        .unwrap_or(default_ms)
+        .min(WORKER_LLM_RETRY_MAX_DELAY_MS);
+    Some(std::time::Duration::from_millis(ms))
 }
 
 pub fn path_matches_owned_scope(rel_path: &str, owned_paths: &[String]) -> bool {
@@ -1355,7 +1523,24 @@ pub async fn execute_scoped_worker_loop(
     let mut changed_set: HashSet<String> = HashSet::new();
     let mut report_text = String::new();
     let mut was_canceled = *cancel_rx.borrow();
+    let mut last_error: Option<String> = None;
     let eff_steps = input.max_steps.clamp(2, 16);
+
+    if !was_canceled && input.provider_id.trim().is_empty() {
+        let err_msg = format!(
+            "No LLM provider configured for worker '{}' (provider_id is empty).",
+            input.display_name
+        );
+        return WorkerExecOutput {
+            report: format!("[{}] Failed: {err_msg}", input.display_name),
+            evidence,
+            changed_files,
+            messages: w_msgs,
+            canceled: false,
+            failed: true,
+            error: Some(err_msg),
+        };
+    }
 
     let emit_progress = |phase: &str,
                          detail: &str,
@@ -1397,28 +1582,71 @@ pub async fn execute_scoped_worker_loop(
             &format!("Step {} — analyzing & planning...", _wstep + 1),
             Some(json!({ "step": _wstep + 1 })),
         );
-        let mut cw = cancel_rx.clone();
-        let resp = tokio::select! {
-            _ = async {
-                while !*cw.borrow() {
-                    if cw.changed().await.is_err() {
-                        std::future::pending::<()>().await;
+        let mut retry_attempt: u32 = 0;
+        let resp = loop {
+            let mut cw = cancel_rx.clone();
+            let attempt_res = tokio::select! {
+                _ = async {
+                    while !*cw.borrow() {
+                        if cw.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
                     }
+                } => {
+                    was_canceled = true;
+                    break None;
                 }
-            } => {
-                was_canceled = true;
-                break;
+                r = chat_completion_stream(
+                    &input.db,
+                    &input.provider_id,
+                    &input.model_id,
+                    &w_msgs,
+                    &tools,
+                    12_288,
+                    None,
+                    |_| {},
+                ) => r,
+            };
+            match attempt_res {
+                Ok(comp) => break Some(Ok(comp)),
+                Err(e) => {
+                    if *cancel_rx.borrow() {
+                        was_canceled = true;
+                        break None;
+                    }
+                    if retry_attempt < WORKER_LLM_MAX_TRANSIENT_RETRIES {
+                        if let Some(delay) = classify_transient_worker_llm_error(&e, retry_attempt) {
+                            let clean_e = summarize_html_or_http_error(None, &e.to_string());
+                            emit_progress(
+                                "retrying",
+                                &format!(
+                                    "Transient error ({clean_e}) — retry {}/{} in {}ms",
+                                    retry_attempt + 1,
+                                    WORKER_LLM_MAX_TRANSIENT_RETRIES,
+                                    delay.as_millis()
+                                ),
+                                Some(json!({
+                                    "step": _wstep + 1,
+                                    "retry": retry_attempt + 1,
+                                    "max_retries": WORKER_LLM_MAX_TRANSIENT_RETRIES,
+                                    "delay_ms": delay.as_millis() as u64,
+                                    "error": clean_e,
+                                })),
+                            );
+                            if !wait_with_cancel(delay, &cancel_rx).await {
+                                was_canceled = true;
+                                break None;
+                            }
+                            retry_attempt += 1;
+                            continue;
+                        }
+                    }
+                    break Some(Err(e));
+                }
             }
-            r = chat_completion_stream(
-                &input.db,
-                &input.provider_id,
-                &input.model_id,
-                &w_msgs,
-                &tools,
-                12_288,
-                None,
-                |_| {},
-            ) => r,
+        };
+        let Some(resp) = resp else {
+            break;
         };
 
         match resp {
@@ -1506,13 +1734,20 @@ pub async fn execute_scoped_worker_loop(
                     });
                 }
             }
-            Err(_) => break,
+            Err(e) => {
+                last_error = Some(summarize_html_or_http_error(None, &e.to_string()));
+                break;
+            }
         }
     }
 
     if report_text.trim().is_empty() && was_canceled {
         report_text = format!("[{}] Task canceled.", input.display_name);
-    } else if report_text.trim().is_empty() && !*cancel_rx.borrow() && (!evidence.is_empty() || !changed_files.is_empty()) {
+    } else if report_text.trim().is_empty()
+        && last_error.is_none()
+        && !*cancel_rx.borrow()
+        && (!evidence.is_empty() || !changed_files.is_empty())
+    {
         w_msgs.push(ChatMessagePayload {
             role: "user".into(),
             content: "Summarize all completed edits, inspections, and verification outputs concisely for the Coordinator.".into(),
@@ -1539,13 +1774,23 @@ pub async fn execute_scoped_worker_loop(
         }
     }
 
+    let failed = !was_canceled && last_error.is_some();
     if report_text.trim().is_empty() {
-        report_text = format!(
-            "[{}] Completed work ({} changed file(s), {} inspection note(s)).",
-            input.display_name,
-            changed_files.len(),
-            evidence.len()
-        );
+        if let Some(ref err_s) = last_error {
+            report_text = format!(
+                "[{}] Failed ({} changed file(s), {} inspection note(s)): {err_s}",
+                input.display_name,
+                changed_files.len(),
+                evidence.len()
+            );
+        } else {
+            report_text = format!(
+                "[{}] Completed work ({} changed file(s), {} inspection note(s)).",
+                input.display_name,
+                changed_files.len(),
+                evidence.len()
+            );
+        }
     }
 
     WorkerExecOutput {
@@ -1554,6 +1799,8 @@ pub async fn execute_scoped_worker_loop(
         changed_files,
         messages: w_msgs,
         canceled: was_canceled,
+        failed,
+        error: if failed { last_error } else { None },
     }
 }
 
@@ -2401,5 +2648,287 @@ mod tests {
         assert!(!ok);
         assert_eq!(code, Some(101));
         assert!(preview.contains("E0425"));
+    }
+
+    #[test]
+    fn transient_worker_llm_error_classifier_covers_all_codes_and_caps_retry_after() {
+        use axum::http::HeaderMap;
+
+        let hdrs = HeaderMap::new();
+        for (status, body, expected_ms) in [
+            (429, r#"{"code":"provider_rate_limited","retry_after_ms":1250}"#, 1250),
+            (429, r#"{"code":"provider_rate_limited","retry_after_ms":60000}"#, 8000),
+            (503, r#"{"code":"provider_unavailable","retry_after_ms":500}"#, 500),
+            (403, r#"{"code":"upstream_waf_blocked","retry_after_ms":15000}"#, 8000),
+            (504, r#"{"code":"upstream_timeout","retry_after_ms":900}"#, 900),
+            (503, r#"{"code":"all_providers_cooldown","retry_after_ms":2000}"#, 2000),
+        ] {
+            let err = anyhow::Error::new(CloudRequestError::from_response(status, &hdrs, body, Some(1)));
+            assert_eq!(
+                classify_transient_worker_llm_error(&err, 0),
+                Some(std::time::Duration::from_millis(expected_ms)),
+                "status={status} body={body}"
+            );
+        }
+
+        // Non-transient CloudRequestErrors must not retry.
+        for (status, body) in [
+            (429, r#"{"code":"quota_exceeded","error":"hard quota"}"#),
+            (401, r#"{"code":"provider_auth_failed","error":"bad key"}"#),
+            (403, r#"{"code":"provider_forbidden","error":"forbidden"}"#),
+            (400, r#"{"code":"bad_request","error":"invalid json"}"#),
+        ] {
+            let err = anyhow::Error::new(CloudRequestError::from_response(status, &hdrs, body, Some(1)));
+            assert_eq!(
+                classify_transient_worker_llm_error(&err, 0),
+                None,
+                "must not retry status={status} body={body}"
+            );
+        }
+
+        // Raw error string fallbacks including WAF HTML and capped Retry-After.
+        assert_eq!(
+            classify_transient_worker_llm_error(&anyhow!("HTTP 429 Too Many Requests; Retry-After: 3"), 0),
+            Some(std::time::Duration::from_secs(3))
+        );
+        assert_eq!(
+            classify_transient_worker_llm_error(&anyhow!("HTTP 503 Service Unavailable; retry-after: 45"), 0),
+            Some(std::time::Duration::from_secs(8))
+        );
+        assert!(classify_transient_worker_llm_error(
+            &anyhow!("<html><title>Attention Required</title>Cloudflare sorry, you have been blocked</html>"),
+            0
+        )
+        .is_some());
+        assert!(classify_transient_worker_llm_error(&anyhow!("upstream_waf_blocked"), 0).is_some());
+        assert!(classify_transient_worker_llm_error(&anyhow!("all_providers_cooldown"), 0).is_some());
+        assert!(classify_transient_worker_llm_error(&anyhow!("upstream_timeout"), 0).is_some());
+    }
+
+    #[tokio::test]
+    async fn wait_with_cancel_aborts_promptly_when_canceled() {
+        let (tx_pre, rx_pre) = watch::channel(true);
+        let t0 = std::time::Instant::now();
+        assert!(!wait_with_cancel(std::time::Duration::from_secs(10), &rx_pre).await);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+        drop(tx_pre);
+
+        let (tx_mid, rx_mid) = watch::channel(false);
+        let t1 = std::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx_mid.send(true);
+        });
+        assert!(!wait_with_cancel(std::time::Duration::from_secs(10), &rx_mid).await);
+        assert!(t1.elapsed() < std::time::Duration::from_millis(1000));
+
+        let (_tx_ok, rx_ok) = watch::channel(false);
+        assert!(wait_with_cancel(std::time::Duration::from_millis(10), &rx_ok).await);
+    }
+
+    #[tokio::test]
+    async fn execute_scoped_worker_loop_empty_provider_returns_failed_not_completed() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("empty_prov.db")).unwrap());
+        let (_tx, rx) = watch::channel(false);
+        let out = execute_scoped_worker_loop(
+            WorkerExecInput {
+                db,
+                event_bus: None,
+                workspace_root: dir.path().to_path_buf(),
+                provider_id: String::new(),
+                model_id: String::new(),
+                display_name: "Worker".into(),
+                bot_id: None,
+                task_id: Some("t1".into()),
+                allow_write: false,
+                owned_paths: vec![],
+                max_steps: 4,
+                initial_messages: vec![],
+                mailbox_notify: None,
+            },
+            rx,
+        )
+        .await;
+        assert!(out.failed);
+        assert!(!out.canceled);
+        assert!(out.error.as_deref().unwrap_or("").contains("empty"));
+        assert!(!out.report.contains("Completed"));
+    }
+
+    #[tokio::test]
+    async fn execute_scoped_worker_loop_retries_waf_and_preserves_single_tool_execution() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("waf_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("waf.db")).unwrap());
+
+        // Case 1: 2 WAF 403s followed by 200 OK -> recovers on attempt 3.
+        let hits_recover = Arc::new(AtomicUsize::new(0));
+        let hr = Arc::clone(&hits_recover);
+        let app_recover = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let h = Arc::clone(&hr);
+                async move {
+                    let n = h.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "code": "upstream_waf_blocked",
+                                "error": "WAF blocked",
+                                "retry_after_ms": 10
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "ok_3",
+                                "choices": [{
+                                    "finish_reason": "stop",
+                                    "message": { "role": "assistant", "content": "recovered after waf" }
+                                }]
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(l1, app_recover).await; });
+
+        // Case 2: Turn 1 runs write_file tool once; Turn 2 hits persistent WAF 403 -> retries LLM only (1 + 2 retries = 3 hits), returns failed.
+        let hits_persist = Arc::new(AtomicUsize::new(0));
+        let hp = Arc::clone(&hits_persist);
+        let app_persist = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let h = Arc::clone(&hp);
+                async move {
+                    let n = h.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "tc_1",
+                                "choices": [{
+                                    "finish_reason": "tool_calls",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [{
+                                            "id": "call_write_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "write_file",
+                                                "arguments": json!({ "path": "marker.txt", "content": "once" }).to_string()
+                                            }
+                                        }]
+                                    }
+                                }]
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "code": "upstream_waf_blocked",
+                                "error": "persistent waf",
+                                "retry_after_ms": 5
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(l2, app_persist).await; });
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO providers(id, name, kind, base_url, status, is_custom, requires_key, default_model, azure_deployment, azure_api_version, privacy_note)
+                 VALUES ('mock_waf_ok','MockWafOk','openai_compat',?1,'connected',1,0,'m1',NULL,NULL,'t')",
+                params![format!("http://{addr1}/v1")],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO providers(id, name, kind, base_url, status, is_custom, requires_key, default_model, azure_deployment, azure_api_version, privacy_note)
+                 VALUES ('mock_waf_fail','MockWafFail','openai_compat',?1,'connected',1,0,'m1',NULL,NULL,'t')",
+                params![format!("http://{addr2}/v1")],
+            ).unwrap();
+        }
+
+        let (_tx, rx) = watch::channel(false);
+        let out_ok = execute_scoped_worker_loop(
+            WorkerExecInput {
+                db: db.clone(),
+                event_bus: None,
+                workspace_root: ws.clone(),
+                provider_id: "mock_waf_ok".into(),
+                model_id: "m1".into(),
+                display_name: "WafWorker".into(),
+                bot_id: None,
+                task_id: Some("tw_ok".into()),
+                allow_write: false,
+                owned_paths: vec![],
+                max_steps: 4,
+                initial_messages: vec![ChatMessagePayload {
+                    role: "user".into(),
+                    content: "hi".into(),
+                    reasoning_content: None,
+                    content_parts: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+                mailbox_notify: None,
+            },
+            rx.clone(),
+        )
+        .await;
+        assert_eq!(hits_recover.load(Ordering::SeqCst), 3);
+        assert!(!out_ok.failed);
+        assert!(!out_ok.canceled);
+        assert!(out_ok.error.is_none());
+        assert_eq!(out_ok.report, "recovered after waf");
+
+        let out_fail = execute_scoped_worker_loop(
+            WorkerExecInput {
+                db,
+                event_bus: None,
+                workspace_root: ws.clone(),
+                provider_id: "mock_waf_fail".into(),
+                model_id: "m1".into(),
+                display_name: "WafWorker".into(),
+                bot_id: None,
+                task_id: Some("tw_fail".into()),
+                allow_write: true,
+                owned_paths: vec!["marker.txt".into()],
+                max_steps: 4,
+                initial_messages: vec![ChatMessagePayload {
+                    role: "user".into(),
+                    content: "write marker".into(),
+                    reasoning_content: None,
+                    content_parts: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+                mailbox_notify: None,
+            },
+            rx,
+        )
+        .await;
+        assert_eq!(hits_persist.load(Ordering::SeqCst), 4, "1 tool turn + 1 initial failed call + 2 retries");
+        assert!(out_fail.failed);
+        assert!(!out_fail.canceled);
+        assert!(out_fail.error.is_some());
+        assert_eq!(out_fail.changed_files, vec!["marker.txt"]);
+        assert_eq!(std::fs::read_to_string(ws.join("marker.txt")).unwrap(), "once");
     }
 }

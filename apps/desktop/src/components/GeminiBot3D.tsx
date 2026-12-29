@@ -1177,7 +1177,6 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = React.memo(function Gemin
   const gradId = `botGrad_${uid}`;
   const specId = `botSpec_${uid}`;
   const clipId = `botClip_${uid}`;
-  const glowGradId = `botGlow_${uid}`;
   const subsurfaceId = `botSub_${uid}`;
   const aoId = `botAo_${uid}`;
   const rimBounceId = `botBounce_${uid}`;
@@ -1194,8 +1193,6 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = React.memo(function Gemin
   const bodyGroupRef = useRef<SVGGElement | null>(null);
   const accentGroupRef = useRef<SVGGElement | null>(null);
   const specularGroupRef = useRef<SVGGElement | null>(null);
-  const auraRingRef = useRef<SVGCircleElement | null>(null);
-  const auraRingInnerRef = useRef<SVGCircleElement | null>(null);
   const sparklesGroupRef = useRef<SVGGElement | null>(null);
   const shadowRef = useRef<SVGEllipseElement | null>(null);
   const visorGroupRef = useRef<SVGGElement | null>(null);
@@ -1413,8 +1410,6 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = React.memo(function Gemin
         rightEyeGroupRef.current?.setAttribute('transform', `translate(${curRightEyeX}, ${curEyeBaseY})`);
         santaPomGroupRef.current?.setAttribute('transform', 'rotate(0 78 12)');
         sparklesGroupRef.current?.setAttribute('opacity', '0');
-        auraRingRef.current?.setAttribute('opacity', '0');
-        auraRingInnerRef.current?.setAttribute('opacity', '0');
         for (let i = 0; i < 3; i++) {
           const dot = thinkingDotRefs.current[i];
           if (dot) {
@@ -1603,51 +1598,6 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = React.memo(function Gemin
           visorScanRef.current.setAttribute('opacity', m === 'working' ? '0.92' : '0.68');
         } else {
           visorScanRef.current.setAttribute('opacity', '0');
-        }
-      }
-
-      if (auraRingRef.current) {
-        if (isCelebrating) {
-          auraRingRef.current.setAttribute(
-            'transform',
-            `rotate(${((t * 104) % 360).toFixed(1)}, 60, 56)`,
-          );
-          auraRingRef.current.setAttribute('opacity', '0.92');
-        } else if (m === 'thinking') {
-          auraRingRef.current.setAttribute(
-            'transform',
-            `rotate(${((t * 88) % 360).toFixed(1)}, 60, 56)`,
-          );
-          auraRingRef.current.setAttribute('opacity', '0.78');
-        } else if (m === 'working' || m === 'listening') {
-          auraRingRef.current.setAttribute(
-            'transform',
-            `rotate(${((t * 54) % 360).toFixed(1)}, 60, 56)`,
-          );
-          const pulseOp = (0.48 + 0.34 * Math.sin(t * 5.2)).toFixed(2);
-          auraRingRef.current.setAttribute('opacity', pulseOp);
-        } else if (m === 'sleeping') {
-          auraRingRef.current.setAttribute('opacity', '0.16');
-        } else if (curPalette.animated || st.hovering) {
-          auraRingRef.current.setAttribute(
-            'transform',
-            `rotate(${((t * 22) % 360).toFixed(1)}, 60, 56)`,
-          );
-          auraRingRef.current.setAttribute('opacity', st.hovering ? '0.58' : '0.32');
-        } else {
-          auraRingRef.current.setAttribute('opacity', '0');
-        }
-      }
-
-      if (auraRingInnerRef.current) {
-        if (isCelebrating || m === 'thinking' || m === 'working') {
-          auraRingInnerRef.current.setAttribute(
-            'transform',
-            `rotate(${((-t * 68) % 360).toFixed(1)}, 60, 56)`,
-          );
-          auraRingInnerRef.current.setAttribute('opacity', isCelebrating ? '0.72' : '0.48');
-        } else {
-          auraRingInnerRef.current.setAttribute('opacity', '0');
         }
       }
 
@@ -2048,11 +1998,6 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = React.memo(function Gemin
           {palette.mid && <stop ref={gradStop2Ref} offset="52%" stopColor={palette.mid} />}
           <stop ref={gradStop3Ref} offset="100%" stopColor={palette.bottom} />
         </linearGradient>
-        <linearGradient id={glowGradId} x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stopColor={palette.cycleHues?.[0] || '#38BDF8'} />
-          <stop offset="50%" stopColor={palette.cycleHues?.[1] || '#A855F7'} />
-          <stop offset="100%" stopColor={palette.cycleHues?.[2] || '#EC4899'} />
-        </linearGradient>
         <radialGradient id={subsurfaceId} cx="46%" cy="38%" r="56%">
           <stop offset="0%" stopColor={isLightFinish ? 'rgba(255,255,255,0.42)' : 'rgba(255,255,255,0.24)'} />
           <stop offset="55%" stopColor="rgba(255,255,255,0.06)" />
@@ -2123,31 +2068,6 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = React.memo(function Gemin
         ry="4.2"
         fill="#000000"
         fillOpacity="0.34"
-      />
-
-      <circle
-        ref={auraRingRef}
-        cx="60"
-        cy="56"
-        r={47}
-        fill="none"
-        stroke={palette.animated ? `url(#${glowGradId})` : 'rgba(242, 242, 244, 0.55)'}
-        strokeWidth="1.65"
-        strokeDasharray={effectiveMood === 'thinking' ? '8 6' : '12 5'}
-        opacity="0"
-        pointerEvents="none"
-      />
-      <circle
-        ref={auraRingInnerRef}
-        cx="60"
-        cy="56"
-        r={44}
-        fill="none"
-        stroke={palette.cycleHues?.[0] || '#38BDF8'}
-        strokeWidth="0.95"
-        strokeDasharray="3 6"
-        opacity="0"
-        pointerEvents="none"
       />
 
       <g ref={sparklesGroupRef} opacity={celebrating ? '0.98' : '0'} pointerEvents="none">

@@ -5,6 +5,8 @@ import { useI18n } from '../lib/i18n';
 import {
   activePhase,
   canSubmit,
+  computeComposerRows,
+  formatRetryCountdownSec,
   isFreshClickPulse,
   isNoiseTranscript,
   resolveOrbState,
@@ -14,6 +16,12 @@ import {
   type DeepDiveAnnotation,
   type DiveState,
 } from '../lib/deepDive';
+import {
+  applyThemeToDocument,
+  normalizeThemePref,
+  readStoredTheme,
+  subscribeThemeChanges,
+} from '../lib/theme';
 import {
   buildVoiceProfile,
   extractEnvelope10ms,
@@ -51,6 +59,7 @@ const labels: Record<string, string[]> = {
   model: ['Checking…', 'Tekshiryapman…', 'Проверяю…'],
   executing: ['Acting…', 'Bajaryapman…', 'Выполняю…'],
   action: ['Acting…', 'Bajaryapman…', 'Выполняю…'],
+  waiting: ['Waiting…', 'Kutyapman…', 'Ожидание…'],
   stopped: ['Stopped', 'To‘xtatildi', 'Остановлено'],
   approval: ['Review action', 'Amalni tekshiring', 'Проверьте действие'],
   done: ['Ready', 'Tayyor', 'Готово'],
@@ -65,12 +74,40 @@ const labels: Record<string, string[]> = {
   stop: ['Stop', 'To‘xtatish', 'Стоп'],
   close: ['Close', 'Yopish', 'Закрыть'],
   cancel: ['Cancel', 'Bekor qilish', 'Отмена'],
+  retry: ['Retry', 'Qayta urinish', 'Повторить'],
+  retrying_in: ['Retrying in', 'Qayta urinish:', 'Повтор через'],
+  waiting_retry_hint: ['Rate limit cooldown active — you can cancel anytime.', 'Vaqtinchalik kutish — istalgan vaqtda bekor qilishingiz mumkin.', 'Ожидание после лимита — можно отменить в любой момент.'],
   login_401: ['401 · Sign in to Gemini Minis first.', '401 · Avval Gemini Minis hisobiga kiring.', '401 · Войдите в Gemini Minis.'],
   limit_429: ['429 · Limit reached. Try again later.', '429 · Limit tugadi. Keyinroq urinib ko‘ring.', '429 · Лимит исчерпан. Повторите позже.'],
+  all_providers_cooldown: [
+    'All AI providers are temporarily cooling down. Wait a moment and retry.',
+    'Barcha AI provayderlar vaqtincha kutish rejimida. Biroz kuting va qayta urining.',
+    'Все провайдеры ИИ временно на паузе. Подождите немного и повторите.',
+  ],
   deepdive_limit: [
     'Daily DeepDive limit reached (10 min/day on Free). Upgrade your plan or try tomorrow.',
     'Bugungi DeepDive limiti tugadi (Tekin tarifda kuniga 10 daqiqa). Tarifni oshiring yoki ertaga urining.',
     'Дневной лимит DeepDive исчерпан (10 мин/день на Free). Обновите тариф или попробуйте завтра.',
+  ],
+  quota_exceeded: [
+    'Usage quota exceeded. Upgrade your plan or try again later.',
+    'Foydalanish kvotasi tugadi. Tarifni oshiring yoki keyinroq urining.',
+    'Квота использования исчерпана. Обновите тариф или повторите позже.',
+  ],
+  provider_auth_failed: [
+    'AI provider authentication failed. Check server API credentials or switch model.',
+    'AI provayder autentifikatsiyasi xato berdi. Server kalitlarini tekshiring yoki modelni almashtiring.',
+    'Ошибка авторизации провайдера ИИ. Проверьте ключи на сервере или смените модель.',
+  ],
+  unsupported_capability: [
+    'Selected AI model does not support this action. Try a different model or instruction.',
+    'Tanlangan AI model bu amalni qo‘llab-quvvatlamaydi. Boshqa model yoki buyruqni sinab ko‘ring.',
+    'Выбранная модель ИИ не поддерживает это действие. Попробуйте другую модель или запрос.',
+  ],
+  waf_blocked: [
+    'Request was blocked by the upstream firewall (WAF). Try again or rephrase.',
+    'So‘rov tashqi xavfsizlik filtri (WAF) tomonidan bloklandi. Qayta urining yoki boshqacha yozing.',
+    'Запрос заблокирован фильтром безопасности (WAF). Повторите или перефразируйте.',
   ],
   target_changed: ['Target changed. Select it again.', 'Nishon o‘zgardi. Qayta tanlang.', 'Цель изменилась. Выберите снова.'],
   handover: ['Select an isolated browser. Handle login and CAPTCHA yourself.', 'Ajratilgan brauzerni tanlang. Login va CAPTCHA’ni o‘zingiz bajaring.', 'Выберите отдельный браузер. Вход и CAPTCHA вручную.'],
@@ -170,11 +207,16 @@ export function shouldAutoExpandForState(
   reason?: string | null,
   hint?: string | null,
 ): boolean {
-  if (phase === 'approval' || phase === 'error') return true;
+  if (phase === 'approval' || phase === 'error' || phase === 'waiting') return true;
   const expandedReasons = new Set([
     'login_401',
     'limit_429',
+    'all_providers_cooldown',
     'deepdive_limit',
+    'quota_exceeded',
+    'provider_auth_failed',
+    'unsupported_capability',
+    'waf_blocked',
     'permission',
     'timeout',
     'provider_unavailable',
@@ -186,6 +228,54 @@ export function shouldAutoExpandForState(
     'stt_unavailable',
   ]);
   return Boolean((reason && expandedReasons.has(reason)) || (hint && expandedReasons.has(hint)));
+}
+
+export interface TurnSubmitGuard {
+  inFlight: boolean;
+  lastText: string;
+  lastSource: string;
+  lastAtMs: number;
+}
+
+export function shouldDedupeTurnSubmit(
+  guard: TurnSubmitGuard,
+  text: string,
+  source: string,
+  nowMs = Date.now(),
+  windowMs = 1500,
+): boolean {
+  if (guard.inFlight) return true;
+  const norm = text.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!norm) return true;
+  if (
+    guard.lastText === norm &&
+    guard.lastAtMs > 0 &&
+    nowMs - guard.lastAtMs >= 0 &&
+    nowMs - guard.lastAtMs < windowMs &&
+    (guard.lastSource !== source || nowMs - guard.lastAtMs < 600)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function shouldSubmitComposerKey(ev: {
+  key: string;
+  shiftKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+}, composingFlag = false): boolean {
+  if (ev.key !== 'Enter') return false;
+  if (ev.shiftKey) return false;
+  if (composingFlag || ev.isComposing || ev.keyCode === 229) return false;
+  return true;
+}
+
+export function applyDeepDiveTheme(raw?: unknown): 'light' | 'dark' {
+  if (raw === 'light' || raw === 'dark' || raw === 'system') {
+    return applyThemeToDocument(normalizeThemePref(raw));
+  }
+  return applyThemeToDocument(readStoredTheme());
 }
 
 export function shouldShowIdleListening(
@@ -240,6 +330,12 @@ function readShowcasePreviewParam(): boolean {
 }
 
 function DeepDiveShowcaseBoard() {
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    applyDeepDiveTheme();
+    return subscribeThemeChanges(() => {});
+  }, []);
+
   const sizes = [160, 54, 28, 22] as const;
   const states = [
     { key: 'idle', label: 'Idle', detail: 'Calm mint/seafoam cloud glow' },
@@ -359,30 +455,32 @@ function DeepDiveShowcaseBoard() {
             </div>
 
             <div className="dd-showcase-surface-card dd-showcase-surface-wide">
-              <span className="dd-showcase-label">Expanded Glass Bar (440×88)</span>
+              <span className="dd-showcase-label">Expanded Glass Bar (460×116)</span>
               <div className="dd-showcase-expanded-frame">
                 <section className="deepdive" aria-label="DeepDive preview">
                   <header>
                     <SkydiveEmblem size={28} active animated state="model" />
-                    <GripVertical size={13} />
+                    <GripVertical size={13} className="dd-grip" />
                     <strong>DeepDive</strong>
-                    <span role="status" data-orb-state="model">Checking…</span>
+                    <span role="status" className="dd-state-pill" data-phase="thinking" data-orb-state="model">Checking…</span>
                     <div className="dd-actions">
-                      <Settings2 size={14} />
-                      <Eye size={13} />
-                      <AudioLines size={13} />
+                      <span className="dd-showcase-action-icon" aria-hidden="true"><Settings2 size={14} /></span>
+                      <span className="dd-showcase-action-icon" aria-hidden="true"><Eye size={13} /></span>
+                      <span className="dd-showcase-action-icon" aria-hidden="true"><AudioLines size={13} /></span>
                       <span className="dd-stop-circle" aria-hidden="true">
                         <Square size={10} fill="currentColor" />
                       </span>
-                      <X size={15} />
+                      <span className="dd-showcase-action-icon" aria-hidden="true"><X size={15} /></span>
                     </div>
                   </header>
-                  <footer>
-                    <input type="text" readOnly value="" placeholder="Ask or give an instruction" aria-label="Preview input" />
-                    <Mic size={15} />
-                    <span className="dd-send" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 24, height: 24, borderRadius: 9 }}>
-                      <ArrowUp size={15} />
-                    </span>
+                  <footer className="dd-composer">
+                    <textarea className="dd-composer-input" rows={1} readOnly value="" placeholder="Ask or give an instruction" aria-label="Preview input" />
+                    <div className="dd-composer-controls">
+                      <Mic size={15} />
+                      <span className="dd-send" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 28, height: 28, borderRadius: 10 }}>
+                        <ArrowUp size={15} />
+                      </span>
+                    </div>
                   </footer>
                 </section>
               </div>
@@ -806,8 +904,17 @@ function DeepDiveWindowInner({
   const [calMatchPct, setCalMatchPct] = useState<number | null>(null);
   const [calBusy, setCalBusy] = useState(false);
   const [captureVisible, setCaptureVisible] = useState(true);
+  const [waitClock, setWaitClock] = useState(() => Date.now());
 
-  const input = useRef<HTMLInputElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const isComposingRef = useRef(false);
+  const lastSubmittedDraftRef = useRef('');
+  const submitGuardRef = useRef<TurnSubmitGuard>({
+    inFlight: false,
+    lastText: '',
+    lastSource: '',
+    lastAtMs: 0,
+  });
   const orbBtnRef = useRef<HTMLButtonElement>(null);
   const micLevelSmooth = useRef(0);
   const epoch = useRef(0);
@@ -984,9 +1091,79 @@ function DeepDiveWindowInner({
     setReview('');
     setHint('');
     setDraft('');
+    lastSubmittedDraftRef.current = '';
+    submitGuardRef.current = { inFlight: false, lastText: '', lastSource: '', lastAtMs: 0 };
+    isComposingRef.current = false;
     setSending(false);
     setState({ phase: 'connecting', id: '' });
   };
+
+  // Sync studio theme (light / dark / system) on boot and live across standalone skydive WebView.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    applyDeepDiveTheme();
+    const unsubStorage = subscribeThemeChanges(() => {});
+    const onFocusOrVis = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      applyDeepDiveTheme();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onFocusOrVis);
+    }
+    document.addEventListener('visibilitychange', onFocusOrVis);
+    let live = true;
+    let unsubEvent: (() => void) | undefined;
+    let unsubEventAlt: (() => void) | undefined;
+    if (isTauriEnvironment()) {
+      void import('@tauri-apps/api/event')
+        .then(async ({ listen }) => {
+          const extractTheme = (payload: unknown): unknown =>
+            typeof payload === 'string'
+              ? payload
+              : payload && typeof payload === 'object' && 'theme' in payload
+                ? (payload as { theme?: unknown }).theme
+                : undefined;
+          unsubEvent = await listen<unknown>('studio-theme-changed', (ev) => {
+            if (live) applyDeepDiveTheme(extractTheme(ev.payload));
+          });
+          unsubEventAlt = await listen<unknown>('theme-changed', (ev) => {
+            if (live) applyDeepDiveTheme(extractTheme(ev.payload));
+          });
+        })
+        .catch(() => {});
+    }
+    return () => {
+      live = false;
+      unsubStorage();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onFocusOrVis);
+      }
+      document.removeEventListener('visibilitychange', onFocusOrVis);
+      unsubEvent?.();
+      unsubEventAlt?.();
+    };
+  }, [visible]);
+
+  // Live countdown ticker while waiting on cooldown or showing an error with future cooldown_until_ms.
+  const hasFutureCooldown =
+    typeof state.cooldown_until_ms === 'number' &&
+    Number.isFinite(state.cooldown_until_ms) &&
+    state.cooldown_until_ms > waitClock;
+  useEffect(() => {
+    if (state.phase !== 'waiting' && !hasFutureCooldown) return;
+    setWaitClock(Date.now());
+    const id = window.setInterval(() => setWaitClock(Date.now()), 250);
+    return () => window.clearInterval(id);
+  }, [state.phase, state.cooldown_until_ms, hasFutureCooldown]);
+
+  // Auto-grow composer textarea smoothly between 1 and 4 rows.
+  useEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const next = Math.min(88, Math.max(28, el.scrollHeight || 28));
+    el.style.height = `${next}px`;
+  }, [draft, expanded, setupOpen]);
 
   useEffect(() => {
     if (given) {
@@ -1015,7 +1192,10 @@ function DeepDiveWindowInner({
         import('@tauri-apps/api/event'),
       ]);
       const a = await listen<{ visible: boolean }>('skydive-window-visibility', (e) => {
-        if (live) setVisible(e.payload.visible);
+        if (live) {
+          if (e.payload.visible) applyDeepDiveTheme();
+          setVisible(e.payload.visible);
+        }
       });
       const b = await listen<string>('deepdive-draft', (e) => {
         if (live) {
@@ -1059,7 +1239,7 @@ function DeepDiveWindowInner({
   }, [visible, client]);
 
   useEffect(() => {
-    if (sending || !visible || !client || !['thinking', 'executing'].includes(state.phase)) return;
+    if (sending || !visible || !client || !['thinking', 'executing', 'waiting'].includes(state.phase)) return;
     let live = true;
     const tag = epoch.current;
     let poll = 0;
@@ -1388,16 +1568,38 @@ function DeepDiveWindowInner({
     setVoice('');
   };
 
-  const command = async (op: string, followUp?: string) => {
+  const command = async (op: string, followUp?: string, opts?: { forceRetry?: boolean }) => {
     if (!client || (!state.id && op !== 'stop')) return;
     if (op !== 'stop' && (sending || setupOpen || !consent)) return;
+    const isStart = op === 'start';
+    const rawText = (followUp ?? draft).trim();
+    const source = followUp ? 'voice_auto' : review ? 'voice_reviewed' : 'typed';
+    if (isStart) {
+      if (opts?.forceRetry) {
+        submitGuardRef.current = { inFlight: false, lastText: '', lastSource: '', lastAtMs: 0 };
+      }
+      if (shouldDedupeTurnSubmit(submitGuardRef.current, rawText, source)) {
+        return;
+      }
+      if (voiceRef.current === 'audio') {
+        return;
+      }
+      submitGuardRef.current = {
+        inFlight: true,
+        lastText: rawText.toLowerCase().replace(/\s+/g, ' '),
+        lastSource: source,
+        lastAtMs: Date.now(),
+      };
+      lastSubmittedDraftRef.current = followUp ?? draft;
+    }
     const tag = ++epoch.current;
     if (op === 'stop') {
+      submitGuardRef.current.inFlight = false;
       followUps.clear();
       audio.current?.abort();
       audio.current = null;
     }
-    if(op==='stop')pauseWarmMic();
+    if (op === 'stop') pauseWarmMic();
     setSending(true);
     setHint('');
     if (op === 'approve') {
@@ -1420,6 +1622,14 @@ function DeepDiveWindowInner({
         ai_cursor: null,
         click_at_ms: undefined,
         reason: '',
+        retry_after_ms: null,
+        cooldown_until_ms: null,
+        error_code: null,
+        cloud_trace_id: null,
+        failing_provider: null,
+        failing_model: null,
+        retryable: null,
+        attempt_count: null,
         proposal: undefined,
         phase: 'stopped',
         orb_state: 'idle',
@@ -1429,7 +1639,8 @@ function DeepDiveWindowInner({
     if (op === 'start') {
       setMark(null);
       setHeardText('');
-      expand(false);
+      // Keep the expanded composer open during typed turns so waiting/errors stay clear without flicker.
+      if (source === 'voice_auto') expand(false);
       setState({
         ...state,
         answer: '',
@@ -1440,6 +1651,14 @@ function DeepDiveWindowInner({
         ai_cursor: null,
         click_at_ms: undefined,
         reason: '',
+        retry_after_ms: null,
+        cooldown_until_ms: null,
+        error_code: null,
+        cloud_trace_id: null,
+        failing_provider: null,
+        failing_model: null,
+        retryable: null,
+        attempt_count: null,
         proposal: undefined,
         phase: 'thinking',
         orb_state: 'model',
@@ -1451,7 +1670,7 @@ function DeepDiveWindowInner({
         id: state.id,
         screen_consent: !!consent,
         text: followUp ?? draft,
-        source: followUp ? 'voice_auto' : review ? 'voice_reviewed' : 'typed',
+        source,
         voice_consent: consent?.microphone === true,
         hwnd: 0,
         profile: '',
@@ -1460,13 +1679,22 @@ function DeepDiveWindowInner({
       if (epoch.current !== tag) return;
       if (!r.id) {
         setHint(r.reason || 'unverified');
+        if (isStart && !followUp && lastSubmittedDraftRef.current) {
+          setDraft((cur) => cur || lastSubmittedDraftRef.current);
+          expand(true);
+        }
         const status = await client.deepDive('status');
         if (tag === epoch.current) setState(status);
         return;
       }
       if (op === 'start' && !followUp) {
-        setDraft('');
-        setReview('');
+        if (r.phase === 'error') {
+          setDraft((cur) => cur || lastSubmittedDraftRef.current);
+          expand(true);
+        } else {
+          setDraft('');
+          setReview('');
+        }
       }
       setState(r);
     } catch (err) {
@@ -1474,6 +1702,9 @@ function DeepDiveWindowInner({
         const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError' || /timed out|timeout/i.test(err.message));
         const errReason = isTimeout ? 'timeout' : 'unverified';
         setHint(errReason);
+        if (isStart && !followUp && lastSubmittedDraftRef.current) {
+          setDraft((cur) => cur || lastSubmittedDraftRef.current);
+        }
         setState((prev) => ({
           ...prev,
           phase: 'error',
@@ -1493,6 +1724,7 @@ function DeepDiveWindowInner({
           .catch(() => {});
       }
     } finally {
+      if (isStart) submitGuardRef.current.inFlight = false;
       if (epoch.current === tag) setSending(false);
     }
   };
@@ -1787,6 +2019,13 @@ function DeepDiveWindowInner({
                 }
               },
               onSubmitting: () => {
+                if (submitGuardRef.current.inFlight || sendingRef.current) return;
+                submitGuardRef.current = {
+                  inFlight: true,
+                  lastText: '',
+                  lastSource: 'voice_auto',
+                  lastAtMs: Date.now(),
+                };
                 setDraft('');
                 setReview('');
                 setMark(null);
@@ -1873,6 +2112,7 @@ function DeepDiveWindowInner({
             }
           } finally {
             if (audio.current === abort) audio.current = null;
+            submitGuardRef.current.inFlight = false;
             if (myMicEpoch === micEpoch.current && turnEpoch === epoch.current) {
               sendingRef.current = false;
               setSending(false);
@@ -2018,17 +2258,42 @@ function DeepDiveWindowInner({
   }, [visible, client, state.id, state.phase, state.reason, hint, busy, sending, voice, micMuted, fatal, calibrationOpen, micGeneration, setupOpen, consent]);
 
   const p = state.proposal;
+  const isWaiting = state.phase === 'waiting';
+  const waitCountdownSec = formatRetryCountdownSec(state.cooldown_until_ms, state.retry_after_ms, waitClock);
+  const waitingLabel = waitCountdownSec > 0 ? `${tr('retrying_in')} ${waitCountdownSec}s` : tr('waiting');
+  const errorCooldownSec =
+    state.phase === 'error' ? formatRetryCountdownSec(state.cooldown_until_ms, null, waitClock) : 0;
   const ready = canSubmit(draft, review, voice === 'audio') && !!state.id && !busy && !sending;
-  const note = hint || review || state.reason || '';
+  const note = hint || review || state.reason || (state.phase === 'error' && state.error_code ? state.error_code : '') || '';
   const activeHeardText = sanitizeDeepDiveDisplayText(heardText || state.heard_text || '');
   const formattedHeardText = activeHeardText ? `${tr('you_prefix')}${activeHeardText}` : '';
   const orbState = resolveOrbState(state.phase, voice, sending, state.orb_state);
   const statusPill =
+    (isWaiting ? waitingLabel : '') ||
     (gateNotice ? tr(gateNotice + '_brief') : '') ||
     (hint === 'stt_loading' && !micMuted ? tr('stt_loading') : '') ||
     (voice === 'audio' ? tr('transcribing_pill') : '') ||
     resolveOrbStatusLabel(orbState, state.phase, voice, state.status_label);
-  const noteText = trNote(note);
+  const noteText = isWaiting ? '' : trNote(note);
+  const showNoteBanner = Boolean(!isWaiting && note && noteText && !calibrationOpen);
+  const showRetryAction = Boolean(
+    state.phase === 'error' &&
+      !busy &&
+      !sending &&
+      errorCooldownSec === 0 &&
+      (draft.trim() || lastSubmittedDraftRef.current.trim()) &&
+      (!isFatalVoiceReason(note) || note === 'limit_429') &&
+      note !== 'quota_exceeded' &&
+      note !== 'provider_auth_failed' &&
+      note !== 'unsupported_capability',
+  );
+  const providerMeta = [
+    state.failing_provider ? (state.failing_model ? `${state.failing_provider} · ${state.failing_model}` : state.failing_provider) : '',
+    state.cloud_trace_id ? `trace ${String(state.cloud_trace_id).slice(0, 12)}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const multilineRows = computeComposerRows(draft);
   const showMicWave = orbState === 'listening' && !micMuted;
   const micWave = showMicWave ? (
     <span className="dd-mic-wave" data-testid="deepdive-mic-wave" aria-hidden="true">
@@ -2102,6 +2367,9 @@ function DeepDiveWindowInner({
         park_orb: parkOrb,
         has_approval: state.phase === 'approval',
         has_calibration: setupOpen || calibrationOpen,
+        has_note: Boolean(isWaiting || showNoteBanner || formattedHeardText || (gateNotice && !calibrationOpen)),
+        multiline_rows: multilineRows,
+        desired_height: null,
         annotation,
         annotations: annotationsToSend,
         orb_state: orbState,
@@ -2142,6 +2410,10 @@ function DeepDiveWindowInner({
     location,
     orbState,
     statusPill,
+    isWaiting,
+    showNoteBanner,
+    gateNotice,
+    multilineRows,
     parkOrb,
     showConfirmedPulse,
     suppressPointer,
@@ -2224,7 +2496,7 @@ function DeepDiveWindowInner({
   );
 
   if (!expanded && (!onClose || isTauriEnvironment())) {
-    const showCollapsedNote = Boolean(note && noteText && !calibrationOpen && note !== 'stt_loading');
+    const showCollapsedNote = Boolean(!isWaiting && note && noteText && !calibrationOpen && note !== 'stt_loading');
     const pillLabel = statusPill || (isPaused ? tr('paused') : '');
     return (
       <div className="dd-float" data-testid="deepdive-window">
@@ -2243,7 +2515,7 @@ function DeepDiveWindowInner({
             <div
               className={gateNotice ? 'dd-orb-pill dd-gate-notice' : 'dd-orb-pill'}
               data-testid="deepdive-orb-pill"
-              data-orb-state={isPaused ? 'paused' : orbState}
+              data-orb-state={isPaused ? 'paused' : isWaiting ? 'waiting' : orbState}
               data-status={pillLabel || tr('ready')}
             >
               {micWave}
@@ -2268,8 +2540,8 @@ function DeepDiveWindowInner({
                   type="button"
                   className="dd-stop-circle dd-pill-stop"
                   data-testid="deepdive-pill-stop"
-                  aria-label={tr('stop')}
-                  title={tr('stop')}
+                  aria-label={isWaiting ? tr('cancel') : tr('stop')}
+                  title={isWaiting ? tr('cancel') : tr('stop')}
                   onClick={(e) => {
                     e.stopPropagation();
                     void command('stop');
@@ -2290,6 +2562,8 @@ function DeepDiveWindowInner({
     'deepdive',
     calibrationOpen ? 'has-calibration' : state.phase === 'approval' ? 'has-approval' : '',
     showHeardInline ? 'has-heard' : '',
+    isWaiting ? 'has-waiting' : '',
+    showNoteBanner ? 'has-note' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -2299,13 +2573,20 @@ function DeepDiveWindowInner({
       className={panelClasses}
       aria-label="DeepDive"
       data-testid="deepdive-window"
+      data-phase={state.phase}
     >
       <header data-tauri-drag-region>
         {orb}
-        <GripVertical size={13} />
+        <GripVertical size={13} className="dd-grip" />
         <strong>DeepDive</strong>
-        <span role="status" data-testid="deepdive-state" data-orb-state={orbState}>
-          {tr(voice || state.phase)}
+        <span
+          role="status"
+          className="dd-state-pill"
+          data-testid="deepdive-state"
+          data-phase={state.phase}
+          data-orb-state={orbState}
+        >
+          {isWaiting ? waitingLabel : tr(voice || state.phase)}
         </span>
         {micWave}
         <div className="dd-actions">
@@ -2395,9 +2676,56 @@ function DeepDiveWindowInner({
         </div>
       )}
 
-      {note && noteText && !calibrationOpen && (
+      {isWaiting && !calibrationOpen && (
+        <div
+          className="dd-waiting-banner"
+          data-testid="deepdive-waiting"
+          role="status"
+        >
+          <div className="dd-waiting-copy">
+            <strong>{waitingLabel}</strong>
+            <small>{providerMeta || tr('waiting_retry_hint')}</small>
+          </div>
+          <button
+            type="button"
+            className="dd-cancel-wait"
+            data-testid="deepdive-wait-cancel"
+            onClick={() => void command('stop')}
+          >
+            {tr('cancel')}
+          </button>
+        </div>
+      )}
+
+      {showNoteBanner && (
         <div className="dd-note" data-testid="deepdive-note" data-reason={note} role="status">
-          {noteText}
+          <div className="dd-note-copy">
+            <span>{noteText}</span>
+            {(errorCooldownSec > 0 || providerMeta) && (
+              <span className="dd-note-meta">
+                {[errorCooldownSec > 0 ? `${tr('retrying_in')} ${errorCooldownSec}s` : '', providerMeta]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            )}
+          </div>
+          {showRetryAction && (
+            <div className="dd-note-actions">
+              <button
+                type="button"
+                className="dd-retry-btn"
+                data-testid="deepdive-retry"
+                onClick={() => {
+                  const retryText = draft.trim() || lastSubmittedDraftRef.current.trim();
+                  if (!retryText) return;
+                  if (!draft.trim()) setDraft(retryText);
+                  void command('start', retryText, { forceRetry: true });
+                }}
+              >
+                {tr('retry')}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -2543,9 +2871,11 @@ function DeepDiveWindowInner({
         </div>
       )}
 
-      <footer>
-        <input
-          type="text"
+      <footer className="dd-composer">
+        <textarea
+          rows={Math.min(4, Math.max(1, multilineRows))}
+          dir="auto"
+          className="dd-composer-input"
           aria-label={tr('input')}
           placeholder={tr('input')}
           maxLength={4096}
@@ -2553,45 +2883,63 @@ function DeepDiveWindowInner({
           ref={input}
           value={draft}
           disabled={voice === 'audio'}
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            isComposingRef.current = false;
+          }}
           onChange={(e) => {
             setDraft(e.target.value);
             if (review) setReview(e.target.value ? reviewSpeech(e.target.value) : '');
             setHint('');
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (
+              shouldSubmitComposerKey(
+                {
+                  key: e.key,
+                  shiftKey: e.shiftKey,
+                  isComposing: e.nativeEvent.isComposing,
+                  keyCode: e.nativeEvent.keyCode,
+                },
+                isComposingRef.current,
+              )
+            ) {
               e.preventDefault();
               if (ready) void command('start');
             }
           }}
         />
-        {voice === 'listening' && (
-          <button type="button" aria-label={tr('finish')} onClick={() => mic.current?.finish?.()}>
-            <Check size={14} />
+        <div className="dd-composer-controls">
+          {voice === 'listening' && (
+            <button type="button" aria-label={tr('finish')} onClick={() => mic.current?.finish?.()}>
+              <Check size={14} />
+            </button>
+          )}
+          <button
+            type="button"
+            title={micMuted ? tr('unmute') : tr('mute')}
+            aria-label={micMuted ? tr('unmute') : tr('mute')}
+            data-testid="deepdive-mic"
+            data-muted={micMuted ? 'true' : 'false'}
+            aria-pressed={!micMuted}
+            disabled={!state.id || calibrationOpen || (!consent?.microphone && (busy || sending))}
+            onClick={() => void toggleVoiceMode()}
+          >
+            {micMuted ? <MicOff size={15} /> : <Mic size={15} />}
           </button>
-        )}
-        <button
-          type="button"
-          title={micMuted ? tr('unmute') : tr('mute')}
-          aria-label={micMuted ? tr('unmute') : tr('mute')}
-          data-testid="deepdive-mic"
-          data-muted={micMuted ? 'true' : 'false'}
-          aria-pressed={!micMuted}
-          disabled={!state.id || calibrationOpen || (!consent?.microphone && (busy || sending))}
-          onClick={() => void toggleVoiceMode()}
-        >
-          {micMuted ? <MicOff size={15} /> : <Mic size={15} />}
-        </button>
-        <button
-          type="button"
-          className="dd-send"
-          data-testid="deepdive-send"
-          aria-label={tr('send')}
-          disabled={!ready}
-          onClick={() => void command('start')}
-        >
-          <ArrowUp size={16} />
-        </button>
+          <button
+            type="button"
+            className="dd-send"
+            data-testid="deepdive-send"
+            aria-label={tr('send')}
+            disabled={!ready}
+            onClick={() => void command('start')}
+          >
+            <ArrowUp size={16} />
+          </button>
+        </div>
       </footer>
     </section>
   );

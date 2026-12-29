@@ -2,7 +2,30 @@ export type StudioThemePref = 'light' | 'dark' | 'system';
 export type ResolvedStudioTheme = 'light' | 'dark';
 
 export const THEME_STORAGE_KEY = 'gemini_bots_theme';
+export const THEME_CHANGED_EVENT = 'theme-changed';
 export const DEFAULT_THEME_PREF: StudioThemePref = 'light';
+
+export interface ThemeChangedPayload {
+  theme: StudioThemePref;
+  resolved: ResolvedStudioTheme;
+}
+
+function isTauriRuntime(): boolean {
+  try {
+    return typeof window !== 'undefined' && Boolean((window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+  } catch {
+    return false;
+  }
+}
+
+function emitThemeChanged(theme: StudioThemePref, resolved: ResolvedStudioTheme): void {
+  if (!isTauriRuntime()) return;
+  void import('@tauri-apps/api/event')
+    .then(({ emit }) => emit<ThemeChangedPayload>(THEME_CHANGED_EVENT, { theme, resolved }))
+    .catch(() => {
+      // Ignore event broadcast errors when Tauri event bridge is unavailable.
+    });
+}
 
 export function normalizeThemePref(raw: unknown): StudioThemePref {
   if (raw === 'dark' || raw === 'system' || raw === 'light') return raw;
@@ -60,7 +83,9 @@ export function persistTheme(pref: StudioThemePref): ResolvedStudioTheme {
   } catch {
     // Ignore storage write errors.
   }
-  return applyThemeToDocument(normalized);
+  const resolved = applyThemeToDocument(normalized);
+  emitThemeChanged(normalized, resolved);
+  return resolved;
 }
 
 export function subscribeThemeChanges(
@@ -91,7 +116,38 @@ export function subscribeThemeChanges(
       mql.addListener(handleMedia);
     }
   }
+  let disposed = false;
+  let unlistenTauri: (() => void) | undefined;
+  if (isTauriRuntime()) {
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<ThemeChangedPayload>(THEME_CHANGED_EVENT, (ev) => {
+          if (disposed) return;
+          const nextPref = normalizeThemePref(ev.payload?.theme ?? readStoredTheme());
+          const curPref =
+            typeof document !== 'undefined'
+              ? document.documentElement?.getAttribute('data-theme-pref')
+              : null;
+          const curResolved =
+            typeof document !== 'undefined'
+              ? document.documentElement?.getAttribute('data-theme')
+              : null;
+          const nextResolved = applyThemeToDocument(nextPref);
+          if (curPref === nextPref && curResolved === nextResolved) return;
+          onChange(nextPref, nextResolved);
+        }),
+      )
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenTauri = fn;
+      })
+      .catch(() => {
+        // Ignore Tauri listener errors in restricted environments.
+      });
+  }
   return () => {
+    disposed = true;
+    unlistenTauri?.();
     window.removeEventListener('storage', handleStorage);
     if (mql) {
       if (typeof mql.removeEventListener === 'function') {

@@ -1118,7 +1118,7 @@ export const SettingsView: React.FC<Props> = ({
                     <span>Providers &amp; Security</span>
                   </button>
                 </div>
-                <span className="badge warn">Admin Console</span>
+                <span className="admin-subtle-pill">Admin Console</span>
               </div>
             </div>
 
@@ -1585,7 +1585,7 @@ export const SettingsView: React.FC<Props> = ({
                                       <code>{dev.device_id.slice(0, 14)}</code> · {dev.client_app}/{dev.client_version}
                                     </span>
                                     {dev.revoked_at ? (
-                                      <span className="badge warn">Revoked</span>
+                                      <span className="badge danger">Revoked</span>
                                     ) : (
                                       <button
                                         type="button"

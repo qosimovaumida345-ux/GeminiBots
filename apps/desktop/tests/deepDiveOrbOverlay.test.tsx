@@ -753,5 +753,11 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
     expect(cornerHtml).toContain('scale(-1,-1)');
     expect(cornerHtml).not.toContain('dd-agent-sign');
     expect(cornerHtml).not.toContain('dd-agent-press');
+
+    const overlayCss = readFileSync('src/styles/openskyOverlay.css', 'utf8');
+    expect(overlayCss).not.toMatch(/#e0f7ff/i);
+    expect(overlayCss).not.toMatch(/rgba\(\s*155,\s*227,\s*251/i);
+    expect(overlayCss).toContain('#ECFDF5');
+    expect(overlayCss).toContain('rgba(110, 231, 183, 0.72)');
   });
 });

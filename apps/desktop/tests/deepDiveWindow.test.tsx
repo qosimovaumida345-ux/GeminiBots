@@ -288,4 +288,98 @@ describe('DeepDiveWindow v1.5.9 voice resilience, waveform & error visibility', 
     expect(css).toContain("[data-theme='dark'] .dd-mic-wave i");
     expect(css).toContain('.dd-agent-press.is-secondary');
   });
+
+  it('renders waiting countdown + Cancel, explicit v1.7.3 error codes, multiline Uzbek textarea, and zero legacy blue CSS', () => {
+    // Waiting state (expanded): live countdown banner + Cancel button + provider/trace metadata.
+    const waitHtml = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow
+          initialState={{
+            id: 't-wait',
+            phase: 'waiting',
+            retry_after_ms: 4200,
+            cooldown_until_ms: Date.now() + 4200,
+            failing_provider: 'gemini',
+            failing_model: 'gemini-2.5-flash',
+            cloud_trace_id: 'trace-1234567890abcdef',
+          }}
+          initialExpanded={true}
+        />
+      </I18nProvider>,
+    );
+    expect(waitHtml).toContain('data-phase="waiting"');
+    expect(waitHtml).toContain('data-testid="deepdive-waiting"');
+    expect(waitHtml).toContain('data-testid="deepdive-wait-cancel"');
+    expect(waitHtml).toMatch(/Retrying in [45]s/);
+    expect(waitHtml).toContain('gemini · gemini-2.5-flash');
+    expect(waitHtml).toContain('trace trace-123456');
+
+    // Waiting state (collapsed pill): shows countdown & instant Cancel stop button.
+    const waitCollapsed = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow
+          initialState={{ id: 't-wait-col', phase: 'waiting', retry_after_ms: 3000 }}
+          initialExpanded={false}
+        />
+      </I18nProvider>,
+    );
+    expect(waitCollapsed).toContain('data-orb-state="waiting"');
+    expect(waitCollapsed).toContain('Retrying in 3s');
+    expect(waitCollapsed).toContain('data-testid="deepdive-pill-stop"');
+
+    // All new v1.7.3 error codes render clear localized messages and keep composer enabled.
+    for (const code of [
+      'all_providers_cooldown',
+      'quota_exceeded',
+      'provider_auth_failed',
+      'unsupported_capability',
+      'waf_blocked',
+      'limit_429',
+      'deepdive_limit',
+      'timeout',
+      'provider_unavailable',
+    ]) {
+      const html = renderToStaticMarkup(
+        <I18nProvider>
+          <DeepDiveWindow
+            initialState={{ id: `t-${code}`, phase: 'error', reason: code, error_code: code }}
+            initialExpanded={true}
+          />
+        </I18nProvider>,
+      );
+      expect(html).toContain(`data-reason="${code}"`);
+      expect(html).toContain('data-testid="deepdive-note"');
+      expect(html).not.toMatch(/data-testid="deepdive-input"[^>]*disabled=""/);
+    }
+
+    // Textarea supports multiline, Uzbek Unicode, dir="auto", and maxLength=4096.
+    const composerHtml = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow initialState={{ id: 't-txt', phase: 'ready' }} initialExpanded={true} />
+      </I18nProvider>,
+    );
+    expect(composerHtml).toMatch(/<textarea[^>]*data-testid="deepdive-input"/);
+    expect(composerHtml).toContain('rows="1"');
+    expect(composerHtml).toContain('dir="auto"');
+    expect(composerHtml).toContain('maxLength="4096"');
+
+    // Zero legacy blue/cyan/neon/indigo CSS colors in deepDive.css + 12px shadow gutter + reduced motion.
+    const css = readFileSync('src/styles/deepDive.css', 'utf8');
+    expect(css).not.toMatch(
+      /#(?:75b9ff|99cdfb|8dc4ff|38bdf8|29394d|0e223c|22d3ee|93c5fd|2681f5|e0f7ff|bae6fd|bddcff|233144|384c65|355070|0b1f36|a5d1fb|7dd3fc|52bcff|3d9fff|6868d7|5858c6|4d4dc2)/i,
+    );
+    expect(css).not.toMatch(/rgba\(\s*(?:56,\s*189,\s*248|34,\s*211,\s*238|147,\s*197,\s*253|14,\s*34,\s*60|104,\s*104,\s*215|2,\s*132,\s*199)/i);
+    expect(css).toContain('padding: 12px;');
+    expect(css).toContain('@media (prefers-reduced-motion: reduce)');
+    expect(css).toContain('#059669');
+    expect(css).toContain('#10B981');
+    expect(css).toContain('#34D399');
+    expect(css).toContain('#6EE7B7');
+    // Regression checks for live QA #263: light showcase theme, untruncated HUD pills, spaced header icons.
+    expect(css).toContain("[data-theme='light'] .dd-showcase-board");
+    expect(css).toContain("[data-theme='light'] .dd-showcase-expanded-frame .deepdive:not(.dd-setup)");
+    expect(css).toContain('.dd-showcase-hud-card .dd-orb-pill-text');
+    expect(css).toContain('text-overflow: clip');
+    expect(css).toContain('.dd-showcase-action-icon');
+  });
 });

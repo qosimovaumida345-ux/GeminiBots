@@ -297,6 +297,7 @@ fn phase_status_label(phase: &str) -> &'static str {
     match phase {
         "listening" => "Listening",
         "thinking" => "Thinking",
+        "waiting" => "Waiting",
         "executing" => "Working",
         "approval" => "Approval",
         _ => "",
@@ -311,6 +312,7 @@ struct Turn {
     action_seq: u64,
     phase: &'static str,
     status_label: &'static str,
+    status_label_override: Option<String>,
     ai_cursor: Option<[f64; 2]>,
     cursor_px: Option<[i32; 2]>,
     suppress_overlay_pointer: bool,
@@ -347,20 +349,24 @@ impl Turn {
     fn orb_state(&self) -> &'static str {
         match self.phase {
             "listening" => "listening",
-            "thinking" => "model",
+            "thinking" | "waiting" => "model",
             "executing" => "action",
             _ => "idle",
         }
     }
 
     fn status(&self) -> Value {
+        let label = self
+            .status_label_override
+            .as_deref()
+            .unwrap_or(self.status_label);
         let mut status = json!({
             "id": self.id,
             "action_seq": self.action_seq,
             "revision": *REVISIONS.borrow(),
             "phase": self.phase,
             "orb_state": self.orb_state(),
-            "status_label": self.status_label,
+            "status_label": label,
             "ai_cursor": self.ai_cursor,
             "cursor_px": self.cursor_px,
             "suppress_overlay_pointer": self.suppress_overlay_pointer,
@@ -389,6 +395,7 @@ impl Turn {
 
     fn set_phase(&mut self, phase: &'static str) {
         self.phase = phase;
+        self.status_label_override = None;
         self.status_label = match phase {
             "paused" => "Paused",
             _ => phase_status_label(phase),
@@ -541,10 +548,61 @@ fn current_seq_any(id: &str, seq: u64, phases: &[&str]) -> bool {
     t.id == id && t.action_seq == seq && phases.contains(&t.phase)
 }
 
+fn record_cloud_error_telemetry(t: &mut Turn, err: &anyhow::Error) {
+    if let Some(ce) = err.downcast_ref::<CloudRequestError>() {
+        if ce.provider.is_some() {
+            t.timing.failing_provider = ce.provider.clone();
+        }
+        if ce.model.is_some() {
+            t.timing.failing_model = ce.model.clone();
+        }
+        t.timing.error_code = Some(ce.code.clone());
+        t.timing.http_status = Some(ce.http_status);
+        if ce.provider_status.is_some() {
+            t.timing.provider_status = ce.provider_status;
+        }
+        if ce.cloud_trace_id.is_some() {
+            t.timing.cloud_trace_id = ce.cloud_trace_id.clone();
+        }
+        t.timing.retry_after_ms = ce.retry_after_ms;
+        t.timing.cooldown_until_ms = ce.cooldown_until_ms;
+        if let Some(a) = ce.attempts {
+            t.timing.attempt_count = Some(t.timing.attempt_count.unwrap_or(0).max(a));
+        }
+        if ce.failover_count.is_some() {
+            t.timing.failover_count = ce.failover_count;
+        }
+        t.timing.retryable = Some(ce.retryable);
+    }
+}
+
 fn reason(e: &anyhow::Error) -> &'static str {
-    let msg = e.to_string().to_lowercase();
+    if let Some(ce) = e.downcast_ref::<CloudRequestError>() {
+        match ce.code.as_str() {
+            "deepdive_quota_exceeded" => return "deepdive_limit",
+            "quota_exceeded" => return "quota_exceeded",
+            "all_providers_cooldown" | "provider_circuit_open" => return "all_providers_cooldown",
+            "provider_rate_limited" | "local_rate_limited" => return "limit_429",
+            "provider_auth_failed" => return "provider_auth_failed",
+            "unsupported_capability" => return "unsupported_capability",
+            "upstream_waf_blocked" => return "waf_blocked",
+            "upstream_timeout" => return "timeout",
+            "provider_unavailable"
+            | "upstream_5xx"
+            | "upstream_network_error"
+            | "no_providers_configured" => return "provider_unavailable",
+            "client_canceled" => return "cancelled",
+            _ => {}
+        }
+    }
+    let raw_msg = e.to_string();
+    let msg = raw_msg.to_lowercase();
     if msg.contains("deepdive_quota_exceeded") || msg.contains("daily deepdive limit") {
         "deepdive_limit"
+    } else if msg.contains("upstream_waf_blocked")
+        || is_blocked_html_or_waf_page(None, &raw_msg)
+    {
+        "waf_blocked"
     } else if msg.contains("uipi") || msg.contains("elevated") || msg.contains("error_access_denied") {
         "uipi_blocked"
     } else if msg.contains("429") || msg.contains("quota") || msg.contains("rate limit") {
@@ -591,13 +649,22 @@ fn finish_error(id: &str, seq: u64, e: anyhow::Error) {
         return;
     }
     let code = reason(&e);
+    record_cloud_error_telemetry(&mut t, &e);
+    let err_code = t.timing.error_code.clone().unwrap_or_default();
+    let trace_id = t.timing.cloud_trace_id.clone().unwrap_or_default();
+    let http_st = t.timing.http_status.unwrap_or(0);
     let phase = "error";
     // Preserve t.id so active status pollers receive the error state instead of freezing.
     t.fail(code);
     #[cfg(test)]
-    eprintln!("[deepdive-test] phase={phase} reason={code} err={e}");
+    eprintln!(
+        "[deepdive-test] phase={phase} reason={code} code={err_code} http={http_st} trace={trace_id} err={e}"
+    );
     #[cfg(not(test))]
-    eprintln!("[deepdive] phase={phase} reason={code} err={}", compact(&e.to_string(), 160));
+    eprintln!(
+        "[deepdive] phase={phase} reason={code} code={err_code} http={http_st} trace={trace_id} err={}",
+        compact(&e.to_string(), 160)
+    );
 }
 
 fn is_popup_host_title(title: &str) -> bool {
@@ -1495,12 +1562,21 @@ async fn snapshot_context_with_mgr(
         let mh = scope.mon_h.max(1) as i32;
         let ox = scope.mon_x;
         let oy = scope.mon_y;
-        scope.visible_windows = visible
+        let mut visible_ranked: Vec<(usize, bool, bool, desktop::VisibleWindowInfo)> = visible
             .into_iter()
             .filter(allowed_window)
-            .take(10)
             .enumerate()
             .map(|(z, w)| {
+                let is_fg = native::is_foreground_hwnd(w.hwnd);
+                let is_min = desktop::is_window_minimized(w.hwnd);
+                (z, is_fg, is_min, w)
+            })
+            .collect();
+        visible_ranked.sort_by_key(|(z, is_fg, is_min, _)| (!*is_fg, *is_min, *z));
+        scope.visible_windows = visible_ranked
+            .into_iter()
+            .take(12)
+            .map(|(z, is_fg, is_min, w)| {
                 let [x1, y1] = physical_px_to_norm1000(w.left, w.top, ox, oy, mw, mh);
                 let [x2, y2] = physical_px_to_norm1000(w.right, w.bottom, ox, oy, mw, mh);
                 json!({
@@ -1512,8 +1588,8 @@ async fn snapshot_context_with_mgr(
                         x2.round() as i32,
                         y2.round() as i32
                     ],
-                    "is_foreground": native::is_foreground_hwnd(w.hwnd),
-                    "minimized": desktop::is_window_minimized(w.hwnd),
+                    "is_foreground": is_fg,
+                    "minimized": is_min,
                     "z": z,
                 })
             })
@@ -2525,6 +2601,58 @@ fn resolve_control_by_ref_or_name<'a>(controls: &'a [Value], target: &str) -> Op
     None
 }
 
+fn is_protected_self_window_target(query: &str) -> bool {
+    let low = query.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    if matches!(
+        low.as_str(),
+        "deepdive"
+            | "gemini minis"
+            | "gemini-bots"
+            | "gemini-bots-desktop"
+            | "gemini-bots-desktop.exe"
+            | "gemini computer overlay"
+    ) {
+        return true;
+    }
+    low == std::process::id().to_string()
+}
+
+fn is_notepad_scope(s: &Scope) -> bool {
+    s.process_name.eq_ignore_ascii_case("notepad.exe")
+}
+
+fn is_telegram_saved_messages_scope(s: &Scope) -> bool {
+    let proc_low = s.process_name.to_ascii_lowercase();
+    if !proc_low.contains("telegram") {
+        return false;
+    }
+    if s.title.to_ascii_lowercase().contains("saved messages") {
+        return true;
+    }
+    s.controls.as_array().is_some_and(|arr| {
+        arr.iter().any(|el| {
+            let role = el["role"].as_str().unwrap_or_default();
+            matches!(role, "Text" | "Heading" | "Button" | "Group" | "Pane")
+                && el["name"]
+                    .as_str()
+                    .is_some_and(|n| n.trim().eq_ignore_ascii_case("saved messages"))
+        })
+    })
+}
+
+fn is_telegram_composer_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    low.is_empty()
+        || low.contains("write a message")
+        || low.contains("type a message")
+        || low.contains("message")
+        || low.contains("написать сообщение")
+        || low.contains("xabar")
+}
+
 fn parse_window_action_kind(p: &Proposal) -> Option<&'static str> {
     let raw = if !p.kind.trim().is_empty() {
         p.kind.trim()
@@ -2586,11 +2714,8 @@ fn validate(p: &Proposal, s: &Scope) -> Result<String> {
                 p.text.trim()
             };
             ensure!(!q.is_empty() && q.chars().count() <= 160, "unclear window");
-            let low = q.to_lowercase();
             ensure!(
-                !low.contains("gemini minis")
-                    && !low.contains("gemini-bots")
-                    && !low.contains("deepdive"),
+                !is_protected_self_window_target(q),
                 "cannot close DeepDive or Gemini Minis"
             );
             Ok(format!("Close · {}", compact(q, 48)))
@@ -2600,11 +2725,8 @@ fn validate(p: &Proposal, s: &Scope) -> Result<String> {
             let q = p.target.trim();
             ensure!(q.chars().count() <= 160, "unclear window");
             if !q.is_empty() {
-                let low = q.to_lowercase();
                 ensure!(
-                    !low.contains("gemini minis")
-                        && !low.contains("gemini-bots")
-                        && !low.contains("deepdive"),
+                    !is_protected_self_window_target(q),
                     "cannot modify DeepDive or Gemini Minis window"
                 );
             }
@@ -2720,13 +2842,16 @@ fn validate(p: &Proposal, s: &Scope) -> Result<String> {
             let el = resolve_control_by_ref_or_name(refs, &p.target)
                 .ok_or(anyhow!("unclear element"))?;
             let role = el["role"].as_str().unwrap_or_default();
+            let name = el["name"].as_str().unwrap_or_default();
             let valid_role = matches!(
                 role,
-                "Edit" | "textbox" | "searchbox" | "Document" | "ComboBox" | "Custom"
+                "Edit" | "RichEdit" | "textbox" | "searchbox" | "Document" | "ComboBox" | "Custom"
             ) || (is_calc
-                && matches!(role, "Text" | "Group" | "Pane" | "Custom"));
+                && matches!(role, "Text" | "Group" | "Pane" | "Custom"))
+                || (is_telegram_saved_messages_scope(s)
+                    && matches!(role, "Text" | "Group" | "Pane" | "Control")
+                    && is_telegram_composer_name(name));
             ensure!(valid_role, "unclear field");
-            let name = el["name"].as_str().unwrap_or_default();
             let label = if s.hwnd != 0 {
                 s.title.clone()
             } else {
@@ -3423,6 +3548,7 @@ async fn call_model_step_with_budget(
     match endpoint {
         PlanEndpoint::Studio => {
             let mut buffer=String::new();
+            let mut step_ttft_recorded: Option<u128> = None;
             let r = chat_completion_stream_with_options(
                 &state.db,
                 "gemini_studio",
@@ -3440,19 +3566,29 @@ async fn call_model_step_with_budget(
                     if t.id != id || t.action_seq != seq || t.phase != "thinking" { return; }
                     match delta {
                         StreamDelta::Content(chunk) if !chunk.is_empty() => {
-                            t.timing.llm_ttft_ms.get_or_insert(start.elapsed().as_millis());
+                            let ttft = start.elapsed().as_millis();
+                            t.timing.llm_ttft_ms.get_or_insert(ttft);
+                            if step_ttft_recorded.is_none() {
+                                step_ttft_recorded = Some(ttft);
+                                t.timing.last_step_ttft_ms = Some(ttft);
+                            }
                             if buffer.len()+chunk.len()<=65536 {
                                 buffer.push_str(&chunk);
                                 let prefix=visible_prefix(&buffer);
                                 if !prefix.is_empty(){
                                     if t.timing.first_answer_ms.is_none(){t.timing.first_answer_ms=t.timing.elapsed();}
-                                    t.first_ms.get_or_insert(start.elapsed().as_millis());
+                                    t.first_ms.get_or_insert(ttft);
                                     if t.answer != prefix { t.answer=prefix; publish_revision(); }
                                 }
                             }
                         }
                         StreamDelta::ToolCallProgress{..} => {
-                            t.timing.llm_ttft_ms.get_or_insert(start.elapsed().as_millis());
+                            let ttft = start.elapsed().as_millis();
+                            t.timing.llm_ttft_ms.get_or_insert(ttft);
+                            if step_ttft_recorded.is_none() {
+                                step_ttft_recorded = Some(ttft);
+                                t.timing.last_step_ttft_ms = Some(ttft);
+                            }
                         }
                         _=>{}
                     }
@@ -3462,13 +3598,39 @@ async fn call_model_step_with_budget(
             {
                 let mut t=turn();
                 ensure!(t.id==id && t.action_seq==seq && t.phase=="thinking","stale");
-                t.timing.llm_total_ms.get_or_insert(start.elapsed().as_millis());
+                let step_elapsed = start.elapsed().as_millis();
+                t.timing.llm_total_ms = Some(
+                    t.timing.llm_total_ms.unwrap_or(0).saturating_add(step_elapsed),
+                );
+                if step_ttft_recorded.is_none() {
+                    t.timing.llm_ttft_ms.get_or_insert(step_elapsed);
+                    t.timing.last_step_ttft_ms = Some(step_elapsed);
+                }
                 if let Some((provider,model))=r.route {
-                    t.timing.llm_provider.get_or_insert(provider);
-                    t.timing.llm_model.get_or_insert(model);
+                    t.timing.llm_provider = Some(provider);
+                    t.timing.llm_model = Some(model);
+                } else {
+                    if let Some(provider) = r
+                        .resolved_provider
+                        .filter(|p| !p.trim().is_empty() && p != "gemini_cloud")
+                    {
+                        t.timing.llm_provider = Some(provider);
+                    }
+                    if let Some(model) = r.resolved_model.filter(|m| !m.trim().is_empty()) {
+                        t.timing.llm_model = Some(model);
+                    }
+                }
+                if let Some(ctid) = r.cloud_trace_id {
+                    t.timing.cloud_trace_id = Some(ctid);
                 }
                 if r.route_ms.is_some() {
                     t.timing.route_ms = r.route_ms;
+                }
+                if r.failover_count.is_some() {
+                    t.timing.failover_count = r.failover_count;
+                }
+                if r.upstream_latency_ms.is_some() {
+                    t.timing.upstream_latency_ms = r.upstream_latency_ms;
                 }
                 if let Some(ref u) = r.usage {
                     if u.prompt_tokens > 0 {
@@ -3530,26 +3692,71 @@ async fn call_model_step_with_budget(
                 .await
                 .map_err(|e| {
                     if e.is_timeout() {
-                        anyhow!("timeout: provider request timed out")
+                        anyhow::Error::new(CloudRequestError::synthetic(
+                            504,
+                            "upstream_timeout",
+                            Some("skydive-auto"),
+                            Some(1),
+                            true,
+                            "timeout: provider request timed out".into(),
+                        ))
                     } else {
                         e.into()
                     }
                 })?;
             let status = resp.status();
-            if status.as_u16() == 401 {
-                bail!("401 unauthorized");
+            let resp_headers = resp.headers().clone();
+            let resp_provider = resp_headers
+                .get("x-studio-provider")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            let resp_model = resp_headers
+                .get("x-studio-model")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            let resp_trace = resp_headers
+                .get("x-studio-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            if !status.is_success() {
+                let raw_err = resp.text().await.unwrap_or_default();
+                if status.as_u16() == 401
+                    && !serde_json::from_str::<Value>(&raw_err)
+                        .ok()
+                        .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_string))
+                        .is_some()
+                {
+                    bail!("401 unauthorized");
+                }
+                return Err(anyhow::Error::new(CloudRequestError::from_response(
+                    status.as_u16(),
+                    &resp_headers,
+                    &raw_err,
+                    Some(1),
+                )));
             }
-            if status.as_u16() == 429 {
-                bail!("429 rate limit");
-            }
-            ensure!(status.is_success(), "provider status {}", status.as_u16());
             let data: Value = resp.json().await?;
             {
                 let mut t = turn();
                 ensure!(t.id == id && t.action_seq == seq && t.phase == "thinking", "stale");
                 let elapsed = start.elapsed().as_millis();
                 t.timing.llm_ttft_ms.get_or_insert(elapsed);
-                t.timing.llm_total_ms.get_or_insert(elapsed);
+                t.timing.last_step_ttft_ms = Some(elapsed);
+                t.timing.llm_total_ms = Some(
+                    t.timing.llm_total_ms.unwrap_or(0).saturating_add(elapsed),
+                );
+                if let Some(p) = resp_provider {
+                    t.timing.llm_provider = Some(p);
+                }
+                if let Some(m) = resp_model {
+                    t.timing.llm_model = Some(m);
+                }
+                if let Some(tr) = resp_trace {
+                    t.timing.cloud_trace_id = Some(tr);
+                }
             }
             let choice = &data["choices"][0];
             let content = choice["message"]["content"]
@@ -4191,16 +4398,15 @@ async fn settle_foreground_after_launch(
                 last_focus_try = Some(Instant::now());
                 guard(id, seq, esc)?;
                 let _ = tokio::task::spawn_blocking(move || {
-                    if m_minimized || desktop::is_window_minimized(mh) {
-                        let _ = desktop::set_window_state_by_hwnd(mh, "restore");
-                    }
-                    desktop::bring_window_to_foreground_for_input(mh)
+                    desktop::restore_and_activate_window(mh)
                 })
                 .await;
                 abortable_sleep(id, seq, esc, 140).await?;
                 let verified_fg = tokio::task::spawn_blocking(move || {
                     let fg = native::get_foreground_window_meta().0;
-                    (fg == mh || native::is_foreground_hwnd(mh)) && !desktop::is_window_minimized(mh)
+                    (fg == mh || native::is_foreground_hwnd(mh))
+                        && !desktop::is_window_minimized(mh)
+                        && desktop::is_window_open_and_visible(mh)
                 })
                 .await
                 .unwrap_or(false);
@@ -5234,11 +5440,24 @@ async fn execute_verified_type(
             );
         }
         if was_inactive && !is_owned_popup {
+            let settle_budget_ms = if is_notepad_scope(scope) { 550 } else { 350 };
             let _ = tokio::task::spawn_blocking(move || {
-                desktop::bring_window_to_foreground_for_input(focus_hwnd)
+                desktop::restore_and_activate_window(focus_hwnd)
             })
             .await;
-            abortable_sleep(id, seq, esc, 80).await?;
+            let focus_started = Instant::now();
+            loop {
+                abortable_sleep(id, seq, esc, 60).await?;
+                let is_fg = tokio::task::spawn_blocking(move || {
+                    native::is_foreground_hwnd(focus_hwnd)
+                        && !desktop::is_window_minimized(focus_hwnd)
+                })
+                .await
+                .unwrap_or(false);
+                if is_fg || focus_started.elapsed() >= Duration::from_millis(settle_budget_ms) {
+                    break;
+                }
+            }
             let (_, post_proc, post_title, _) = window_at_point_meta(px, py);
             if is_blocked_window_meta(&post_proc, &post_title) {
                 bail!("target changed: protected window");
@@ -5246,7 +5465,8 @@ async fn execute_verified_type(
         }
         guard(id, seq, esc)?;
         click_ms = perform_focus_click_at(state, type_hwnd, px, py).await?;
-        abortable_sleep(id, seq, esc, 120).await?;
+        let click_settle_ms = if is_notepad_scope(scope) { 180 } else { 120 };
+        abortable_sleep(id, seq, esc, click_settle_ms).await?;
         if wants_enter && p.recipient.trim().is_empty() {
             let (post_click_hwnd, post_click_title) =
                 tokio::task::spawn_blocking(native::get_foreground_window_meta)
@@ -6647,9 +6867,13 @@ async fn execute_step_action(
                     post_frame: None,
                 });
             };
-            let already_fg = tokio::task::spawn_blocking(move || native::is_foreground_hwnd(matched_hwnd))
-                .await
-                .unwrap_or(false);
+            let already_fg = tokio::task::spawn_blocking(move || {
+                native::is_foreground_hwnd(matched_hwnd)
+                    && !desktop::is_window_minimized(matched_hwnd)
+                    && desktop::is_window_open_and_visible(matched_hwnd)
+            })
+            .await
+            .unwrap_or(false);
             if already_fg {
                 return Ok(StepExecResult {
                     verified: true,
@@ -6668,14 +6892,22 @@ async fn execute_step_action(
             }
             guard(id, seq, esc)?;
             let _ = tokio::task::spawn_blocking(move || {
-                desktop::bring_window_to_foreground_for_input(matched_hwnd)
+                desktop::restore_and_activate_window(matched_hwnd)
             })
             .await;
             abortable_sleep(id, seq, esc, 140).await?;
-            let fg_now = tokio::task::spawn_blocking(|| native::get_foreground_window_meta().0)
-                .await
-                .unwrap_or(0);
-            let verified = fg_now == matched_hwnd || native::is_foreground_hwnd(matched_hwnd);
+            let (fg_now, is_fg, is_min, is_vis) = tokio::task::spawn_blocking(move || {
+                let fg = native::get_foreground_window_meta().0;
+                (
+                    fg,
+                    fg == matched_hwnd || native::is_foreground_hwnd(matched_hwnd),
+                    desktop::is_window_minimized(matched_hwnd),
+                    desktop::is_window_open_and_visible(matched_hwnd),
+                )
+            })
+            .await
+            .unwrap_or((0, false, true, false));
+            let verified = is_fg && !is_min && is_vis;
             Ok(StepExecResult {
                 verified,
                 click_ms: 0,
@@ -6727,24 +6959,22 @@ async fn execute_step_action(
             if let Some((existing_hwnd, existing_title)) = already_open {
                 guard(id, seq, esc)?;
                 let _ = tokio::task::spawn_blocking(move || {
-                    if desktop::is_window_minimized(existing_hwnd) {
-                        let _ = desktop::set_window_state_by_hwnd(existing_hwnd, "restore");
-                    }
-                    desktop::bring_window_to_foreground_for_input(existing_hwnd)
+                    desktop::restore_and_activate_window(existing_hwnd)
                 })
                 .await;
                 let restore_started = Instant::now();
                 let (ok, fg_now) = loop {
                     abortable_sleep(id, seq, esc, 50).await?;
-                    let (cur_fg, is_fg, is_min) = tokio::task::spawn_blocking(move || {
+                    let (cur_fg, is_fg, is_min, is_vis) = tokio::task::spawn_blocking(move || {
                         let cur = native::get_foreground_window_meta().0;
                         let is_fg = cur == existing_hwnd || native::is_foreground_hwnd(existing_hwnd);
                         let is_min = desktop::is_window_minimized(existing_hwnd);
-                        (cur, is_fg, is_min)
+                        let is_vis = desktop::is_window_open_and_visible(existing_hwnd);
+                        (cur, is_fg, is_min, is_vis)
                     })
                     .await
-                    .unwrap_or((0, false, true));
-                    let is_ok = is_fg && !is_min;
+                    .unwrap_or((0, false, true, false));
+                    let is_ok = is_fg && !is_min && is_vis;
                     if is_ok || restore_started.elapsed() >= Duration::from_millis(350) {
                         break (is_ok, cur_fg);
                     }
@@ -6780,10 +7010,10 @@ async fn execute_step_action(
                 let Some(exe) = web::find_executable_for_family("chrome") else {
                     return false;
                 };
-                match std::process::Command::new(&exe).spawn() {
+                match desktop::launch_visible_executable(&exe, &[]) {
                     Ok(_) => true,
                     Err(e) => {
-                        tracing::warn!("[deepdive] direct chrome spawn failed ({exe}): {e}");
+                        tracing::warn!("[deepdive] direct visible chrome launch failed ({exe}): {e}");
                         false
                     }
                 }
@@ -6871,21 +7101,58 @@ async fn execute_step_action(
                     settle_foreground_after_launch(id, seq, esc, fg_before, &target_q, 2500).await?;
             }
             match matched {
-                Some((hwnd, proc_name, title)) => Ok(StepExecResult {
-                    verified: true,
-                    click_ms: 0,
-                    loc_label: compact(&title, 48),
-                    detail: format!(
-                        "VERIFIED (launched: {} — {})",
-                        compact(&proc_name, 40),
-                        compact(&title, 64)
-                    ),
-                    pre_fg_hwnd: fg_before,
-                    pre_frame_dhash: None,
-                    post_fg_hwnd: hwnd,
-                    post_frame_dhash: None,
-                    post_frame: None,
-                }),
+                Some((hwnd, proc_name, title)) => {
+                    let (mut not_min, mut is_vis) = tokio::task::spawn_blocking(move || {
+                        (
+                            !desktop::is_window_minimized(hwnd),
+                            desktop::is_window_open_and_visible(hwnd),
+                        )
+                    })
+                    .await
+                    .unwrap_or((false, false));
+                    if !not_min || !is_vis {
+                        guard(id, seq, esc)?;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            desktop::restore_and_activate_window(hwnd)
+                        })
+                        .await;
+                        abortable_sleep(id, seq, esc, 120).await?;
+                        let pair = tokio::task::spawn_blocking(move || {
+                            (
+                                !desktop::is_window_minimized(hwnd),
+                                desktop::is_window_open_and_visible(hwnd),
+                            )
+                        })
+                        .await
+                        .unwrap_or((false, false));
+                        not_min = pair.0;
+                        is_vis = pair.1;
+                    }
+                    let launch_ok = not_min && is_vis;
+                    Ok(StepExecResult {
+                        verified: launch_ok,
+                        click_ms: 0,
+                        loc_label: compact(&title, 48),
+                        detail: if launch_ok {
+                            format!(
+                                "VERIFIED (launched: {} — {})",
+                                compact(&proc_name, 40),
+                                compact(&title, 64)
+                            )
+                        } else {
+                            format!(
+                                "LAUNCH_HIDDEN_OR_MINIMIZED ({} — {})",
+                                compact(&proc_name, 40),
+                                compact(&title, 64)
+                            )
+                        },
+                        pre_fg_hwnd: fg_before,
+                        pre_frame_dhash: None,
+                        post_fg_hwnd: hwnd,
+                        post_frame_dhash: None,
+                        post_frame: None,
+                    })
+                }
                 None => {
                     let actual_fg = tokio::task::spawn_blocking(format_actual_fg_label)
                         .await
@@ -7655,18 +7922,129 @@ async fn run_local_app_reflex(
     Ok(true)
 }
 
+const MAX_CHECKPOINT_RETRIES_PER_TURN: usize = 2;
+const MAX_CHECKPOINT_SINGLE_WAIT_MS: u64 = 12_000;
+const MAX_CHECKPOINT_TOTAL_WAIT_MS: u64 = 18_000;
+
+fn compute_checkpoint_retry_wait_ms(
+    step_idx: usize,
+    step_history: &[String],
+    err: &anyhow::Error,
+    retries_used: usize,
+    total_wait_used_ms: u64,
+) -> Option<u64> {
+    if retries_used >= MAX_CHECKPOINT_RETRIES_PER_TURN || step_idx == 0 {
+        return None;
+    }
+    if !step_history
+        .iter()
+        .any(|s| s.contains("VERIFIED") || s.ends_with("-> ok"))
+    {
+        return None;
+    }
+    let r = reason(err);
+    if !matches!(
+        r,
+        "limit_429"
+            | "all_providers_cooldown"
+            | "provider_unavailable"
+            | "timeout"
+            | "waf_blocked"
+    ) {
+        return None;
+    }
+    let now_ms = native::now_epoch_ms_u64();
+    let base_wait_ms = if let Some(ce) = err.downcast_ref::<CloudRequestError>() {
+        if !ce.retryable {
+            return None;
+        }
+        if let Some(ra) = ce.retry_after_ms {
+            ra
+        } else if let Some(until) = ce.cooldown_until_ms {
+            until.saturating_sub(now_ms)
+        } else if retries_used == 0 {
+            800
+        } else {
+            1_600
+        }
+    } else if retries_used == 0 {
+        800
+    } else {
+        1_600
+    };
+    if base_wait_ms > MAX_CHECKPOINT_SINGLE_WAIT_MS {
+        return None;
+    }
+    let jitter_ms = if base_wait_ms == 0 {
+        0
+    } else {
+        (now_ms % 120).min(MAX_CHECKPOINT_SINGLE_WAIT_MS.saturating_sub(base_wait_ms))
+    };
+    let wait_ms = base_wait_ms.saturating_add(jitter_ms);
+    if total_wait_used_ms.saturating_add(wait_ms) > MAX_CHECKPOINT_TOTAL_WAIT_MS {
+        return None;
+    }
+    Some(wait_ms)
+}
+
+#[cfg(test)]
 fn should_retry_checkpoint(
     step_idx: usize,
     step_history: &[String],
     err: &anyhow::Error,
     already_retried: bool,
 ) -> bool {
-    !already_retried
-        && step_idx > 0
-        && step_history
-            .iter()
-            .any(|s| s.contains("VERIFIED") || s.ends_with("-> ok"))
-        && matches!(reason(err), "provider_unavailable" | "timeout")
+    let retries_used = if already_retried {
+        MAX_CHECKPOINT_RETRIES_PER_TURN
+    } else {
+        0
+    };
+    compute_checkpoint_retry_wait_ms(step_idx, step_history, err, retries_used, 0).is_some()
+}
+
+fn build_step_messages(
+    input: &str,
+    source: &str,
+    step_idx: usize,
+    prev_compact: &str,
+    conversation_history: &[Value],
+    step_history: &[String],
+    scope: &Scope,
+) -> (Vec<ChatMessagePayload>, usize) {
+    let mut payload_obj = serde_json::Map::new();
+    payload_obj.insert("current_user_request".into(), json!(input));
+    payload_obj.insert("final".into(), json!(input));
+    payload_obj.insert("source".into(), json!(source));
+    payload_obj.insert("step".into(), json!(step_idx + 1));
+    payload_obj.insert("max_steps".into(), json!(MAX_AUTONOMOUS_STEPS));
+    if !prev_compact.trim().is_empty() {
+        payload_obj.insert("previous".into(), json!(prev_compact));
+    }
+    if !conversation_history.is_empty() {
+        payload_obj.insert("conversation_history".into(), json!(conversation_history));
+    }
+    if !step_history.is_empty() {
+        payload_obj.insert("previous_steps".into(), json!(step_history));
+    }
+    payload_obj.insert("context".into(), scope.public());
+    let payload_text = Value::Object(payload_obj).to_string();
+    let payload_bytes = payload_text.len() + scope.frame.as_ref().map_or(0, |f| f.data_url.len());
+    let user_msg = if let Some(ref frame) = scope.frame {
+        ChatMessagePayload {
+            role: "user".into(),
+            content: payload_text.clone(),
+            reasoning_content: None,
+            content_parts: Some(vec![
+                json!({ "type": "text", "text": payload_text }),
+                json!({ "type": "image_url", "image_url": { "url": frame.data_url } }),
+            ]),
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    } else {
+        msg("user", payload_text)
+    };
+    (vec![msg("system", POLICY.into()), user_msg], payload_bytes)
 }
 
 fn parse_pure_scroll_reflex(input: &str) -> Option<(i32, &'static str)> {
@@ -8009,6 +8387,8 @@ async fn plan_and_run_loop(
     let mut repeat_action_sig: Option<(String, String)> = None;
     let mut repeat_action_count: usize = 0;
     let mut repeat_action_outcome: String = String::new();
+    let mut checkpoint_retries_used: usize = 0;
+    let mut checkpoint_wait_used_ms: u64 = 0;
 
     for step_idx in start_step..MAX_AUTONOMOUS_STEPS {
         ensure!(current_seq(&id, "thinking", seq), "stale");
@@ -8018,7 +8398,7 @@ async fn plan_and_run_loop(
         }
 
         let snap_wall = Instant::now();
-        let scope = if let Some(ref s) = fixed_scope {
+        let mut scope = if let Some(ref s) = fixed_scope {
             s.clone()
         } else {
             let pf = if step_idx == 0 {
@@ -8073,78 +8453,139 @@ async fn plan_and_run_loop(
         } else {
             history.clone()
         };
-        let mut payload_obj = serde_json::Map::new();
-        payload_obj.insert("current_user_request".into(), json!(input));
-        payload_obj.insert("final".into(), json!(input));
-        payload_obj.insert("source".into(), json!(source));
-        payload_obj.insert("step".into(), json!(step_idx + 1));
-        payload_obj.insert("max_steps".into(), json!(MAX_AUTONOMOUS_STEPS));
-        if !prev_compact.trim().is_empty() {
-            payload_obj.insert("previous".into(), json!(prev_compact));
-        }
-        if !conversation_history.is_empty() {
-            payload_obj.insert("conversation_history".into(), json!(conversation_history));
-        }
-        if !step_history.is_empty() {
-            payload_obj.insert("previous_steps".into(), json!(step_history));
-        }
-        payload_obj.insert("context".into(), scope.public());
-        let payload_text = Value::Object(payload_obj).to_string();
-
-        let payload_bytes = payload_text.len()
-            + scope.frame.as_ref().map_or(0, |f| f.data_url.len());
+        let (mut messages, mut payload_bytes) = build_step_messages(
+            &input,
+            &source,
+            step_idx,
+            &prev_compact,
+            &conversation_history,
+            &step_history,
+            &scope,
+        );
         {
             let mut t = turn();
             ensure!(t.id == id && t.action_seq == seq && t.phase == "thinking", "stale");
             t.timing.payload_bytes = payload_bytes;
         }
-        let user_msg = if let Some(ref frame) = scope.frame {
-            ChatMessagePayload {
-                role: "user".into(),
-                content: payload_text.clone(),
-                reasoning_content: None,
-                content_parts: Some(vec![
-                    json!({ "type": "text", "text": payload_text }),
-                    json!({ "type": "image_url", "image_url": { "url": frame.data_url } }),
-                ]),
-                tool_call_id: None,
-                tool_calls: None,
-            }
-        } else {
-            msg("user", payload_text)
-        };
 
-        let messages = [msg("system", POLICY.into()), user_msg];
         let mut start = Instant::now();
-        let mut checkpoint_retried = false;
         let response = loop {
             let call_res = tokio::time::timeout(
                 Duration::from_secs(35),
                 call_model_step(&state, &id, seq, &messages, &tools, start, &endpoint),
             )
             .await
-            .map_err(|_| anyhow!("timeout: AI response timed out"))
+            .map_err(|_| {
+                anyhow::Error::new(CloudRequestError::synthetic(
+                    504,
+                    "upstream_timeout",
+                    Some("skydive-auto"),
+                    Some(1),
+                    true,
+                    "timeout: AI response timed out".into(),
+                ))
+            })
             .and_then(|r| r);
             match call_res {
                 Ok(resp) => break resp,
-                Err(err)
-                    if should_retry_checkpoint(
+                Err(err) => {
+                    if let Some(wait_ms) = compute_checkpoint_retry_wait_ms(
                         step_idx,
                         &step_history,
                         &err,
-                        checkpoint_retried,
-                    ) =>
-                {
-                    checkpoint_retried = true;
-                    tracing::warn!(
-                        "[deepdive] transient {} at step {} checkpoint; retrying once in 800ms",
-                        reason(&err),
-                        step_idx + 1
-                    );
-                    abortable_sleep_session(&id, seq, esc, 800).await?;
-                    start = Instant::now();
+                        checkpoint_retries_used,
+                        checkpoint_wait_used_ms,
+                    ) {
+                        checkpoint_retries_used += 1;
+                        checkpoint_wait_used_ms = checkpoint_wait_used_ms.saturating_add(wait_ms);
+                        let ceil_secs = ((wait_ms + 999) / 1000).max(1);
+                        let now_ms = native::now_epoch_ms_u64();
+                        let effective_cooldown = err
+                            .downcast_ref::<CloudRequestError>()
+                            .and_then(|ce| ce.cooldown_until_ms)
+                            .unwrap_or_else(|| now_ms.saturating_add(wait_ms));
+                        {
+                            let mut t = turn();
+                            ensure!(
+                                t.id == id && t.action_seq == seq && t.phase == "thinking",
+                                "stale"
+                            );
+                            record_cloud_error_telemetry(&mut t, &err);
+                            t.timing.retry_after_ms = Some(wait_ms);
+                            t.timing.cooldown_until_ms = Some(effective_cooldown);
+                            t.timing.attempt_count = Some(
+                                t.timing
+                                    .attempt_count
+                                    .unwrap_or(0)
+                                    .max((checkpoint_retries_used as u32) + 1),
+                            );
+                            t.set_phase("waiting");
+                            t.status_label_override = Some(format!("Retrying in {ceil_secs}s"));
+                            publish_revision();
+                        }
+                        tracing::warn!(
+                            "[deepdive] transient {} at step {} checkpoint; retry {}/{} in {}ms",
+                            reason(&err),
+                            step_idx + 1,
+                            checkpoint_retries_used,
+                            MAX_CHECKPOINT_RETRIES_PER_TURN,
+                            wait_ms
+                        );
+                        abortable_sleep_session(&id, seq, esc, wait_ms).await?;
+                        {
+                            let mut t = turn();
+                            ensure!(
+                                t.id == id && t.action_seq == seq && t.phase == "waiting",
+                                "stale"
+                            );
+                            t.timing.retry_after_ms = None;
+                            t.timing.cooldown_until_ms = None;
+                            t.set_phase("thinking");
+                        }
+                        // Re-check screen/focus before resuming at step_idx (never re-run verified steps).
+                        if fixed_scope.is_none() {
+                            let (cur_hwnd, cur_title) =
+                                tokio::task::spawn_blocking(native::get_foreground_window_meta)
+                                    .await
+                                    .unwrap_or((0, String::new()));
+                            if cur_hwnd != scope.hwnd || cur_title != scope.title {
+                                let (eff_profile, cdp_src) = if !profile.is_empty() {
+                                    let src = resolve_active_cdp_for_profile(&state, &profile)
+                                        .await
+                                        .unwrap_or(CdpMgrSource::Local);
+                                    (profile.clone(), src)
+                                } else {
+                                    (String::new(), CdpMgrSource::Local)
+                                };
+                                let cdp_mgr = cdp_mgr_for_source(&state, cdp_src);
+                                if let Ok((fresh_scope, _)) =
+                                    plan_snapshot(hwnd, &eff_profile, cdp_mgr, capture_enabled, None)
+                                        .await
+                                {
+                                    scope = fresh_scope;
+                                    let (rebuilt_msgs, rebuilt_bytes) = build_step_messages(
+                                        &input,
+                                        &source,
+                                        step_idx,
+                                        &prev_compact,
+                                        &conversation_history,
+                                        &step_history,
+                                        &scope,
+                                    );
+                                    messages = rebuilt_msgs;
+                                    payload_bytes = rebuilt_bytes;
+                                    let mut t = turn();
+                                    if t.id == id && t.action_seq == seq && t.phase == "thinking" {
+                                        t.timing.payload_bytes = payload_bytes;
+                                    }
+                                }
+                            }
+                        }
+                        start = Instant::now();
+                        continue;
+                    }
+                    return Err(err);
                 }
-                Err(err) => return Err(err),
             }
         };
 
@@ -9010,7 +9451,7 @@ async fn plan_and_run_loop(
 }
 
 fn guard_session(id: &str, seq: u64, esc: u64) -> Result<()> {
-    ensure!(current_seq_any(id, seq, &["executing", "thinking"]), "stale");
+    ensure!(current_seq_any(id, seq, &["executing", "thinking", "waiting"]), "stale");
     ensure!(native::escape_press_count() == esc, "cancelled");
     Ok(())
 }
@@ -9446,13 +9887,13 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
                 let unchanged = *events.borrow_and_update() == after;
                 let running = {
                     let t = turn();
-                    t.id == id && matches!(t.phase, "thinking" | "executing")
+                    t.id == id && matches!(t.phase, "thinking" | "waiting" | "executing")
                 };
                 if unchanged && !id.is_empty() && running {
                     let _ = tokio::time::timeout(Duration::from_millis(650), events.changed()).await;
                 }
                 let t = turn();
-                if t.id == id && matches!(t.phase, "thinking" | "executing") {
+                if t.id == id && matches!(t.phase, "thinking" | "waiting" | "executing") {
                     return Ok(t.status());
                 }
             }
@@ -9649,7 +10090,7 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
         "pause" => {
             let mut t = turn();
             ensure!(!id.is_empty() && id == t.id, "stale");
-            if matches!(t.phase, "executing" | "thinking") {
+            if matches!(t.phase, "executing" | "thinking" | "waiting") {
                 if let Some(job) = t.job.take() {
                     job.abort();
                 }
@@ -9715,7 +10156,7 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
             {
                 let mut t = turn();
                 if op=="interrupt" {ensure!(!id.is_empty() && id==t.id, "stale");}
-                if matches!(t.phase, "executing" | "thinking")
+                if matches!(t.phase, "executing" | "thinking" | "waiting")
                     && state
                         .runs
                         .desktop
@@ -9801,7 +10242,7 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
                     ensure!(t.mic_count < MAX_AUDIO_BUDGET, "budget");
                 }
                 ensure!(
-                    (listen_only && matches!(t.phase, "thinking" | "executing")) || matches!(
+                    (listen_only && matches!(t.phase, "thinking" | "waiting" | "executing")) || matches!(
                         t.phase,
                         "ready" | "done" | "stopped" | "verified" | "check" | "error"
                     ),
@@ -10029,7 +10470,7 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
                 .is_some();
             let mut t = turn();
             ensure!(
-                id == t.id && audio_generation == t.audio_generation && !matches!(t.phase, "executing" | "thinking" | "approval"),
+                id == t.id && audio_generation == t.audio_generation && !matches!(t.phase, "executing" | "thinking" | "waiting" | "approval"),
                 "stale"
             );
             ensure!(t.count < MAX_REQUEST_BUDGET, "budget");
@@ -10465,15 +10906,15 @@ mod tests {
         assert_eq!(norm1000_to_physical_px(500.0, 500.0, 0, 0, 1920, 1080), (960, 540));
     }
 
-    fn spawn_mock_loopback_seq(
-        responses: Vec<(u16, Value)>,
+    fn spawn_mock_loopback_seq_with_headers(
+        responses: Vec<(u16, Vec<(&'static str, String)>, u64, Value)>,
     ) -> (String, std::sync::mpsc::Receiver<Value>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for (status_code, response_body) in responses {
+            for (status_code, extra_headers, delay_ms, response_body) in responses {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut buf = Vec::new();
@@ -10512,22 +10953,42 @@ mod tests {
                             }
                         }
                     }
+                    if delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
                     let body = response_body.to_string();
                     let reason_text = match status_code {
                         200 => "OK",
                         401 => "Unauthorized",
                         429 => "Too Many Requests",
+                        503 => "Service Unavailable",
+                        504 => "Gateway Timeout",
                         _ => "Error",
                     };
+                    let mut hdr_block = String::new();
+                    for (k, v) in extra_headers {
+                        hdr_block.push_str(&format!("{k}: {v}\r\n"));
+                    }
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 {status_code} {reason_text}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        "HTTP/1.1 {status_code} {reason_text}\r\nContent-Type: application/json\r\n{hdr_block}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     );
                 }
             }
         });
         (format!("http://{addr}/v1/chat/completions"), rx)
+    }
+
+    fn spawn_mock_loopback_seq(
+        responses: Vec<(u16, Value)>,
+    ) -> (String, std::sync::mpsc::Receiver<Value>) {
+        spawn_mock_loopback_seq_with_headers(
+            responses
+                .into_iter()
+                .map(|(st, body)| (st, Vec::new(), 0, body))
+                .collect(),
+        )
     }
 
     fn spawn_mock_loopback(
@@ -14710,6 +15171,393 @@ mod tests {
         assert_eq!(p3["step"], 2);
         assert_eq!(p3["previous_steps"].as_array().unwrap().len(), 1);
         assert_eq!(turn().status()["answer"], "Bajarildi.");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_retry_429_retry_after_preserves_verified_steps_and_attribution() {
+        let _guard = TEST_TURN_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::super::tests::test_app_state(dir.path());
+        let (url, rx) = spawn_mock_loopback_seq_with_headers(vec![
+            (
+                200,
+                vec![
+                    ("x-studio-provider", "prov-alpha".into()),
+                    ("x-studio-model", "model-1".into()),
+                    ("x-studio-trace-id", "tr_step1".into()),
+                ],
+                35,
+                json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "tool_calls": [{
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "deepdive_propose",
+                                    "arguments": json!({"action": "click", "x": 420, "y": 310}).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                429,
+                vec![
+                    ("x-studio-provider", "prov-rate".into()),
+                    ("x-studio-model", "model-rl".into()),
+                    ("x-studio-trace-id", "tr_step2_429".into()),
+                    ("x-studio-failover-count", "1".into()),
+                ],
+                10,
+                json!({
+                    "error": "Provider rate limited",
+                    "code": "provider_rate_limited",
+                    "provider": "prov-rate",
+                    "model": "model-rl",
+                    "provider_status": 429,
+                    "attempts": 2,
+                    "failovers": 1,
+                    "retryable": true,
+                    "retry_after_ms": 120
+                }),
+            ),
+            (
+                200,
+                vec![
+                    ("x-studio-provider", "prov-beta".into()),
+                    ("x-studio-model", "model-2".into()),
+                    ("x-studio-trace-id", "tr_step2_ok".into()),
+                ],
+                35,
+                json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "tool_calls": [{
+                                "id": "c2",
+                                "type": "function",
+                                "function": {
+                                    "name": "deepdive_propose",
+                                    "arguments": json!({"action": "done", "text": "Tayyor."}).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+        ]);
+        let (id, seq) = {
+            let mut t = turn();
+            t.cancel("thinking", "");
+            t.timing = Timing {
+                start: Some(Instant::now()),
+                ..Default::default()
+            };
+            (t.id.clone(), t.action_seq)
+        };
+        plan_and_run_loop(
+            state,
+            id,
+            seq,
+            "Tugmani bos".into(),
+            0,
+            String::new(),
+            "typed".into(),
+            String::new(),
+            0,
+            Vec::new(),
+            Some(Scope::default()),
+            None,
+            PlanEndpoint::Loopback {
+                url,
+                auth_ok: true,
+                simulate_exec: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let req1 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let req2 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let req3 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let p1: Value = serde_json::from_str(req1["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let p2: Value = serde_json::from_str(req2["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let p3: Value = serde_json::from_str(req3["messages"][1]["content"].as_str().unwrap()).unwrap();
+
+        assert_eq!(p1["step"], 1);
+        assert_eq!(p2["step"], 2);
+        assert_eq!(p3["step"], 2);
+        // Zero duplicate side effects: Step 1 verified click stays once in previous_steps.
+        assert_eq!(p3["previous_steps"].as_array().unwrap().len(), 1);
+        assert!(p3["previous_steps"][0].as_str().unwrap().contains("VERIFIED"));
+
+        let st = turn().status();
+        assert_eq!(st["answer"], "Tayyor.");
+        // Provider/model updated on Step 2 (NOT frozen at Step 1!).
+        assert_eq!(st["llm_provider"], "prov-beta");
+        assert_eq!(st["llm_model"], "model-2");
+        assert_eq!(st["cloud_trace_id"], "tr_step2_ok");
+        // Failing step metadata preserved separately.
+        assert_eq!(st["failing_provider"], "prov-rate");
+        assert_eq!(st["failing_model"], "model-rl");
+        assert_eq!(st["error_code"], "provider_rate_limited");
+        assert_eq!(st["http_status"], 429);
+        assert_eq!(st["provider_status"], 429);
+        assert_eq!(st["attempt_count"], 2);
+        assert_eq!(st["retryable"], true);
+        // Cumulative LLM time spans both successful steps (~35ms + ~35ms).
+        assert!(
+            st["llm_total_ms"].as_u64().unwrap_or(0) >= 60,
+            "expected cumulative llm_total_ms >= 60, got {:?}",
+            st["llm_total_ms"]
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_retry_aborts_cleanly_on_cooldown_over_12s() {
+        let _guard = TEST_TURN_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::super::tests::test_app_state(dir.path());
+        let cooldown_until = native::now_epoch_ms_u64().saturating_add(15_000);
+        let (url, rx) = spawn_mock_loopback_seq_with_headers(vec![
+            (
+                200,
+                vec![
+                    ("x-studio-provider", "prov-a".into()),
+                    ("x-studio-model", "mod-a".into()),
+                ],
+                0,
+                json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "tool_calls": [{
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "deepdive_propose",
+                                    "arguments": json!({"action": "click", "x": 450, "y": 320}).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                429,
+                vec![("retry-after", "15".into())],
+                0,
+                json!({
+                    "error": "All providers cooling down",
+                    "code": "all_providers_cooldown",
+                    "trace_id": "tr_cd_15s",
+                    "provider": "cf-workers",
+                    "model": "gemini-4-hydrogen",
+                    "provider_status": 429,
+                    "attempts": 3,
+                    "failovers": 2,
+                    "retryable": true,
+                    "retry_after_ms": 15000,
+                    "cooldown_until_ms": cooldown_until
+                }),
+            ),
+        ]);
+        let (id, seq) = {
+            let mut t = turn();
+            t.cancel("thinking", "");
+            t.timing = Timing {
+                start: Some(Instant::now()),
+                ..Default::default()
+            };
+            (t.id.clone(), t.action_seq)
+        };
+        let err = plan_and_run_loop(
+            state,
+            id.clone(),
+            seq,
+            "Tugmani bos".into(),
+            0,
+            String::new(),
+            "typed".into(),
+            String::new(),
+            0,
+            Vec::new(),
+            Some(Scope::default()),
+            None,
+            PlanEndpoint::Loopback {
+                url,
+                auth_ok: true,
+                simulate_exec: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        finish_error(&id, seq, err);
+        // Exactly 2 requests sent (no retry wait when cooldown > 12s).
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+
+        let st = turn().status();
+        assert_eq!(st["phase"], "error");
+        assert_eq!(st["reason"], "all_providers_cooldown");
+        assert_eq!(st["error_code"], "all_providers_cooldown");
+        assert_eq!(st["retry_after_ms"], 15_000);
+        assert_eq!(st["cooldown_until_ms"], cooldown_until);
+        assert_eq!(st["cloud_trace_id"], "tr_cd_15s");
+        assert_eq!(st["failing_provider"], "cf-workers");
+        assert_eq!(st["failing_model"], "gemini-4-hydrogen");
+        assert_eq!(st["retryable"], true);
+    }
+
+    #[test]
+    fn non_retryable_cloud_error_codes_never_retry() {
+        let verified_hist = vec!["Step 1: click (500,300) -> VERIFIED (simulated)".to_string()];
+        for (status, code, expected_reason) in [
+            (429, "quota_exceeded", "quota_exceeded"),
+            (429, "deepdive_quota_exceeded", "deepdive_limit"),
+            (401, "provider_auth_failed", "provider_auth_failed"),
+            (400, "unsupported_capability", "unsupported_capability"),
+            (403, "upstream_waf_blocked", "waf_blocked"),
+        ] {
+            let err = anyhow::Error::new(CloudRequestError::from_response(
+                status,
+                &HeaderMap::new(),
+                &json!({
+                    "error": code,
+                    "code": code,
+                    "retryable": false
+                })
+                .to_string(),
+                Some(1),
+            ));
+            assert_eq!(reason(&err), expected_reason);
+            assert_eq!(
+                compute_checkpoint_retry_wait_ms(1, &verified_hist, &err, 0, 0),
+                None,
+                "must not retry {code}"
+            );
+        }
+        // Retryable WAF block (structured code or HTML WAF 403) must retry as transient failover.
+        let waf_retryable = anyhow::Error::new(CloudRequestError::from_response(
+            403,
+            &HeaderMap::new(),
+            "<!DOCTYPE html><html><head><title>Attention Required | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1></body></html>",
+            Some(1),
+        ));
+        assert_eq!(reason(&waf_retryable), "waf_blocked");
+        assert!(compute_checkpoint_retry_wait_ms(1, &verified_hist, &waf_retryable, 0, 0).is_some());
+
+        // Retry budget stops after 2 retries or >18s total wait budget.
+        let err_429 = anyhow::Error::new(CloudRequestError::from_response(
+            429,
+            &HeaderMap::new(),
+            &json!({
+                "error": "rate limited",
+                "code": "provider_rate_limited",
+                "retryable": true,
+                "retry_after_ms": 5000
+            })
+            .to_string(),
+            Some(1),
+        ));
+        assert!(compute_checkpoint_retry_wait_ms(1, &verified_hist, &err_429, 0, 0).is_some());
+        assert!(compute_checkpoint_retry_wait_ms(1, &verified_hist, &err_429, 1, 5_000).is_some());
+        assert_eq!(compute_checkpoint_retry_wait_ms(1, &verified_hist, &err_429, 2, 5_000), None);
+        assert_eq!(compute_checkpoint_retry_wait_ms(1, &verified_hist, &err_429, 1, 14_000), None);
+    }
+
+    #[test]
+    fn window_action_allows_deepdive_folder_and_blocks_real_app() {
+        for allowed_target in [
+            "deepdive-folder",
+            "deepdive-test - File Explorer",
+            "deepdive.rs - Visual Studio Code",
+        ] {
+            let wa = Proposal {
+                action: "window_action".into(),
+                target: allowed_target.into(),
+                kind: "maximize".into(),
+                ..Default::default()
+            };
+            assert!(
+                validate(&wa, &Scope::default()).is_ok(),
+                "window_action must allow '{allowed_target}'"
+            );
+            let cw = Proposal {
+                action: "close_window".into(),
+                target: allowed_target.into(),
+                ..Default::default()
+            };
+            assert!(
+                validate(&cw, &Scope::default()).is_ok(),
+                "close_window must allow '{allowed_target}'"
+            );
+        }
+
+        let self_pid = std::process::id().to_string();
+        for blocked_target in [
+            "DeepDive",
+            "deepdive",
+            "Gemini Minis",
+            "gemini-bots-desktop.exe",
+            self_pid.as_str(),
+        ] {
+            let wa = Proposal {
+                action: "window_action".into(),
+                target: blocked_target.into(),
+                kind: "minimize".into(),
+                ..Default::default()
+            };
+            assert!(
+                validate(&wa, &Scope::default()).is_err(),
+                "window_action must block '{blocked_target}'"
+            );
+            let cw = Proposal {
+                action: "close_window".into(),
+                target: blocked_target.into(),
+                ..Default::default()
+            };
+            assert!(
+                validate(&cw, &Scope::default()).is_err(),
+                "close_window must block '{blocked_target}'"
+            );
+        }
+    }
+
+    #[test]
+    fn telegram_saved_messages_composer_allowed_while_send_gate_stays_strict() {
+        let tg_saved = Scope {
+            hwnd: 55,
+            process_name: "Telegram.exe".into(),
+            title: "Saved Messages".into(),
+            controls: json!([
+                {"ref": "@e1", "role": "Text", "name": "Saved Messages", "bounds": [400, 40, 620, 70]},
+                {"ref": "@e2", "role": "Group", "name": "Write a message...", "bounds": [380, 900, 980, 950]}
+            ]),
+            ..Default::default()
+        };
+        let draft_type = Proposal {
+            action: "type".into(),
+            target: "@e2".into(),
+            text: "salom test".into(),
+            press_enter: Some(false),
+            ..Default::default()
+        };
+        assert!(validate(&draft_type, &tg_saved).is_ok());
+
+        // Strict external send confirmation gate stays ON for press_enter:true on Telegram!
+        let send_type = Proposal {
+            press_enter: Some(true),
+            ..draft_type
+        };
+        assert_eq!(
+            is_high_risk_action_for_input(&send_type, &tg_saved, "salom test deb yoz"),
+            Some("message_send")
+        );
     }
 }
 

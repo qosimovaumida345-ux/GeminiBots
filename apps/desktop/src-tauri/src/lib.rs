@@ -17,6 +17,13 @@ pub const SKYDIVE_WINDOW_W: f64 = 64.0;
 pub const SKYDIVE_WINDOW_H: f64 = 64.0;
 pub const SKYDIVE_COLLAPSED_W: f64 = 248.0;
 pub const SKYDIVE_COLLAPSED_H: f64 = 96.0;
+pub const DEEPDIVE_SHADOW_GUTTER: f64 = 12.0;
+pub const DEEPDIVE_EXPANDED_W: f64 = 460.0;
+pub const DEEPDIVE_COMPOSER_BASE_H: f64 = 116.0;
+pub const DEEPDIVE_MULTILINE_ROW_H: f64 = 20.0;
+pub const DEEPDIVE_NOTE_EXTRA_H: f64 = 48.0;
+pub const DEEPDIVE_APPROVAL_H: f64 = 218.0;
+pub const DEEPDIVE_CALIBRATION_H: f64 = 316.0;
 
 pub fn compute_skydive_window_position(
     mon_x: i32,
@@ -101,6 +108,73 @@ pub fn compute_deepdive_surface_size(
         if mon_w > 0 { w.min(mon_w) } else { w },
         if mon_h > 0 { h.min(mon_h) } else { h },
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_deepdive_surface_size_ex(
+    expanded: bool,
+    has_approval: bool,
+    has_calibration: bool,
+    has_note: bool,
+    multiline_rows: u32,
+    desired_height: Option<f64>,
+    mon_w: u32,
+    mon_h: u32,
+    scale: f64,
+) -> (u32, u32) {
+    let sf = if scale > 0.0 && scale.is_finite() {
+        scale
+    } else {
+        1.0
+    };
+    let gutter_total = DEEPDIVE_SHADOW_GUTTER * 2.0;
+    let clamp_phys = |logical_w: f64, logical_h: f64| -> (u32, u32) {
+        let w = (logical_w * sf).round().max(1.0) as u32;
+        let h = (logical_h * sf).round().max(1.0) as u32;
+        (
+            if mon_w > 0 { w.min(mon_w) } else { w },
+            if mon_h > 0 { h.min(mon_h) } else { h },
+        )
+    };
+    if !expanded {
+        let extra_note_h = if has_note { 16.0 } else { 0.0 };
+        let logical_w = SKYDIVE_COLLAPSED_W + gutter_total;
+        let logical_h = SKYDIVE_COLLAPSED_H + extra_note_h + gutter_total;
+        return clamp_phys(logical_w, logical_h);
+    }
+
+    let logical_mon_w = if mon_w > 0 {
+        (mon_w as f64 / sf).max(1.0)
+    } else {
+        DEEPDIVE_EXPANDED_W + gutter_total + 32.0
+    };
+    let logical_mon_h = if mon_h > 0 {
+        (mon_h as f64 / sf).max(1.0)
+    } else {
+        600.0
+    };
+    let max_inner_w = (logical_mon_w - gutter_total - 16.0).max(260.0);
+    let inner_w = DEEPDIVE_EXPANDED_W.min(max_inner_w);
+
+    let rows = multiline_rows.clamp(1, 4);
+    let row_extra = (rows.saturating_sub(1) as f64) * DEEPDIVE_MULTILINE_ROW_H;
+    let note_extra = if has_note { DEEPDIVE_NOTE_EXTRA_H } else { 0.0 };
+    let mut inner_h = if has_calibration {
+        DEEPDIVE_CALIBRATION_H
+    } else if has_approval {
+        DEEPDIVE_APPROVAL_H + row_extra + if has_note { 28.0 } else { 0.0 }
+    } else {
+        DEEPDIVE_COMPOSER_BASE_H + row_extra + note_extra
+    };
+    if let Some(dh) = desired_height {
+        if dh.is_finite() && dh > 0.0 {
+            inner_h = inner_h.max(dh.clamp(96.0, 520.0));
+        }
+    }
+    let max_inner_h = (logical_mon_h - gutter_total - 24.0).max(96.0);
+    inner_h = inner_h.min(max_inner_h);
+
+    clamp_phys(inner_w + gutter_total, inner_h + gutter_total)
 }
 
 pub fn resolve_deepdive_point(
@@ -2716,7 +2790,7 @@ fn ensure_and_show_skydive_window(app: &tauri::AppHandle) -> Result<(), String> 
             if let Some(mon) = resolve_overlay_monitor(&handle, None) {
                 let sz = mon.size();
                 let sf = mon.scale_factor();
-                let (w, h) = compute_deepdive_surface_size(false, false, false, sz.width, sz.height, sf);
+                let (w, h) = compute_deepdive_surface_size_ex(false, false, false, false, 1, None, sz.width, sz.height, sf);
                 let _ = existing.set_size(PhysicalSize::new(w, h));
             }
             position_skydive_window(&handle, &existing, true);
@@ -2737,8 +2811,11 @@ fn ensure_and_show_skydive_window(app: &tauri::AppHandle) -> Result<(), String> 
         WebviewUrl::App(SKYDIVE_WINDOW_URL.into()),
     )
     .title("DeepDive")
-    .inner_size(SKYDIVE_COLLAPSED_W, SKYDIVE_COLLAPSED_H)
-    .min_inner_size(64.0, 64.0)
+    .inner_size(
+        SKYDIVE_COLLAPSED_W + DEEPDIVE_SHADOW_GUTTER * 2.0,
+        SKYDIVE_COLLAPSED_H + DEEPDIVE_SHADOW_GUTTER * 2.0,
+    )
+    .min_inner_size(88.0, 88.0)
     .decorations(false)
     .transparent(true)
     .shadow(false)
@@ -2756,7 +2833,7 @@ fn ensure_and_show_skydive_window(app: &tauri::AppHandle) -> Result<(), String> 
     if let Some(mon) = resolve_overlay_monitor(app, None) {
         let sz = mon.size();
         let sf = mon.scale_factor();
-        let (w, h) = compute_deepdive_surface_size(false, false, false, sz.width, sz.height, sf);
+        let (w, h) = compute_deepdive_surface_size_ex(false, false, false, false, 1, None, sz.width, sz.height, sf);
         let _ = win.set_size(PhysicalSize::new(w, h));
     }
     position_skydive_window(app, &win, false);
@@ -2787,6 +2864,9 @@ async fn deepdive_surface(
     region: Option<String>,
     status_label: Option<String>,
     heard_text: Option<String>,
+    desired_height: Option<f64>,
+    has_note: Option<bool>,
+    multiline_rows: Option<u32>,
 ) -> Result<(), String> {
     if window.label() != SKYDIVE_WINDOW_LABEL {
         return Err("Wrong window".into());
@@ -2814,10 +2894,13 @@ async fn deepdive_surface(
                 let should_park = park_orb.unwrap_or(follow || pulse);
                 DEEPDIVE_ORB_PARKED.store(should_park, Ordering::SeqCst);
 
-                let (w, h) = compute_deepdive_surface_size(
+                let (w, h) = compute_deepdive_surface_size_ex(
                     expanded,
                     has_approval.unwrap_or(false),
                     has_calibration.unwrap_or(false),
+                    has_note.unwrap_or(false),
+                    multiline_rows.unwrap_or(1),
+                    desired_height,
                     s.width,
                     s.height,
                     scale,
@@ -3553,7 +3636,7 @@ pub fn run() {
                 if let Some(mon) = resolve_overlay_monitor(handle, None) {
                     let sz = mon.size();
                     let sf = mon.scale_factor();
-                    let (w, h) = compute_deepdive_surface_size(false, false, false, sz.width, sz.height, sf);
+                    let (w, h) = compute_deepdive_surface_size_ex(false, false, false, false, 1, None, sz.width, sz.height, sf);
                     let _ = skydive_win.set_size(PhysicalSize::new(w, h));
                 }
                 position_skydive_window(handle, &skydive_win, false);
@@ -4121,6 +4204,35 @@ mod tests {
         assert_eq!(compute_deepdive_surface_size(true, true, true, 1920, 1080, 1.0), (440, 292));
         assert_eq!(compute_deepdive_surface_size(true, false, false, 360, 800, 1.0), (328, 88));
         assert_eq!(compute_deepdive_surface_size(true, false, false, 2560, 1440, 1.25), (550, 110));
+
+        // Dynamic v1.7.3 sizing with 12px outer shadow gutter (+24 logical px W/H), multiline rows, notes, and DPI clamping.
+        // Collapsed @ 100%, 125%, 150%, 200%
+        assert_eq!(compute_deepdive_surface_size_ex(false, false, false, false, 1, None, 1920, 1080, 1.0), (272, 120));
+        assert_eq!(compute_deepdive_surface_size_ex(false, false, false, false, 1, None, 2560, 1440, 1.25), (340, 150));
+        assert_eq!(compute_deepdive_surface_size_ex(false, false, false, false, 1, None, 2880, 1620, 1.5), (408, 180));
+        assert_eq!(compute_deepdive_surface_size_ex(false, false, false, false, 1, None, 3840, 2160, 2.0), (544, 240));
+        assert_eq!(compute_deepdive_surface_size_ex(false, false, false, true, 1, None, 1920, 1080, 1.0), (272, 136));
+        // Expanded single-row composer: 460+24 = 484, 116+24 = 140
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, false, 1, None, 1920, 1080, 1.0), (484, 140));
+        // Multiline rows (2, 4, and clamped >4)
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, false, 2, None, 1920, 1080, 1.0), (484, 160));
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, false, 4, None, 1920, 1080, 1.0), (484, 200));
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, false, 9, None, 1920, 1080, 1.0), (484, 200));
+        // With error/waiting note banner (+48)
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, true, 1, None, 1920, 1080, 1.0), (484, 188));
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, true, 3, None, 1920, 1080, 1.0), (484, 228));
+        // Explicit desired_height respected and clamped safely to monitor height
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, false, 1, Some(240.0), 1920, 1080, 1.0), (484, 264));
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, false, 1, Some(9999.0), 800, 300, 1.0), (484, 276));
+        // DPI scaling with gutter at 125%, 150%, 200%
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, false, 1, None, 2560, 1440, 1.25), (605, 175));
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, true, 2, None, 2880, 1620, 1.5), (726, 312));
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, false, 1, None, 3840, 2160, 2.0), (968, 280));
+        // Narrow screen clamps cleanly with gutter
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, false, false, 1, None, 360, 800, 1.0), (344, 140));
+        // Approval and calibration heights include gutter
+        assert_eq!(compute_deepdive_surface_size_ex(true, true, false, false, 1, None, 1920, 1080, 1.0), (484, 242));
+        assert_eq!(compute_deepdive_surface_size_ex(true, false, true, false, 1, None, 1920, 1080, 1.0), (484, 340));
 
         // AI-only orb point resolution: never falls back to OS cursor.
         assert_eq!(resolve_deepdive_point(None, None, true), ([500.0, 56.0], false));

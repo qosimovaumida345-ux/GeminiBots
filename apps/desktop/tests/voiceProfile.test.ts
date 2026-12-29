@@ -314,8 +314,75 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(otherRes.reason).toBe('speaker_mismatch');
   });
 
-  it('extracts 10ms 5-channel envelope capped at 600 frames quickly', () => {
-    const voice1s = synthVoice({ f0Hz: 140, amplitude: 0.1, durationSec: 1.0 });
+  it('extracts 10ms 5-channel envelope capped at 600 frames quickly and matches direct 512-pt DFT (< 1e-4)', () => {
+    const referenceEnvelope512Dft = (samples: Float32Array): number[][] => {
+      const N = 512;
+      const frameLen = 400;
+      const hopLen = 160;
+      const binHz = SAMPLE_RATE / N;
+      const lowStart = Math.max(1, Math.round(80 / binHz));
+      const b0End = Math.round(300 / binHz);
+      const b1End = Math.round(1000 / binHz);
+      const b2End = Math.round(3000 / binHz);
+      const b3End = Math.min(N / 2, Math.round(7000 / binHz));
+      const envNorm = 2 / (frameLen * 0.3974);
+      const totalFrames =
+        samples.length <= hopLen ? 1 : Math.min(600, Math.ceil(samples.length / hopLen));
+      const out: number[][] = [];
+      for (let f = 0; f < totalFrames; f += 1) {
+        const off = f * hopLen;
+        const avail = Math.min(frameLen, samples.length - off);
+        if (avail <= 0) {
+          out.push([0, 0, 0, 0, 0]);
+          continue;
+        }
+        let mean = 0;
+        for (let n = 0; n < avail; n += 1) mean += samples[off + n];
+        mean /= avail;
+        let sumSq = 0;
+        const windowed = new Float64Array(avail);
+        for (let n = 0; n < avail; n += 1) {
+          const c = samples[off + n] - mean;
+          sumSq += c * c;
+          const w = 0.54 - 0.46 * Math.cos((2 * Math.PI * n) / (frameLen - 1));
+          windowed[n] = c * w;
+        }
+        const totalRms = Math.sqrt(sumSq / avail);
+        if (totalRms <= 1e-7) {
+          out.push([0, 0, 0, 0, 0]);
+          continue;
+        }
+        let b0 = 0;
+        let b1 = 0;
+        let b2 = 0;
+        let b3 = 0;
+        for (let k = lowStart; k <= b3End; k += 1) {
+          let re = 0;
+          let im = 0;
+          const base = (-2 * Math.PI * k) / N;
+          for (let n = 0; n < avail; n += 1) {
+            const ang = base * n;
+            re += windowed[n] * Math.cos(ang);
+            im += windowed[n] * Math.sin(ang);
+          }
+          const p = (re * re + im * im) / N;
+          if (k <= b0End) b0 += p;
+          else if (k <= b1End) b1 += p;
+          else if (k <= b2End) b2 += p;
+          else b3 += p;
+        }
+        out.push([
+          totalRms,
+          Math.sqrt(b0 * envNorm),
+          Math.sqrt(b1 * envNorm),
+          Math.sqrt(b2 * envNorm),
+          Math.sqrt(b3 * envNorm),
+        ]);
+      }
+      return out;
+    };
+
+    const voice1s = synthVoice({ f0Hz: 140, amplitude: 0.1, durationSec: 1.0, formantBias: 0.8, harmonics: 18 });
     const t0 = performance.now();
     const env1s = extractEnvelope10ms(voice1s);
     const elapsed1s = performance.now() - t0;
@@ -324,6 +391,38 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(env1s[50][0]).toBeGreaterThan(0.02);
     expect(env1s[50][1]).toBeGreaterThan(0.01); // 140 Hz & 280 Hz land in b0_80_300
     expect(elapsed1s).toBeLessThan(25);
+
+    // Numerical equivalence against direct 512-pt real DFT on both full 1s and odd-length tail frames.
+    const checkAgainstDft = (clip: Float32Array) => {
+      const actual = extractEnvelope10ms(clip);
+      const expected = referenceEnvelope512Dft(clip);
+      expect(actual.length).toBe(expected.length);
+      let maxDelta = 0;
+      for (let f = 0; f < actual.length; f += 1) {
+        for (let ch = 0; ch < 5; ch += 1) {
+          const delta = Math.abs(actual[f][ch] - expected[f][ch]);
+          if (delta > maxDelta) maxDelta = delta;
+        }
+      }
+      expect(maxDelta).toBeLessThan(1e-4);
+    };
+    checkAgainstDft(voice1s.subarray(0, 1600)); // 10 full/partial frames
+    checkAgainstDft(voice1s.subarray(0, 333)); // odd-length avail < FRAME_LEN
+
+    // Warmed median/p95 benchmark separates true DSP regressions from cold-start noise.
+    extractEnvelope10ms(voice1s);
+    extractEnvelope10ms(voice1s);
+    const runs: number[] = [];
+    for (let i = 0; i < 15; i += 1) {
+      const s = performance.now();
+      extractEnvelope10ms(voice1s);
+      runs.push(performance.now() - s);
+    }
+    runs.sort((a, b) => a - b);
+    const median = runs[Math.floor(runs.length / 2)];
+    const p95 = runs[Math.min(runs.length - 1, Math.floor(runs.length * 0.95))];
+    expect(median).toBeLessThan(12);
+    expect(p95).toBeLessThan(25);
 
     const longClip = new Float32Array(SAMPLE_RATE * 8); // 8s -> capped at 600 frames
     longClip.fill(0.05);

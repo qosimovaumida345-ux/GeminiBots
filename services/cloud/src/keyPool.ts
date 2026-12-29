@@ -34,6 +34,7 @@ function stripSurroundingQuotes(raw: string): string {
 export function parseRetryAfterHeaderMs(
   header: string | null | undefined,
   maxCapMs = MAX_429_COOLDOWN_MS,
+  nowMs = Date.now(),
 ): number | null {
   if (!header) return null;
   const trimmed = header.trim();
@@ -44,8 +45,72 @@ export function parseRetryAfterHeaderMs(
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
-    return Math.min(maxCapMs, Math.max(0, dateMs - Date.now()));
+    return Math.min(maxCapMs, Math.max(0, dateMs - nowMs));
   }
+  return null;
+}
+
+export function parseResetDurationMs(
+  raw: string | null | undefined,
+  nowMs = Date.now(),
+  maxCapMs = MAX_429_COOLDOWN_MS,
+): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const value = Number(trimmed);
+    if (!Number.isFinite(value) || value < 0) return null;
+    const ms =
+      value > 1e12
+        ? value - nowMs
+        : value > 1e9
+          ? value * 1000 - nowMs
+          : value * 1000;
+    return Math.min(maxCapMs, Math.max(0, Math.round(ms)));
+  }
+  const unitRe = /(\d+(?:\.\d+)?)(ms|s|m|h)/g;
+  let totalMs = 0;
+  let matchedAny = false;
+  let consumed = '';
+  for (const match of trimmed.matchAll(unitRe)) {
+    matchedAny = true;
+    consumed += match[0];
+    const n = Number(match[1]);
+    if (!Number.isFinite(n)) continue;
+    const u = match[2];
+    if (u === 'ms') totalMs += n;
+    else if (u === 's') totalMs += n * 1000;
+    else if (u === 'm') totalMs += n * 60_000;
+    else if (u === 'h') totalMs += n * 3_600_000;
+  }
+  if (!matchedAny || consumed !== trimmed.replace(/\s+/g, '')) return null;
+  return Math.min(maxCapMs, Math.max(0, Math.round(totalMs)));
+}
+
+export function parseRateLimitDelayMs(
+  headers: Headers,
+  nowMs = Date.now(),
+  maxCapMs = 120_000,
+): number | null {
+  const retryAfter = parseRetryAfterHeaderMs(headers.get('retry-after'), maxCapMs, nowMs);
+  const resetReq = parseResetDurationMs(
+    headers.get('x-ratelimit-reset-requests') ?? headers.get('ratelimit-reset'),
+    nowMs,
+    maxCapMs,
+  );
+  const resetTok = parseResetDurationMs(
+    headers.get('x-ratelimit-reset-tokens'),
+    nowMs,
+    maxCapMs,
+  );
+  const positive = [retryAfter, resetReq, resetTok].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0,
+  );
+  if (positive.length > 0) {
+    return Math.min(maxCapMs, Math.max(...positive));
+  }
+  if (retryAfter === 0) return 0;
   return null;
 }
 
@@ -189,6 +254,33 @@ export class ApiKeyPool {
       failCount: prev.failCount + 1,
       lastStatus: status,
     });
+  }
+
+  getCooldownUntilMs(key: string): number {
+    const cleaned = key.trim();
+    if (!cleaned) return 0;
+    return this.states.get(cleaned)?.cooldownUntilMs ?? 0;
+  }
+
+  getSoonestCooldownUntilMs(keys: string[], nowMs = Date.now()): number | null {
+    const seen = new Set<string>();
+    let total = 0;
+    let soonest = Infinity;
+    for (const k of keys) {
+      const cleaned = typeof k === 'string' ? k.trim() : '';
+      if (!cleaned || seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      total += 1;
+      const until = this.states.get(cleaned)?.cooldownUntilMs ?? 0;
+      if (until <= nowMs) {
+        return null;
+      }
+      if (until < soonest) {
+        soonest = until;
+      }
+    }
+    if (total === 0 || !Number.isFinite(soonest)) return null;
+    return soonest;
   }
 
   getStats(keys: string[], nowMs = Date.now()): KeyPoolStats {

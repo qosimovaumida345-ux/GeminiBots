@@ -80,15 +80,16 @@ describe('Track 2 — i18n parity, English cleanup, CSS, icons, browser UI & lif
     expect(uzJoined).toContain('Qoʻlda');
   });
 
-  it('keeps repo UI invariants: zero native <select> tags and GeminiBot3D auraRingRef r={47}', () => {
+  it('keeps repo UI invariants: zero native <select> tags and clean ringless GeminiBot3D', () => {
     const srcFiles = collectFiles(path.resolve(process.cwd(), 'src'));
     for (const file of srcFiles) {
       const content = fs.readFileSync(file, 'utf8');
       expect(content.toLowerCase(), `Native <select found in ${file}`).not.toContain('<select');
     }
     const bot3d = readSrc('src/components/GeminiBot3D.tsx');
-    expect(bot3d).toContain('ref={auraRingRef}');
-    expect(bot3d).toContain('r={47}');
+    expect(bot3d).not.toContain('auraRingRef');
+    expect(bot3d).not.toContain('auraRingInnerRef');
+    expect(bot3d).not.toContain('strokeDasharray');
   });
 
   it('removes Tekin /kun leaks from SettingsView English UI & Cloud service files', () => {

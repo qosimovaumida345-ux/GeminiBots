@@ -575,7 +575,7 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
                 <strong style={{ fontSize: 12.5 }}>{p.provider}</strong>
                 <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
                   {isPinnedLive && <span className="badge ok">LIVE PIN</span>}
-                  {isDisabled && <span className="badge warn">DISABLED</span>}
+                  {isDisabled && <span className="badge danger">DISABLED</span>}
                   <span className={`badge ${p.state === 'closed' && p.configured ? 'ok' : 'warn'}`}>
                     {p.configured ? p.state.toUpperCase() : 'NO ENV KEY'}
                   </span>

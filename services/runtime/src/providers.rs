@@ -3,15 +3,22 @@ use crate::models::{CodingBadge, ModelMetadata, ProviderConfig, ProviderUsageRec
 use crate::security::DpapiSecretStore;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+pub const RUNTIME_USER_AGENT: &str = "GeminiMinisRuntime/1.7.3";
+pub const RUNTIME_ACCEPT_HEADER: &str = "application/json, text/event-stream";
+
 pub(crate) static SHARED_LLM_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(ACCEPT, HeaderValue::from_static(RUNTIME_ACCEPT_HEADER));
     reqwest::Client::builder()
+        .user_agent(RUNTIME_USER_AGENT)
+        .default_headers(default_headers)
         .connect_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(12)
         .pool_idle_timeout(Duration::from_secs(90))
@@ -362,6 +369,232 @@ pub fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
     None
 }
 
+pub fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs.saturating_mul(1_000));
+    }
+    if let Ok(secs_f) = raw.parse::<f64>() {
+        if secs_f.is_finite() && secs_f >= 0.0 {
+            return Some((secs_f * 1_000.0).ceil() as u64);
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta_ms = dt.signed_duration_since(Utc::now()).num_milliseconds();
+        return Some(delta_ms.max(0) as u64);
+    }
+    None
+}
+
+fn sanitize_studio_header_token(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._-/:@+".contains(&b))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudRequestError {
+    pub http_status: u16,
+    pub code: String,
+    pub provider_status: Option<u16>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub failover_count: Option<u32>,
+    pub attempts: Option<u32>,
+    pub retry_after_ms: Option<u64>,
+    pub cooldown_until_ms: Option<u64>,
+    pub retryable: bool,
+    pub cloud_trace_id: Option<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for CloudRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CloudRequestError {}
+
+impl CloudRequestError {
+    pub fn synthetic(
+        http_status: u16,
+        code: &str,
+        model: Option<&str>,
+        attempts: Option<u32>,
+        retryable: bool,
+        message: String,
+    ) -> Self {
+        Self {
+            http_status,
+            code: code.to_string(),
+            provider_status: Some(http_status),
+            provider: Some("gemini_cloud".to_string()),
+            model: model.and_then(|m| sanitize_studio_header_token(m, 96)),
+            failover_count: None,
+            attempts,
+            retry_after_ms: None,
+            cooldown_until_ms: None,
+            retryable,
+            cloud_trace_id: None,
+            message,
+        }
+    }
+
+    pub fn from_response(
+        http_status: u16,
+        headers: &HeaderMap,
+        raw_body: &str,
+        fallback_attempts: Option<u32>,
+    ) -> Self {
+        let json_val = serde_json::from_str::<Value>(raw_body).ok();
+        let hdr_str = |name: &str, max_len: usize| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| sanitize_studio_header_token(s, max_len))
+        };
+        let hdr_u32 = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u32>().ok())
+        };
+        let json_str = |key: &str, max_len: usize| {
+            json_val
+                .as_ref()
+                .and_then(|v| v.get(key))
+                .and_then(|x| x.as_str())
+                .and_then(|s| sanitize_studio_header_token(s, max_len))
+        };
+        let json_u64 = |key: &str| {
+            json_val
+                .as_ref()
+                .and_then(|v| v.get(key))
+                .and_then(|x| x.as_u64())
+        };
+
+        let provider = json_str("provider", 96).or_else(|| hdr_str("x-studio-provider", 96));
+        let model = json_str("model", 96).or_else(|| hdr_str("x-studio-model", 96));
+        let cloud_trace_id =
+            json_str("trace_id", 128).or_else(|| hdr_str("x-studio-trace-id", 128));
+        let failover_count = json_u64("failovers")
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| hdr_u32("x-studio-failover-count"));
+        let attempts = json_u64("attempts")
+            .and_then(|n| u32::try_from(n).ok())
+            .or(fallback_attempts);
+        let provider_status = json_u64("provider_status").and_then(|n| u16::try_from(n).ok());
+        let retry_after_ms = json_u64("retry_after_ms").or_else(|| parse_retry_after_ms(headers));
+        let cooldown_until_ms = json_u64("cooldown_until_ms");
+
+        let code = json_str("code", 64).unwrap_or_else(|| {
+            if is_blocked_html_or_waf_page(Some(http_status), raw_body) {
+                return "upstream_waf_blocked".to_string();
+            }
+            match http_status {
+                401 => "provider_auth_failed".to_string(),
+                403 => "provider_forbidden".to_string(),
+                429 => {
+                    let (is_quota, _) = format_cloud_429_message(raw_body);
+                    if is_quota {
+                        "quota_exceeded".to_string()
+                    } else {
+                        "provider_rate_limited".to_string()
+                    }
+                }
+                504 => "upstream_timeout".to_string(),
+                502 | 503 => "provider_unavailable".to_string(),
+                _ => format!("http_{http_status}"),
+            }
+        });
+
+        let retryable = json_val
+            .as_ref()
+            .and_then(|v| v.get("retryable"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or_else(|| {
+                if matches!(
+                    code.as_str(),
+                    "quota_exceeded"
+                        | "deepdive_quota_exceeded"
+                        | "provider_auth_failed"
+                        | "unsupported_capability"
+                        | "client_canceled"
+                        | "provider_forbidden"
+                ) {
+                    false
+                } else {
+                    matches!(http_status, 429 | 502 | 503 | 504)
+                        || matches!(
+                            code.as_str(),
+                            "provider_rate_limited"
+                                | "local_rate_limited"
+                                | "all_providers_cooldown"
+                                | "provider_circuit_open"
+                                | "upstream_waf_blocked"
+                                | "upstream_timeout"
+                                | "upstream_network_error"
+                                | "upstream_5xx"
+                                | "provider_unavailable"
+                        )
+                }
+            });
+
+        let parsed = extract_cloud_error_message(raw_body);
+        let message = if http_status == 429 {
+            let (_, msg) = format_cloud_429_message(raw_body);
+            format!("HTTP 429: {msg}")
+        } else if http_status == 403 {
+            if parsed.is_empty() {
+                "Gemini 4 Studio request forbidden (HTTP 403)".to_string()
+            } else {
+                parsed
+            }
+        } else if matches!(http_status, 502 | 503 | 504) && failover_count.unwrap_or(0) > 0 {
+            let detail = if parsed.is_empty() {
+                summarize_html_or_http_error(Some(http_status), raw_body)
+            } else {
+                parsed
+            };
+            format!(
+                "Cloud AI (HTTP {http_status}, failovers={}): {detail}",
+                failover_count.unwrap_or(0)
+            )
+        } else if parsed.is_empty() {
+            format!("Gemini 4 Studio request failed (HTTP {http_status})")
+        } else {
+            format!("Cloud AI (HTTP {http_status}): {parsed}")
+        };
+
+        Self {
+            http_status,
+            code,
+            provider_status,
+            provider,
+            model,
+            failover_count,
+            attempts,
+            retry_after_ms,
+            cooldown_until_ms,
+            retryable,
+            cloud_trace_id,
+            message,
+        }
+    }
+}
+
 pub fn retry_backoff_delay(attempt: u32, retry_after_secs: Option<u64>) -> Duration {
     if let Some(secs) = retry_after_secs {
         return Duration::from_secs(secs.min(6));
@@ -507,6 +740,8 @@ pub struct CompletionResult {
     pub failover_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_trace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3143,6 +3378,7 @@ where
                     resolved_model: Some(model_id.to_string()),
                     failover_count: None,
                     retry_count: Some(attempt),
+                    cloud_trace_id: None,
                 });
             }
 
@@ -3260,6 +3496,7 @@ where
                 resolved_model: Some(model_id.to_string()),
                 failover_count: None,
                 retry_count: Some(attempt),
+                cloud_trace_id: None,
             })
         }
         "gemini_native" => {
@@ -3579,6 +3816,7 @@ where
                 resolved_model: Some(model_id.to_string()),
                 failover_count: None,
                 retry_count: Some(attempt),
+                cloud_trace_id: None,
             })
         }
         _ => {
@@ -3719,14 +3957,39 @@ where
                 {
                     Ok(res) => res,
                     Err(_) => {
-                        return Err(anyhow!(
+                        let msg = format!(
                             "{} timed out waiting for first response after {req_header_timeout_secs}s ({model_id}). Retry or check provider status.",
                             if effective_kind == "gemini_cloud" { "Gemini Bots Cloud" } else { provider.name.as_str() }
-                        ));
+                        );
+                        if effective_kind == "gemini_cloud" {
+                            return Err(anyhow::Error::new(CloudRequestError::synthetic(
+                                504,
+                                "upstream_timeout",
+                                Some(&effective_model_id),
+                                Some(attempt + 1),
+                                true,
+                                msg,
+                            )));
+                        }
+                        return Err(anyhow!("{msg}"));
                     }
                 };
                 let r = send_res.map_err(|e| {
-                    if provider.kind == "gemini_studio" {
+                    if effective_kind == "gemini_cloud" {
+                        let is_to = e.is_timeout();
+                        let msg = format!(
+                            "Gemini Bots Cloud connection error ({model_id}): {}",
+                            sanitize_studio_error(&e.to_string())
+                        );
+                        anyhow::Error::new(CloudRequestError::synthetic(
+                            if is_to { 504 } else { 502 },
+                            if is_to { "upstream_timeout" } else { "upstream_network_error" },
+                            Some(&effective_model_id),
+                            Some(attempt + 1),
+                            true,
+                            msg,
+                        ))
+                    } else if provider.kind == "gemini_studio" {
                         anyhow!(
                             "Gemini Bots Cloud connection error ({model_id}): {}",
                             sanitize_studio_error(&e.to_string())
@@ -3745,22 +4008,22 @@ where
                         continue;
                     }
                     if code_u16 == 403 {
+                        let err_headers = r.headers().clone();
                         let txt = r.text().await.unwrap_or_default();
-                        if crate::google_auth::is_retryable_cloud_proof_error(403, &txt) {
+                        if !is_blocked_html_or_waf_page(Some(403), &txt)
+                            && crate::google_auth::is_retryable_cloud_proof_error(403, &txt)
+                        {
                             refreshed_cloud_auth = true;
                             attempt += 1;
                             cloud_jwt_override = Some(crate::google_auth::force_refresh_cloud_access_token(db).await?);
                             continue;
                         }
-                        let parsed = extract_cloud_error_message(&txt);
-                        return Err(anyhow!(
-                            "{}",
-                            if parsed.is_empty() {
-                                "Gemini 4 Studio request forbidden (HTTP 403)".to_string()
-                            } else {
-                                parsed
-                            }
-                        ));
+                        return Err(anyhow::Error::new(CloudRequestError::from_response(
+                            code_u16,
+                            &err_headers,
+                            &txt,
+                            Some(attempt + 1),
+                        )));
                     }
                 }
 
@@ -3773,16 +4036,14 @@ where
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(0);
                     if cloud_fo > 0 {
+                        let err_headers = r.headers().clone();
                         let txt = r.text().await.unwrap_or_default();
-                        let parsed = extract_cloud_error_message(&txt);
-                        let detail = if parsed.is_empty() {
-                            summarize_html_or_http_error(Some(code_u16), &txt)
-                        } else {
-                            parsed
-                        };
-                        return Err(anyhow!(
-                            "Cloud AI (HTTP {code_u16}, failovers={cloud_fo}): {detail}"
-                        ));
+                        return Err(anyhow::Error::new(CloudRequestError::from_response(
+                            code_u16,
+                            &err_headers,
+                            &txt,
+                            Some(attempt + 1),
+                        )));
                     }
                 }
 
@@ -3800,15 +4061,21 @@ where
                 if is_retryable_http_status(code_u16) {
                     let retry_after_secs = parse_retry_after_secs(r.headers());
                     if effective_kind == "gemini_cloud" && code_u16 == 429 {
+                        let err_headers = r.headers().clone();
                         let txt = r.text().await.unwrap_or_default();
-                        let (is_quota, msg) = format_cloud_429_message(&txt);
+                        let (is_quota, _) = format_cloud_429_message(&txt);
                         if !deepdive && !is_quota && attempt < 2 {
                             let wait = retry_backoff_delay(attempt, retry_after_secs);
                             attempt += 1;
                             tokio::time::sleep(wait).await;
                             continue;
                         }
-                        return Err(anyhow!("HTTP 429: {msg}"));
+                        return Err(anyhow::Error::new(CloudRequestError::from_response(
+                            code_u16,
+                            &err_headers,
+                            &txt,
+                            Some(attempt + 1),
+                        )));
                     }
                     if !deepdive && attempt < 2 {
                         let wait = retry_backoff_delay(attempt, retry_after_secs);
@@ -3857,6 +4124,11 @@ where
                 .get("x-studio-upstream-latency-ms")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
+            let cloud_trace_id = resp
+                .headers()
+                .get("x-studio-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| sanitize_studio_header_token(s, 128));
             let cloud_route_ms = resp
                 .headers()
                 .get("x-studio-route-ms")
@@ -3885,17 +4157,18 @@ where
                 .to_string();
 
             if !status.is_success() {
+                let err_headers = resp.headers().clone();
                 let txt = resp.text().await.unwrap_or_default();
                 if provider.kind == "gemini_studio" {
-                    let parsed = extract_cloud_error_message(&txt);
                     if effective_kind == "gemini_cloud" {
-                        let msg = if parsed.is_empty() {
-                            format!("Gemini 4 Studio request failed (HTTP {})", status.as_u16())
-                        } else {
-                            format!("Cloud AI (HTTP {}): {parsed}", status.as_u16())
-                        };
-                        return Err(anyhow!("{msg}"));
+                        return Err(anyhow::Error::new(CloudRequestError::from_response(
+                            status.as_u16(),
+                            &err_headers,
+                            &txt,
+                            Some(attempt + 1),
+                        )));
                     }
+                    let parsed = extract_cloud_error_message(&txt);
                     let clean_parsed = if parsed.is_empty() {
                         summarize_html_or_http_error(Some(status.as_u16()), &txt)
                     } else {
@@ -4005,6 +4278,7 @@ where
                     resolved_model: Some(resolved_model_hdr.clone()),
                     failover_count: cloud_failover_count,
                     retry_count: Some(attempt),
+                    cloud_trace_id: cloud_trace_id.clone(),
                 });
             }
 
@@ -4182,6 +4456,7 @@ where
                 resolved_model: Some(resolved_model_hdr),
                 failover_count: cloud_failover_count,
                 retry_count: Some(attempt),
+                cloud_trace_id,
             })
         }
     }
@@ -4845,6 +5120,7 @@ mod tests {
                         ("content-type", "text/event-stream"),
                         ("x-studio-provider", "mock-prov"),
                         ("x-studio-model", "mock-mod"),
+                        ("x-studio-trace-id", "tr_ok_999"),
                     ],
                     "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
                 )
@@ -4903,6 +5179,7 @@ mod tests {
         assert_eq!(res.resolved_provider.as_deref(), Some("mock-prov"));
         assert_eq!(res.resolved_model.as_deref(), Some("mock-mod"));
         assert_eq!(res.retry_count, Some(1));
+        assert_eq!(res.cloud_trace_id.as_deref(), Some("tr_ok_999"));
         {
             let nonces = st_retry.nonces.lock().unwrap();
             let timestamps = st_retry.timestamps.lock().unwrap();
@@ -4917,7 +5194,7 @@ mod tests {
 
         // Now verify X-Studio-Failover-Count > 0 on 502 fails fast without outer retry!
         std::env::set_var("GEMINI_BOTS_CLOUD_URL", format!("http://{addr}/fo"));
-        let err = chat_completion_stream_with_options_and_trace(
+        let err_any = chat_completion_stream_with_options_and_trace(
             &db,
             "gemini_studio",
             "gemini-4-neon",
@@ -4933,10 +5210,16 @@ mod tests {
             |_| {},
         )
         .await
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+        let err = err_any.to_string();
         assert!(err.contains("failovers=2"), "unexpected error: {err}");
-        assert_eq!(*st_fo.calls.lock().unwrap(), 1, "must fail fast with zero outer retries");
+        let cloud_err = err_any
+            .downcast_ref::<CloudRequestError>()
+            .expect("must downcast to CloudRequestError");
+        assert_eq!(cloud_err.http_status, 502);
+        assert_eq!(cloud_err.failover_count, Some(2));
+        assert_eq!(cloud_err.code, "provider_unavailable");
+        assert!(*st_fo.calls.lock().unwrap() == 1, "must fail fast with zero outer retries");
         std::env::remove_var("GEMINI_BOTS_CLOUD_URL");
         srv.abort();
     }
@@ -4977,5 +5260,149 @@ mod tests {
         );
         assert_eq!(body["deepdive"], json!(true));
         assert!(body.get("tools").is_none());
+    }
+
+    #[test]
+    fn cloud_request_error_parses_structured_json_and_header_fallbacks() {
+        let mut h = HeaderMap::new();
+        h.insert("x-studio-trace-id", HeaderValue::from_static("tr_hdr_1"));
+        h.insert("x-studio-provider", HeaderValue::from_static("hdr-prov"));
+        h.insert("x-studio-model", HeaderValue::from_static("hdr-mod"));
+        h.insert("x-studio-failover-count", HeaderValue::from_static("3"));
+        h.insert("retry-after", HeaderValue::from_static("5"));
+
+        let rich_body = r#"{
+            "error": "All providers cooling down",
+            "code": "all_providers_cooldown",
+            "trace_id": "tr_json_42",
+            "provider": "cf-workers",
+            "model": "gemini-4-hydrogen",
+            "provider_status": 429,
+            "attempts": 4,
+            "failovers": 2,
+            "retryable": true,
+            "retry_after_ms": 4200,
+            "cooldown_until_ms": 1798547000000
+        }"#;
+        let parsed = CloudRequestError::from_response(429, &h, rich_body, Some(1));
+        assert_eq!(parsed.http_status, 429);
+        assert_eq!(parsed.code, "all_providers_cooldown");
+        assert_eq!(parsed.cloud_trace_id.as_deref(), Some("tr_json_42"));
+        assert_eq!(parsed.provider.as_deref(), Some("cf-workers"));
+        assert_eq!(parsed.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(parsed.provider_status, Some(429));
+        assert_eq!(parsed.attempts, Some(4));
+        assert_eq!(parsed.failover_count, Some(2));
+        assert!(parsed.retryable);
+        assert_eq!(parsed.retry_after_ms, Some(4200));
+        assert_eq!(parsed.cooldown_until_ms, Some(1_798_547_000_000));
+
+        // Fallback to headers when JSON omits optional fields
+        let sparse = CloudRequestError::from_response(503, &h, r#"{"error":"busy"}"#, Some(2));
+        assert_eq!(sparse.code, "provider_unavailable");
+        assert_eq!(sparse.cloud_trace_id.as_deref(), Some("tr_hdr_1"));
+        assert_eq!(sparse.provider.as_deref(), Some("hdr-prov"));
+        assert_eq!(sparse.model.as_deref(), Some("hdr-mod"));
+        assert_eq!(sparse.failover_count, Some(3));
+        assert_eq!(sparse.attempts, Some(2));
+        assert_eq!(sparse.retry_after_ms, Some(5_000));
+        assert!(sparse.retryable);
+
+        // Non-retryable quota / auth / unsupported_capability codes
+        let quota = CloudRequestError::from_response(
+            429,
+            &HeaderMap::new(),
+            r#"{"error":"Daily token quota reached","code":"quota_exceeded"}"#,
+            Some(1),
+        );
+        assert_eq!(quota.code, "quota_exceeded");
+        assert!(!quota.retryable);
+
+        let auth = CloudRequestError::from_response(
+            401,
+            &HeaderMap::new(),
+            r#"{"error":"Invalid credential","code":"provider_auth_failed"}"#,
+            Some(1),
+        );
+        assert_eq!(auth.code, "provider_auth_failed");
+        assert!(!auth.retryable);
+
+        let cap = CloudRequestError::from_response(
+            400,
+            &HeaderMap::new(),
+            r#"{"error":"Vision unsupported","code":"unsupported_capability"}"#,
+            Some(1),
+        );
+        assert_eq!(cap.code, "unsupported_capability");
+        assert!(!cap.retryable);
+    }
+
+    #[tokio::test]
+    async fn outbound_headers_include_runtime_ua_and_waf_is_retryable() {
+        use axum::{
+            extract::State,
+            http::HeaderMap as AxumHeaderMap,
+            response::IntoResponse,
+            routing::post,
+            Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = captured.clone();
+        async fn echo_hdrs(
+            State(log): State<Arc<Mutex<Vec<(String, String)>>>>,
+            headers: AxumHeaderMap,
+        ) -> impl IntoResponse {
+            let ua = headers
+                .get("user-agent")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let acc = headers
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            log.lock().unwrap().push((ua, acc));
+            "ok"
+        }
+        let app = Router::new().route("/probe", post(echo_hdrs).with_state(cap_clone));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("http://{addr}/probe");
+        let _ = SHARED_LLM_CLIENT.post(&url).send().await.unwrap();
+        let _ = SHARED_LLM_CLIENT
+            .post(&url)
+            .header(ACCEPT, "text/plain")
+            .send()
+            .await
+            .unwrap();
+        srv.abort();
+
+        let rows = captured.lock().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, RUNTIME_USER_AGENT);
+        assert_eq!(rows[0].1, RUNTIME_ACCEPT_HEADER);
+        assert_eq!(rows[1].0, RUNTIME_USER_AGENT);
+        assert_eq!(rows[1].1, "text/plain", "caller-specific Accept must not be overridden");
+
+        let waf_html = "<!DOCTYPE html><html><head><title>Attention Required | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1></body></html>";
+        let waf_from_html = CloudRequestError::from_response(403, &HeaderMap::new(), waf_html, Some(1));
+        assert_eq!(waf_from_html.code, "upstream_waf_blocked");
+        assert!(waf_from_html.retryable, "HTML WAF 403 must be retryable failover, never fatal auth");
+
+        let waf_from_json = CloudRequestError::from_response(
+            403,
+            &HeaderMap::new(),
+            r#"{"error":"Upstream WAF/HTML block","code":"upstream_waf_blocked"}"#,
+            Some(1),
+        );
+        assert_eq!(waf_from_json.code, "upstream_waf_blocked");
+        assert!(waf_from_json.retryable);
     }
 }

@@ -2344,17 +2344,34 @@ pub fn launch_native_chrome_profile(
         .or_else(|| find_executable_for_family("chrome").map(PathBuf::from))
         .ok_or_else(|| anyhow!("Google Chrome executable (chrome.exe) not found"))?;
     let args = build_native_chrome_launch_args(dir, url);
-    let child = std::process::Command::new(&exe_path)
-        .args(&args)
-        .spawn()
-        .with_context(|| {
-            format!(
-                "Failed to launch native Chrome '{}' with args {:?}",
-                exe_path.display(),
-                args
-            )
-        })?;
-    Ok(child.id())
+    #[cfg(windows)]
+    {
+        let exe_str = exe_path.to_string_lossy();
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        return crate::computer_use::launch_visible_executable(&exe_str, &arg_refs).with_context(
+            || {
+                format!(
+                    "Failed to launch native Chrome '{}' with args {:?}",
+                    exe_path.display(),
+                    args
+                )
+            },
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let child = std::process::Command::new(&exe_path)
+            .args(&args)
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "Failed to launch native Chrome '{}' with args {:?}",
+                    exe_path.display(),
+                    args
+                )
+            })?;
+        Ok(child.id())
+    }
 }
 
 /// Builds smooth mouse + UIA guidance payload for switching profiles in an already-open real Chrome window

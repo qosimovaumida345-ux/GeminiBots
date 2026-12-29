@@ -67,6 +67,14 @@ export type DiveState = {
   proposal?: { action: string; target: string; text?: string; expected: string; recipient?: string };
   subject?: string;
   reason?: string;
+  retry_after_ms?: number | null;
+  cooldown_until_ms?: number | null;
+  error_code?: string | null;
+  cloud_trace_id?: string | null;
+  failing_provider?: string | null;
+  failing_model?: string | null;
+  retryable?: boolean | null;
+  attempt_count?: number | null;
   requests?: number;
   audio?: number;
   stt_ms?: number;
@@ -115,6 +123,10 @@ export function resolveOrbStatusLabel(
   explicit?: string | null,
 ): string {
   if (phase === 'approval') return 'Approval';
+  if (phase === 'waiting') {
+    const cleanWait = typeof explicit === 'string' ? explicit.trim() : '';
+    return cleanWait && !TERMINAL_ORB_PHASES.has(cleanWait.toLowerCase()) ? cleanWait : 'Waiting';
+  }
   if (voice === 'listening' || orbState === 'listening' || phase === 'listening') return 'Listening';
   if (voice === 'audio' || orbState === 'model' || phase === 'thinking') return 'Thinking';
   if (orbState === 'action' || phase === 'executing') return 'Working';
@@ -122,6 +134,32 @@ export function resolveOrbStatusLabel(
   const clean = typeof explicit === 'string' ? explicit.trim() : '';
   if (clean && !TERMINAL_ORB_PHASES.has(clean.toLowerCase())) return clean;
   return '';
+}
+
+export function formatRetryCountdownSec(
+  cooldownUntilMs?: number | null,
+  retryAfterMs?: number | null,
+  nowMs = Date.now(),
+): number {
+  if (typeof cooldownUntilMs === 'number' && Number.isFinite(cooldownUntilMs) && cooldownUntilMs > 0) {
+    return Math.max(0, Math.ceil((cooldownUntilMs - nowMs) / 1000));
+  }
+  if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    return Math.max(0, Math.ceil(retryAfterMs / 1000));
+  }
+  return 0;
+}
+
+export function computeComposerRows(text: string, charsPerLine = 46, maxRows = 4): number {
+  if (!text) return 1;
+  const lines = text.split('\n');
+  let total = 0;
+  for (const line of lines) {
+    const len = Array.from(line).length;
+    total += Math.max(1, Math.ceil(len / Math.max(12, charsPerLine)));
+    if (total >= maxRows) return maxRows;
+  }
+  return Math.max(1, Math.min(maxRows, total));
 }
 
 const NOISE_TAG_RE = /\[(?:noise|music|inaudible|silence|blank_audio|crosstalk|overlap)\]/giu;
@@ -256,7 +294,7 @@ export function resolveOrbState(
   if (voice === 'listening') return 'listening';
   if (voice === 'audio' || sending) return 'model';
   if (phase === 'listening') return 'listening';
-  if (phase === 'thinking') return 'model';
+  if (phase === 'thinking' || phase === 'waiting') return 'model';
   if (phase === 'executing' || phase === 'approval') return 'action';
   if (explicit === 'listening' || explicit === 'model' || explicit === 'action' || explicit === 'idle') {
     return explicit;
@@ -306,4 +344,4 @@ export function canSubmit(text: string, review: string, recording: boolean) {
   return !!text.trim() && !recording && review !== 'repeat' && review !== 'continue';
 }
 
-export const activePhase = (p: string) => ['thinking', 'executing', 'approval'].includes(p);
+export const activePhase = (p: string) => ['thinking', 'executing', 'approval', 'waiting'].includes(p);

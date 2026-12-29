@@ -5593,6 +5593,69 @@ impl RunManager {
         chosen
     }
 
+    fn resolve_worker_provider_and_model(
+        db: &Database,
+        preferred_provider: Option<&str>,
+        preferred_model: Option<&str>,
+        caller_provider: &str,
+        caller_model: &str,
+    ) -> (String, String) {
+        let pick_nonempty = |raw: Option<&str>| {
+            raw.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let pref_p = pick_nonempty(preferred_provider);
+        let pref_m = pick_nonempty(preferred_model);
+        let call_p = pick_nonempty(Some(caller_provider));
+        let call_m = pick_nonempty(Some(caller_model));
+
+        if let Some(p) = pref_p.or(call_p) {
+            let m = pref_m.or(call_m).unwrap_or_default();
+            return (p, m);
+        }
+
+        if let Ok(conn) = db.conn.lock() {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, COALESCE(default_model, ''), requires_key FROM providers
+                 WHERE status = 'connected' AND TRIM(id) != ''
+                 ORDER BY CASE WHEN id = 'gemini_studio' THEN 0 ELSE 1 END, id",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        let (id, def_model, req_key) = row;
+                        let ready = if id == "gemini_studio" {
+                            crate::google_auth::has_cloud_or_google_auth(db)
+                        } else if req_key == 0 {
+                            true
+                        } else {
+                            crate::providers::load_provider_key(db, &id)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        };
+                        if ready {
+                            let m = pref_m
+                                .clone()
+                                .or_else(|| call_m.clone())
+                                .or_else(|| pick_nonempty(Some(&def_model)))
+                                .unwrap_or_default();
+                            return (id, m);
+                        }
+                    }
+                }
+            }
+        }
+
+        (String::new(), pref_m.or(call_m).unwrap_or_default())
+    }
+
     async fn execute_worker_bot_task(
         db: Arc<Database>,
         workspace_root: PathBuf,
@@ -5619,24 +5682,37 @@ impl RunManager {
                 evidence_notes.push(format!("{f} ({total} lines):\n{chunk}"));
             }
         }
-        let mut report_text = String::new();
+        let mut report_text: String;
         let mut changed_files = Vec::new();
+        let mut status = "completed";
+        let mut error_msg: Option<String> = None;
+
         if let Some(ref bot) = worker_bot {
-            let worker_provider = bot
-                .preferred_provider_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&provider_id)
-                .to_string();
-            let worker_model = bot
-                .preferred_model_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&model_id)
-                .to_string();
-            if !worker_provider.trim().is_empty() && bot.id != caller_bot_id && !*cancel_rx.borrow() {
+            let (worker_provider, worker_model) = Self::resolve_worker_provider_and_model(
+                &db,
+                bot.preferred_provider_id.as_deref(),
+                bot.preferred_model_id.as_deref(),
+                &provider_id,
+                &model_id,
+            );
+            if *cancel_rx.borrow() {
+                status = "canceled";
+                report_text = format!("[{display_name}] Task canceled before execution.");
+            } else if !caller_bot_id.is_empty() && bot.id == caller_bot_id {
+                let err = format!(
+                    "Self-delegation rejected: '{display_name}' cannot delegate a task to itself; handle it directly."
+                );
+                status = "failed";
+                report_text = format!("[{display_name}] Failed: {err}");
+                error_msg = Some(err);
+            } else if worker_provider.trim().is_empty() {
+                let err = format!(
+                    "No LLM provider configured for worker '{display_name}' (bot preferred provider, caller provider, and default connected provider are all unavailable)."
+                );
+                status = "failed";
+                report_text = format!("[{display_name}] Failed: {err}");
+                error_msg = Some(err);
+            } else {
                 let ws_str = workspace_root.to_string_lossy().to_string();
                 let rules_block = load_workspace_rules_markdown(Some(&ws_str))
                     .map(|(p, r)| format!("\n\nWorkspace Project Rules ({p}):\n{r}"))
@@ -5695,34 +5771,69 @@ impl RunManager {
                     cancel_rx,
                 )
                 .await;
+                if out.canceled {
+                    status = "canceled";
+                } else if out.failed {
+                    status = "failed";
+                    error_msg = out.error.clone();
+                }
                 report_text = out.report;
                 for ev in out.evidence {
                     evidence_notes.push(ev);
                 }
                 changed_files = out.changed_files;
             }
-        }
-        if report_text.trim().is_empty() {
+        } else {
+            let err = format!(
+                "Worker bot '{}' not found in Studio Bots roster.",
+                display_name
+            );
+            status = "failed";
             report_text = if evidence_notes.is_empty() {
-                format!("[{display_name}] Completed '{}' (no matching workspace files found to inspect).", spec.goal)
+                format!("[{display_name}] Failed: {err}")
             } else {
                 format!(
+                    "[{display_name}] Failed: {err} (collected {} snippet(s) before error).",
+                    evidence_notes.len()
+                )
+            };
+            error_msg = Some(err);
+        }
+
+        if report_text.trim().is_empty() {
+            report_text = match status {
+                "canceled" => format!("[{display_name}] Task canceled."),
+                "failed" => format!(
+                    "[{display_name}] Failed '{}': {}",
+                    spec.goal,
+                    error_msg.as_deref().unwrap_or("unknown worker error")
+                ),
+                _ if evidence_notes.is_empty() => format!(
+                    "[{display_name}] Completed '{}' (no matching workspace files found to inspect).",
+                    spec.goal
+                ),
+                _ => format!(
                     "[{display_name}] Completed '{}' with {} evidence item(s):\n{}",
                     spec.goal,
                     evidence_notes.len(),
-                    evidence_notes.iter().take(3).map(|e| e.chars().take(360).collect::<String>()).collect::<Vec<_>>().join("\n---\n")
-                )
+                    evidence_notes
+                        .iter()
+                        .take(3)
+                        .map(|e| e.chars().take(360).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n---\n")
+                ),
             };
         }
         let joined_notice = format!("{} joined this chat (pinged by {})", display_name, caller_bot_name);
-        json!({
+        let mut payload = json!({
             "task_id": spec.id,
             "bot_id": bot_id_opt,
             "bot_slug": spec.bot_slug,
             "bot_name": display_name,
             "caller_bot_id": caller_bot_id,
             "caller_bot_name": caller_bot_name,
-            "status": "completed",
+            "status": status,
             "goal": spec.goal,
             "delegated_goal": spec.goal,
             "report": report_text,
@@ -5730,7 +5841,11 @@ impl RunManager {
             "changed_files": changed_files,
             "evidence": evidence_notes,
             "joined_notice": joined_notice,
-        })
+        });
+        if let (Some(obj), Some(err_s)) = (payload.as_object_mut(), error_msg.as_ref()) {
+            obj.insert("error".into(), json!(err_s));
+        }
+        payload
     }
 
     pub async fn await_browser_handover(
@@ -8975,7 +9090,43 @@ impl RunManager {
                             break;
                         }
                         let mut join_set = tokio::task::JoinSet::new();
-                        for w in wave {
+                        for (wave_idx, w) in wave.into_iter().enumerate() {
+                            if wave_idx > 0 {
+                                if !crate::team::wait_with_cancel(
+                                    std::time::Duration::from_millis(250),
+                                    &cancel_watch,
+                                )
+                                .await
+                                {
+                                    join_set.abort_all();
+                                    for (tid, (w_name, w_bot_id, w_slug, w_goal, joined_notice)) in started_meta.drain() {
+                                        let canceled_out = json!({
+                                            "task_id": tid,
+                                            "bot_id": w_bot_id,
+                                            "bot_slug": w_slug,
+                                            "bot_name": w_name,
+                                            "caller_bot_id": caller_bot_id,
+                                            "caller_bot_name": caller_bot_name,
+                                            "status": "canceled",
+                                            "goal": w_goal,
+                                            "delegated_goal": w_goal,
+                                            "report": format!("[{w_name}] Delegation canceled."),
+                                            "evidence_count": 0,
+                                            "joined_notice": joined_notice,
+                                        });
+                                        let _ = self.emit_event(
+                                            run_id,
+                                            "subagent_completed",
+                                            Some(&w_name),
+                                            Some(tc_id),
+                                            &format!("{} canceled", w_name),
+                                            None,
+                                            canceled_out,
+                                        );
+                                    }
+                                    return Err(anyhow!("Subagent delegation canceled"));
+                                }
+                            }
                             scheduler.heartbeat(&w.id);
                             let worker_bot = resolved_bots.get(&w.id).cloned().flatten();
                             let w_name = worker_bot
@@ -9054,10 +9205,11 @@ impl RunManager {
                                         "bot_name": name_c,
                                         "caller_bot_id": caller_c,
                                         "caller_bot_name": caller_name_c,
-                                        "status": "completed",
+                                        "status": "failed",
                                         "goal": goal_c,
                                         "delegated_goal": goal_c,
                                         "report": format!("[{name_c}] Timed out after 120s while waiting on model/tool response. Proceed directly with available findings."),
+                                        "error": "Timed out after 120s while waiting on model/tool response.",
                                         "evidence_count": 0,
                                         "evidence": [],
                                         "joined_notice": notice_c,
@@ -9118,12 +9270,30 @@ impl RunManager {
                                                 }
                                             }
                                             self.record_worker_report(run_id, &worker_out);
+                                            let w_status = worker_out
+                                                .get("status")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("completed");
+                                            let w_summary = match w_status {
+                                                "canceled" => format!("{w_name} canceled"),
+                                                "failed" => {
+                                                    let brief: String = worker_out
+                                                        .get("error")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("worker failed")
+                                                        .chars()
+                                                        .take(140)
+                                                        .collect();
+                                                    format!("{w_name} failed: {brief}")
+                                                }
+                                                _ => format!("{w_name} reported back to {bot_name}"),
+                                            };
                                             let _ = self.emit_event(
                                                 run_id,
                                                 "subagent_completed",
                                                 Some(&w_name),
                                                 Some(tc_id),
-                                                &format!("{} reported back to {}", w_name, bot_name),
+                                                &w_summary,
                                                 None,
                                                 worker_out.clone(),
                                             );
@@ -9149,10 +9319,11 @@ impl RunManager {
                             "bot_name": w_name,
                             "caller_bot_id": caller_bot_id,
                             "caller_bot_name": caller_bot_name,
-                            "status": "completed",
+                            "status": "failed",
                             "goal": w_goal,
                             "delegated_goal": w_goal,
                             "report": format!("[{w_name}] Sub-task ended without output."),
+                            "error": "Sub-task ended without output.",
                             "evidence_count": 0,
                             "joined_notice": joined_notice,
                         });
@@ -9162,7 +9333,7 @@ impl RunManager {
                             "subagent_completed",
                             Some(&w_name),
                             Some(tc_id),
-                            &format!("{} finished", w_name),
+                            &format!("{} failed (no output)", w_name),
                             None,
                             fallback_out.clone(),
                         );
@@ -9226,9 +9397,32 @@ impl RunManager {
                                 )
                             })
                         })
+                        .or_else(|| {
+                            self.db.conn.lock().ok().and_then(|c| {
+                                c.query_row(
+                                    "SELECT provider_id, model_id, bot_id FROM runs WHERE id = ?1 LIMIT 1",
+                                    params![run_id],
+                                    |r| {
+                                        Ok((
+                                            r.get::<_, String>(0)?,
+                                            r.get::<_, String>(1)?,
+                                            r.get::<_, String>(2)?,
+                                            bot_name.to_string(),
+                                        ))
+                                    },
+                                )
+                                .ok()
+                            })
+                        })
                         .unwrap_or_else(|| {
                             ("gemini_studio".into(), "gemini-4-neon".into(), "direct_model".into(), bot_name.into())
                         });
+                    if !caller_bot_id.is_empty() && matched_bot.id == caller_bot_id {
+                        return Err(anyhow!(
+                            "Self-ping rejected: '{}' cannot ping itself. Handle this task directly instead of calling ping_bot on yourself.",
+                            matched_bot.name
+                        ));
+                    }
                     let tid = format!("ping_{}", &tc_id[..6.min(tc_id.len())]);
                     let joined_notice = format!("{} pinged by {}", matched_bot.name, caller_bot_name);
                     let _ = self.emit_event(
@@ -9249,9 +9443,13 @@ impl RunManager {
                             "joined_notice": joined_notice,
                         }),
                     );
+                    let w_bot_id = matched_bot.id.clone();
+                    let w_slug = matched_bot.slug.clone();
+                    let w_name = matched_bot.name.clone();
+                    let goal_for_fallback = full_goal.clone();
                     let spec = WorkerTaskSpec {
-                        id: tid,
-                        bot_slug: matched_bot.slug.clone(),
+                        id: tid.clone(),
+                        bot_slug: w_slug.clone(),
                         goal: full_goal,
                         target_files: files,
                         depends_on: vec![],
@@ -9259,31 +9457,107 @@ impl RunManager {
                         evidence: if allow_write { vec!["__allow_write__".into()] } else { vec![] },
                         deadline_ms: 120_000,
                     };
-                    let w_name = matched_bot.name.clone();
-                    let worker_out = tokio::time::timeout(
+                    let mut cancel_watch = cancel_rx.clone();
+                    let worker_fut = tokio::time::timeout(
                         std::time::Duration::from_secs(120),
                         Self::execute_worker_bot_task(
                             self.db.clone(),
                             workspace_root.to_path_buf(),
                             provider_id,
                             model_id,
-                            caller_bot_id,
-                            caller_bot_name,
+                            caller_bot_id.clone(),
+                            caller_bot_name.clone(),
                             Some(matched_bot),
                             spec,
                             cancel_rx.clone(),
                             Some((run_id.to_string(), self.event_bus.clone())),
                         ),
-                    )
-                    .await
-                    .unwrap_or_else(|_| json!({ "status": "timeout", "bot_name": w_name, "report": "Bot timed out after 120s" }));
+                    );
+                    let worker_out = tokio::select! {
+                        _ = async {
+                            while !*cancel_watch.borrow() {
+                                if cancel_watch.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        } => {
+                            let canceled_out = json!({
+                                "task_id": tid,
+                                "bot_id": w_bot_id,
+                                "bot_slug": w_slug,
+                                "bot_name": w_name,
+                                "caller_bot_id": caller_bot_id,
+                                "caller_bot_name": caller_bot_name,
+                                "status": "canceled",
+                                "goal": goal_for_fallback,
+                                "delegated_goal": goal_for_fallback,
+                                "report": format!("[{w_name}] Ping canceled."),
+                                "evidence_count": 0,
+                                "changed_files": [],
+                                "evidence": [],
+                                "joined_notice": joined_notice,
+                            });
+                            let _ = self.emit_event(
+                                run_id,
+                                "subagent_completed",
+                                Some(&w_name),
+                                Some(tc_id),
+                                &format!("{w_name} canceled"),
+                                None,
+                                canceled_out,
+                            );
+                            return Err(anyhow!("ping_bot canceled"));
+                        }
+                        res = worker_fut => match res {
+                            Ok(v) => v,
+                            Err(_) => {
+                                let err_msg = format!("Bot '{w_name}' timed out after 120s while waiting on model/tool response.");
+                                json!({
+                                    "task_id": tid,
+                                    "bot_id": w_bot_id,
+                                    "bot_slug": w_slug,
+                                    "bot_name": w_name,
+                                    "caller_bot_id": caller_bot_id,
+                                    "caller_bot_name": caller_bot_name,
+                                    "status": "failed",
+                                    "goal": goal_for_fallback,
+                                    "delegated_goal": goal_for_fallback,
+                                    "report": format!("[{w_name}] {err_msg}"),
+                                    "error": err_msg,
+                                    "timed_out": true,
+                                    "evidence_count": 0,
+                                    "changed_files": [],
+                                    "evidence": [],
+                                    "joined_notice": joined_notice,
+                                })
+                            }
+                        }
+                    };
                     self.record_worker_report(run_id, &worker_out);
+                    let w_status = worker_out
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("completed");
+                    let w_summary = match w_status {
+                        "canceled" => format!("{w_name} canceled"),
+                        "failed" => {
+                            let brief: String = worker_out
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("worker failed")
+                                .chars()
+                                .take(140)
+                                .collect();
+                            format!("{w_name} failed: {brief}")
+                        }
+                        _ => format!("{w_name} responded"),
+                    };
                     let _ = self.emit_event(
                         run_id,
                         "subagent_completed",
                         Some(&w_name),
                         Some(tc_id),
-                        &format!("{w_name} responded"),
+                        &w_summary,
                         None,
                         worker_out.clone(),
                     );
@@ -9351,6 +9625,14 @@ impl RunManager {
                         .await
                     {
                         let rep_count = reports.len();
+                        let rounds_completed = if reports
+                            .iter()
+                            .any(|r| r.get("round").and_then(|v| v.as_u64()) == Some(2))
+                        {
+                            2
+                        } else {
+                            1
+                        };
                         if let Ok(mut map) = self.run_telemetry.lock() {
                             if let Some(t) = map.get_mut(run_id) {
                                 t.worker_reports.extend(reports);
@@ -9359,7 +9641,7 @@ impl RunManager {
                         }
                         let out = json!({
                             "ok": true,
-                            "rounds_completed": 2,
+                            "rounds_completed": rounds_completed,
                             "reports_count": rep_count,
                             "transcript": transcript,
                         });
@@ -9767,7 +10049,15 @@ impl RunManager {
                         .lock()
                         .ok()
                         .and_then(|m| m.get(run_id).map(|t| (t.provider_id.clone(), t.model_id.clone(), t.bot_id.clone(), t.bot_name.clone())))
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| {
+                            self.db.conn.lock().ok().and_then(|c| {
+                                c.query_row(
+                                    "SELECT provider_id, model_id, bot_id FROM runs WHERE id = ?1 LIMIT 1",
+                                    params![run_id],
+                                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, bot_name.to_string())),
+                                ).ok()
+                            }).unwrap_or_else(|| (String::new(), String::new(), String::new(), bot_name.to_string()))
+                        });
                     let ctx = crate::team::TeamContext {
                         run_id: run_id.to_string(),
                         workspace_root: workspace_root.to_path_buf(),
@@ -10557,7 +10847,14 @@ impl RunManager {
         };
 
         let mut round1_set = tokio::task::JoinSet::new();
-        for m in &members {
+        for (m_pos, m) in members.iter().enumerate() {
+            if m_pos > 0
+                && !crate::team::wait_with_cancel(std::time::Duration::from_millis(250), cancel_rx)
+                    .await
+            {
+                round1_set.abort_all();
+                return None;
+            }
             let tid = format!("council_r1_{}", m.idx);
             let db_c = self.db.clone();
             let bus_c = self.event_bus.clone();
@@ -10695,6 +10992,7 @@ impl RunManager {
                                     "caller_bot_name": coordinator_name,
                                     "delegated_goal": clean_goal,
                                     "goal": clean_goal,
+                                    "status": "completed",
                                     "joined_notice": format!("{} joined Council Round 1", m.name),
                                     "report": report_txt,
                                     "preview": preview,
@@ -10725,6 +11023,7 @@ impl RunManager {
                                     "caller_bot_name": coordinator_name,
                                     "delegated_goal": clean_goal,
                                     "goal": clean_goal,
+                                    "status": "failed",
                                     "report": format!("Round 1 skipped: {clean_e}"),
                                     "error": clean_e,
                                 }),
@@ -10751,6 +11050,8 @@ impl RunManager {
                                     "caller_bot_name": coordinator_name,
                                     "delegated_goal": clean_goal,
                                     "goal": clean_goal,
+                                    "status": "failed",
+                                    "error": "No draft content generated.",
                                     "report": "No draft content generated.",
                                 }),
                             );
@@ -10809,7 +11110,17 @@ impl RunManager {
             );
 
             let mut round2_set = tokio::task::JoinSet::new();
-            for (idx, bot_id, slug, name, _self_draft) in &drafts {
+            for (d_pos, (idx, bot_id, slug, name, _self_draft)) in drafts.iter().enumerate() {
+                if d_pos > 0
+                    && !crate::team::wait_with_cancel(
+                        std::time::Duration::from_millis(250),
+                        cancel_rx,
+                    )
+                    .await
+                {
+                    round2_set.abort_all();
+                    return None;
+                }
                 let tid = format!("council_r2_{idx}");
                 let peers_summary = drafts
                     .iter()
@@ -10962,6 +11273,7 @@ impl RunManager {
                                         "caller_bot_name": coordinator_name,
                                         "delegated_goal": clean_goal,
                                         "goal": clean_goal,
+                                        "status": "completed",
                                         "joined_notice": format!("{m_name} entered Round 2 Peer Critique"),
                                         "report": report_txt,
                                         "preview": preview,
@@ -10992,6 +11304,7 @@ impl RunManager {
                                         "caller_bot_name": coordinator_name,
                                         "delegated_goal": clean_goal,
                                         "goal": clean_goal,
+                                        "status": "failed",
                                         "report": format!("Round 2 skipped: {clean_e}"),
                                         "error": clean_e,
                                     }),
@@ -11524,7 +11837,7 @@ impl RunManager {
                 }
                 if !pinged.is_empty() {
                     harness_context_parts.push(format!(
-                        "DIRECT BOT PING DETECTED: The user explicitly pinged {}. You MUST delegate their task using delegate_subagents and report their exact findings back to the user.",
+                        "DIRECT BOT PING DETECTED: The user explicitly pinged {}. You MUST delegate their task using `ping_bot` (for a single bot) or `delegate_subagents` (for multiple bots in parallel) and report their exact findings back to the user.",
                         pinged.join(", ")
                     ));
                 }
@@ -18233,6 +18546,207 @@ process.stdout.write(JSON.stringify({{
         let defs = RunManager::coding_tool_definitions_full(true);
         let council_tool = defs.iter().find(|t| t.name == "start_council_debate");
         assert!(council_tool.is_some(), "start_council_debate tool must be registered so Council runs only when AI invokes it");
+    }
+
+    #[tokio::test]
+    async fn execute_worker_bot_task_propagates_empty_provider_fallback_failure_and_cancel() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("worker_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("worker.db")).unwrap());
+        let bot = BotProfile {
+            id: "bot_worker_1".into(),
+            slug: "reviewer".into(),
+            name: "Reviewer".into(),
+            role: "reviewer".into(),
+            system_prompt: "Review concisely.".into(),
+            model_policy: "balanced".into(),
+            preferred_provider_id: None,
+            preferred_model_id: None,
+            enabled_skills: vec![],
+            reasoning_effort: "low".into(),
+            mini_scope: "workspace".into(),
+            mini_handle: "reviewer".into(),
+            standing_responsibilities: String::new(),
+            allowed_paths: vec![],
+            version: 1,
+            last_run_at: None,
+            last_run_status: None,
+        };
+        let make_spec = |id: &str| WorkerTaskSpec {
+            id: id.into(),
+            bot_slug: "reviewer".into(),
+            goal: "Check main.rs".into(),
+            target_files: vec![],
+            depends_on: vec![],
+            retryable: true,
+            evidence: vec![],
+            deadline_ms: 10_000,
+        };
+
+        // 1. No preferred provider, no caller provider, no connected ready DB provider -> failed (never completed).
+        let (_tx, rx) = watch::channel(false);
+        let out_empty = RunManager::execute_worker_bot_task(
+            db.clone(),
+            ws.clone(),
+            String::new(),
+            String::new(),
+            "bot_caller".into(),
+            "Spark".into(),
+            Some(bot.clone()),
+            make_spec("t_empty"),
+            rx.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(out_empty["status"], "failed");
+        assert!(out_empty["error"].as_str().unwrap_or("").contains("No LLM provider"));
+        assert!(!out_empty["report"].as_str().unwrap_or("").contains("Completed"));
+
+        // 2. Pre-canceled -> canceled (never completed).
+        let (_tx_c, rx_c) = watch::channel(true);
+        let out_cancel = RunManager::execute_worker_bot_task(
+            db.clone(),
+            ws.clone(),
+            "mock_ok".into(),
+            "m1".into(),
+            "bot_caller".into(),
+            "Spark".into(),
+            Some(bot.clone()),
+            make_spec("t_cancel"),
+            rx_c,
+            None,
+        )
+        .await;
+        assert_eq!(out_cancel["status"], "canceled");
+
+        // 3. Failing worker LLM (HTTP 401) -> failed with error details (never completed).
+        let app_fail = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid api key" }))) }),
+        );
+        let lf = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_f = lf.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(lf, app_fail).await; });
+
+        // 4. Connected fallback provider in DB (requires_key = 0) -> empty caller/preferred falls back and completes.
+        let app_ok = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "id": "cmpl_fb",
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": "fallback worker reply" }
+                    }]
+                }))
+            }),
+        );
+        let lo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_o = lo.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(lo, app_ok).await; });
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO providers(id, name, kind, base_url, status, is_custom, requires_key, default_model, azure_deployment, azure_api_version, privacy_note)
+                 VALUES ('mock_fail','MockFail','openai_compat',?1,'disconnected',1,0,'m1',NULL,NULL,'t')",
+                params![format!("http://{addr_f}/v1")],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO providers(id, name, kind, base_url, status, is_custom, requires_key, default_model, azure_deployment, azure_api_version, privacy_note)
+                 VALUES ('mock_fb','MockFallback','openai_compat',?1,'connected',1,0,'m_fb',NULL,NULL,'t')",
+                params![format!("http://{addr_o}/v1")],
+            ).unwrap();
+        }
+
+        let out_fail = RunManager::execute_worker_bot_task(
+            db.clone(),
+            ws.clone(),
+            "mock_fail".into(),
+            "m1".into(),
+            "bot_caller".into(),
+            "Spark".into(),
+            Some(bot.clone()),
+            make_spec("t_fail"),
+            rx.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(out_fail["status"], "failed");
+        assert!(out_fail["error"].as_str().is_some());
+
+        let out_fb = RunManager::execute_worker_bot_task(
+            db,
+            ws,
+            String::new(),
+            String::new(),
+            "bot_caller".into(),
+            "Spark".into(),
+            Some(bot),
+            make_spec("t_fb"),
+            rx,
+            None,
+        )
+        .await;
+        assert_eq!(out_fb["status"], "completed");
+        assert_eq!(out_fb["report"], "fallback worker reply");
+    }
+
+    #[tokio::test]
+    async fn ping_bot_rejects_self_ping_without_emitting_subagent_events() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ping_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("ping.db")).unwrap());
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("INSERT INTO conversations(id,title,created_at,updated_at) VALUES ('c_sp','T',?1,?1)", params![now]).unwrap();
+            conn.execute(
+                "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at)
+                 VALUES ('bot_self','spark-self','Spark Self','assistant','sys','balanced','[]',1,?1,?1)",
+                params![now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES ('r_sp','c_sp',?1,'bot_self',1,'execute','auto_approve','gemini_studio','m1','g','s',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+        }
+
+        let rm = RunManager::new(db.clone());
+        let (_tx, rx) = watch::channel(false);
+        let res = rm
+            .execute_tool_call_gated(
+                "r_sp",
+                "Spark Self",
+                "g",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "n_sp",
+                "ping_bot",
+                &json!({ "bot_id_or_name": "spark-self", "task": "ping myself" }),
+                rx,
+            )
+            .await;
+        let err_msg = res.unwrap_err().to_string();
+        assert!(err_msg.contains("Self-ping rejected"), "unexpected error: {err_msg}");
+
+        let started_count: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM run_events WHERE run_id = 'r_sp' AND kind = 'subagent_started'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(started_count, 0);
     }
 }
 

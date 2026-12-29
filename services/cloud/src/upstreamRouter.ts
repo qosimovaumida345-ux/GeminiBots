@@ -17,6 +17,8 @@ import {
   getNimApiKeys,
   groqKeyPool,
   nimKeyPool,
+  parseRateLimitDelayMs,
+  parseResetDurationMs,
   parseRetryAfterHeaderMs,
   redactSecretValues,
 } from './keyPool.js';
@@ -515,29 +517,76 @@ interface BreakerRecord {
   lastLatencyMs: number | null;
 }
 
+export const DEFAULT_PROVIDER_429_COOLDOWN_MS = 12_000;
+export const MIN_PROVIDER_429_COOLDOWN_MS = 1_000;
+export const MAX_PROVIDER_429_COOLDOWN_MS = 120_000;
+export const DAILY_EXHAUSTION_COOLDOWN_MS = 600_000;
+
+export const DAILY_QUOTA_EXHAUSTION_RE =
+  /\b(?:daily limit|daily quota|neurons?|quota exceeded for the day|per day|requests per day|tokens per day|free allocation|billing|insufficient credits?|exceeded your current quota|out of credits?|day limit)\b/i;
+
+export type CloudChatErrorCode =
+  | 'quota_exceeded'
+  | 'deepdive_quota_exceeded'
+  | 'provider_rate_limited'
+  | 'all_providers_cooldown'
+  | 'provider_circuit_open'
+  | 'local_rate_limited'
+  | 'no_providers_configured'
+  | 'provider_auth_failed'
+  | 'unsupported_capability'
+  | 'upstream_waf_blocked'
+  | 'upstream_timeout'
+  | 'upstream_network_error'
+  | 'upstream_5xx'
+  | 'provider_unavailable'
+  | 'client_canceled';
+
 export class ProviderCircuitBreaker {
   private readonly records = new Map<UpstreamProviderId, BreakerRecord>();
   private readonly rapidSamples = new Map<string,{ ms:number; at:number }>();
   private readonly limitedUntil = new Map<UpstreamProviderId,number>();
 
-  observeRapid(provider: UpstreamProviderId, vision: boolean, headers: Headers, now: number, ms?: number) {
+  observeRapid(
+    provider: UpstreamProviderId,
+    vision: boolean,
+    headers: Headers,
+    now: number,
+    ms?: number,
+    allowLimitUpdate = true,
+  ) {
     if (ms !== undefined) {
       const key = provider + (vision ? '/vision' : '/text');
       const prior = this.rapidLatency(provider,vision,now);
       this.rapidSamples.set(key,{ms: prior === undefined ? ms : prior*.7 + ms*.3,at:now});
     }
-    const remaining = headers.get('x-ratelimit-remaining-requests') ?? headers.get('ratelimit-remaining');
-    const retry = parseRetryAfterHeaderMs(headers.get('retry-after'));
-    const reset = headers.get('x-ratelimit-reset-requests') ?? headers.get('ratelimit-reset');
-    const match = reset?.trim().match(/^(\d+(?:\.\d+)?)(ms|s|m)?$/);
+    if (!allowLimitUpdate) return;
+    const remReq = headers.get('x-ratelimit-remaining-requests') ?? headers.get('ratelimit-remaining');
+    const remTok = headers.get('x-ratelimit-remaining-tokens');
+    const retry = parseRetryAfterHeaderMs(headers.get('retry-after'), MAX_PROVIDER_429_COOLDOWN_MS, now);
     let delay = retry ?? 0;
-    if (remaining?.trim() === '0' && match) {
-      const value = Number(match[1]);
-      delay = Math.max(delay, match[2] === 'ms' ? value : match[2] === 'm' ? value*60000 :
-        value > 1e9 ? value*1000-now : value*1000);
+    if (remReq?.trim() === '0') {
+      const resetReq = parseResetDurationMs(
+        headers.get('x-ratelimit-reset-requests') ?? headers.get('ratelimit-reset'),
+        now,
+        MAX_PROVIDER_429_COOLDOWN_MS,
+      );
+      if (resetReq !== null) delay = Math.max(delay, resetReq);
     }
-    if (Number.isFinite(delay) && delay>0) this.limitedUntil.set(provider,
-      Math.max(this.limitedUntil.get(provider) ?? 0, now+delay));
+    if (remTok?.trim() === '0') {
+      const resetTok = parseResetDurationMs(
+        headers.get('x-ratelimit-reset-tokens'),
+        now,
+        MAX_PROVIDER_429_COOLDOWN_MS,
+      );
+      if (resetTok !== null) delay = Math.max(delay, resetTok);
+    }
+    if (Number.isFinite(delay) && delay > 0) {
+      this.limitedUntil.set(
+        provider,
+        Math.max(this.limitedUntil.get(provider) ?? 0, now + delay),
+      );
+    }
   }
   blockedStatus(provider: UpstreamProviderId, now:number) {
     if (this.rapidLimited(provider,now)) return 429;
@@ -546,6 +595,22 @@ export class ProviderCircuitBreaker {
   }
   rapidLimited(provider: UpstreamProviderId, now: number) {
     return (this.limitedUntil.get(provider) ?? 0) > now;
+  }
+  getCooldownUntilMs(provider: UpstreamProviderId, nowMs = Date.now()): number {
+    const opened = this.records.get(provider)?.openedUntilMs ?? 0;
+    const limited = this.limitedUntil.get(provider) ?? 0;
+    const until = Math.max(opened, limited);
+    return until > nowMs ? until : 0;
+  }
+  getProviderCooldowns(providers: UpstreamProviderId[], nowMs = Date.now()): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const p of providers) {
+      const until = this.getCooldownUntilMs(p, nowMs);
+      if (until > nowMs) {
+        out[p] = until - nowMs;
+      }
+    }
+    return out;
   }
   rapidLatency(provider: UpstreamProviderId, vision: boolean, now:number) {
     const rec = this.rapidSamples.get(provider + (vision ? '/vision' : '/text'));
@@ -588,6 +653,7 @@ export class ProviderCircuitBreaker {
     rec.consecutiveFailures = 0;
     rec.successCount += 1;
     rec.lastLatencyMs = Math.max(0, Math.round(latencyMs));
+    this.limitedUntil.delete(provider);
   }
 
   recordFailure(
@@ -595,6 +661,7 @@ export class ProviderCircuitBreaker {
     status: number,
     errorText: string,
     nowMs = Date.now(),
+    retryAfterMs?: number | null,
   ): void {
     const rec = this.getOrCreate(provider);
     const consecutive = rec.lastStatus === 200 ? 1 : rec.consecutiveFailures + 1;
@@ -606,11 +673,63 @@ export class ProviderCircuitBreaker {
     if (status === 401 || status === 402 || status === 403) {
       rec.openedUntilMs = nowMs + 15 * 60 * 1000;
     } else if (status === 429) {
-      rec.openedUntilMs = nowMs + 45_000;
+      let cooldownMs: number;
+      if (DAILY_QUOTA_EXHAUSTION_RE.test(errorText)) {
+        cooldownMs = DAILY_EXHAUSTION_COOLDOWN_MS;
+      } else if (
+        typeof retryAfterMs === 'number' &&
+        Number.isFinite(retryAfterMs) &&
+        retryAfterMs >= 0
+      ) {
+        cooldownMs = Math.min(
+          MAX_PROVIDER_429_COOLDOWN_MS,
+          Math.max(MIN_PROVIDER_429_COOLDOWN_MS, Math.round(retryAfterMs)),
+        );
+      } else {
+        cooldownMs = DEFAULT_PROVIDER_429_COOLDOWN_MS;
+      }
+      const until = nowMs + cooldownMs;
+      rec.openedUntilMs = until;
+      this.limitedUntil.set(provider, Math.max(this.limitedUntil.get(provider) ?? 0, until));
     } else if ((status >= 500 || status === 0 || status === 404) && consecutive >= 2) {
       rec.openedUntilMs = nowMs + 90_000;
     } else if (status >= 400 && status < 500 && consecutive >= 4) {
       rec.openedUntilMs = nowMs + 60_000;
+    }
+  }
+
+  recordPoolCooldown(
+    provider: UpstreamProviderId,
+    status: number,
+    errorText: string,
+    cooldownUntilMs: number,
+    nowMs = Date.now(),
+  ): void {
+    const rec = this.getOrCreate(provider);
+    const consecutive = rec.lastStatus === 200 ? 1 : rec.consecutiveFailures + 1;
+    rec.consecutiveFailures = consecutive;
+    rec.lastStatus = status;
+    rec.lastError = providerFailureMessage(status, errorText);
+    rec.failCount += 1;
+    const until = Math.max(nowMs + MIN_PROVIDER_429_COOLDOWN_MS, Math.round(cooldownUntilMs));
+    rec.openedUntilMs = until;
+    this.limitedUntil.set(provider, Math.max(this.limitedUntil.get(provider) ?? 0, until));
+  }
+
+  recordWafBlock(
+    provider: UpstreamProviderId,
+    _errorText = 'Upstream WAF/HTML block',
+    nowMs = Date.now(),
+  ): void {
+    const rec = this.getOrCreate(provider);
+    const consecutive = rec.lastStatus === 200 ? 1 : rec.consecutiveFailures + 1;
+    rec.consecutiveFailures = consecutive;
+    rec.lastStatus = 503;
+    rec.lastError =
+      'Upstream AI provider blocked the request (WAF/HTML response). Retry shortly or try another model.';
+    rec.failCount += 1;
+    if (consecutive >= 2) {
+      rec.openedUntilMs = Math.max(rec.openedUntilMs, nowMs + 60_000);
     }
   }
 
@@ -623,6 +742,9 @@ export class ProviderCircuitBreaker {
         rec.lastStatus = null;
         rec.consecutiveFailures = 0;
       }
+      this.limitedUntil.delete(provider);
+      this.rapidSamples.delete(`${provider}/vision`);
+      this.rapidSamples.delete(`${provider}/text`);
       if (provider === 'nvidia_nim') nimKeyPool.reset();
       if (provider === 'gemini_free') geminiKeyPool.reset();
       if (provider === 'groq_free') groqKeyPool.reset();
@@ -635,6 +757,8 @@ export class ProviderCircuitBreaker {
       rec.lastStatus = null;
       rec.consecutiveFailures = 0;
     }
+    this.limitedUntil.clear();
+    this.rapidSamples.clear();
     nimKeyPool.reset();
     geminiKeyPool.reset();
     groqKeyPool.reset();
@@ -1003,13 +1127,56 @@ export interface MultiProviderDispatchResult {
   providerTier: PublicProviderTier | 'none';
   upstreamModel: string | null;
   failoverCount: number;
+  attempts?: number;
   latencyMs: number;
   routeMs?: number;
   effortRequested?: StudioReasoningEffort;
   effortApplied?: string | null;
   effortStatus?: 'applied' | 'mapped' | 'unsupported';
   wafBlocked?: boolean;
+  timedOut?: boolean;
+  canceled?: boolean;
+  errorCode?: CloudChatErrorCode;
+  providerStatus?: number | null;
+  retryable?: boolean;
+  retryAfterMs?: number | null;
+  cooldownUntilMs?: number | null;
+  providerCooldowns?: Record<string, number>;
   noProvidersConfigured: boolean;
+}
+
+function isModelCapable(
+  provider: UpstreamProviderId,
+  modelId: string,
+  hasImages: boolean,
+  hasTools: boolean,
+): boolean {
+  if (hasTools && provider === 'zai_free') {
+    return false;
+  }
+  if (!hasImages) {
+    return true;
+  }
+  if (provider === 'nvidia_nim') return NIM_VISION_CAPABLE_MODELS.has(modelId);
+  if (provider === 'gemini_free') {
+    return (
+      (GEMINI_FREE_VISION_MODELS as readonly string[]).includes(modelId) ||
+      (VERTEX_EXPRESS_FALLBACK_MODELS as readonly string[]).includes(modelId)
+    );
+  }
+  if (provider === 'cloudflare_ai') {
+    return (CLOUDFLARE_AI_VISION_MODELS as readonly string[]).includes(modelId);
+  }
+  if (provider === 'groq_free') {
+    return (GROQ_FREE_VISION_MODELS as readonly string[]).includes(modelId);
+  }
+  if (provider === 'zai_free') {
+    return (ZAI_FREE_VISION_MODELS as readonly string[]).includes(modelId);
+  }
+  if (provider === 'opencode') {
+    return (OPENCODE_VISION_MODELS as readonly string[]).includes(modelId);
+  }
+  return false;
 }
 
 const RETRIABLE_ERROR_BODY_RE =
@@ -1295,6 +1462,9 @@ export async function dispatchMultiProviderChat(params: {
       : baseOrder.filter((p) => !disabledSet.has(p));
 
   const { deepdive, ...providerBody } = params.body;
+  const hasTools = Array.isArray(providerBody.tools) && providerBody.tools.length > 0;
+  const hasZaiRestrictedFeature =
+    hasTools || Boolean(providerBody.tool_choice) || Boolean(providerBody.response_format);
   const configured = [...new Set(order)].filter(
     (p) =>
       (!deepdive ||
@@ -1302,8 +1472,7 @@ export async function dispatchMultiProviderChat(params: {
         p === 'gemini_free' ||
         p === 'cloudflare_ai' ||
         p === 'groq_free' ||
-        (p === 'zai_free' && env.DEEPDIVE_ZAI_VERIFIED === '1' &&
-          !providerBody.tools && !providerBody.tool_choice && !providerBody.response_format)) &&
+        (p === 'zai_free' && env.DEEPDIVE_ZAI_VERIFIED === '1')) &&
       Boolean(getProviderApiKey(p, env)),
   );
 
@@ -1315,7 +1484,14 @@ export async function dispatchMultiProviderChat(params: {
       providerTier: 'none',
       upstreamModel: null,
       failoverCount: 0,
+      attempts: 0,
       latencyMs: 0,
+      errorCode: 'no_providers_configured',
+      providerStatus: null,
+      retryable: false,
+      retryAfterMs: null,
+      cooldownUntilMs: null,
+      providerCooldowns: {},
       noProvidersConfigured: true,
     };
   }
@@ -1324,13 +1500,57 @@ export async function dispatchMultiProviderChat(params: {
     ? configured
     : configured.filter((p) => !params.breaker.isOpen(p, nowMs));
   if (deepdive) {
-    candidateProviders = candidateProviders.filter(p=>!params.breaker.rapidLimited(p,nowMs) && !params.breaker.isOpen(p,nowMs));
+    candidateProviders = candidateProviders.filter(
+      (p) => !params.breaker.rapidLimited(p, nowMs) && !params.breaker.isOpen(p, nowMs),
+    );
     if (!candidateProviders.length) {
-      const blocked = configured.map(p => params.breaker.blockedStatus(p,nowMs));
-      const status = blocked.includes(429) ? 429 : blocked[0] ?? 503;
-      return { upstreamResp: Response.json({ error: providerFailureMessage(status) },{ status }),
-        lastNetworkErr:null,provider:null,providerTier:'none',upstreamModel:null,
-        failoverCount:0,latencyMs:0,noProvidersConfigured:false };
+      const blocked = configured.map((p) => params.breaker.blockedStatus(p, nowMs));
+      const has429 = blocked.includes(429);
+      const status = has429 ? 429 : 503;
+      const errorCode: CloudChatErrorCode = has429
+        ? 'all_providers_cooldown'
+        : 'provider_circuit_open';
+      const providerCooldowns = params.breaker.getProviderCooldowns(configured, nowMs);
+      const cooldownValues = Object.values(providerCooldowns).filter((v) => v > 0);
+      const soonestReadyMs =
+        cooldownValues.length > 0
+          ? Math.min(...cooldownValues)
+          : DEFAULT_PROVIDER_429_COOLDOWN_MS;
+      const cooldownUntilMs = nowMs + soonestReadyMs;
+      const retryAfterSec = Math.max(1, Math.ceil(soonestReadyMs / 1000));
+      const message = has429
+        ? `All AI providers are cooling down after rate limits. Retry in ${retryAfterSec}s.`
+        : `All AI provider circuits are temporarily open. Retry in ${retryAfterSec}s.`;
+      return {
+        upstreamResp: Response.json(
+          {
+            error: message,
+            code: errorCode,
+            retryable: true,
+            retry_after_ms: soonestReadyMs,
+            cooldown_until_ms: cooldownUntilMs,
+            provider_cooldowns: providerCooldowns,
+          },
+          {
+            status,
+            headers: { 'Retry-After': String(retryAfterSec) },
+          },
+        ),
+        lastNetworkErr: null,
+        provider: null,
+        providerTier: 'none',
+        upstreamModel: null,
+        failoverCount: 0,
+        attempts: 0,
+        latencyMs: 0,
+        errorCode,
+        providerStatus: status,
+        retryable: true,
+        retryAfterMs: soonestReadyMs,
+        cooldownUntilMs,
+        providerCooldowns,
+        noProvidersConfigured: false,
+      };
     }
   }
   if (candidateProviders.length === 0) {
@@ -1370,6 +1590,13 @@ export async function dispatchMultiProviderChat(params: {
   let lastNetworkErr: any = null;
   let attempts = 0;
   let transientRetryIdx = 0;
+  let lastTimedOut = false;
+  let lastCanceled = false;
+  let lastErrorCode: CloudChatErrorCode | undefined;
+  let lastRetryable: boolean | undefined;
+  let lastRetryAfterMs: number | null = null;
+  let hadAnyCapableModel = false;
+  const effectiveNow = () => params.nowMs ?? Date.now();
   const deep = ['high', 'xhigh', 'max', 'adaptive'].includes(params.effectiveEffort) && canonicalKey !== 'skydive-auto';
   const rapid = Boolean(deepdive) || canonicalKey === 'skydive-auto';
   if (rapid && !isPinned && !overrideModel) {
@@ -1389,7 +1616,9 @@ export async function dispatchMultiProviderChat(params: {
   }
   const dispatchStartMs = Date.now();
   const deadline = dispatchStartMs + (rapid ? 18_000 : deep ? 40_000 : 25_000);
-  let lastWafBlocked = false;
+  let lastAttemptWafBlocked = false;
+  let failedAttemptCount = 0;
+  let allFailedWaf = true;
 
   for (let pIdx = 0; pIdx < candidateProviders.length; pIdx++) {
     const provider = candidateProviders[pIdx];
@@ -1423,55 +1652,83 @@ export async function dispatchMultiProviderChat(params: {
       overrideModel && (!otherCatalog.has(overrideModel) || ownCatalog.has(overrideModel))
         ? overrideModel
         : '';
-    const usableOverride =
-      params.hasImages &&
-      rawUsableOverride &&
-      ((provider === 'nvidia_nim' && !NIM_VISION_CAPABLE_MODELS.has(rawUsableOverride)) ||
-        (provider === 'gemini_free' &&
-          !(GEMINI_FREE_VISION_MODELS as readonly string[]).includes(rawUsableOverride)) ||
-        (provider === 'cloudflare_ai' &&
-          !(CLOUDFLARE_AI_VISION_MODELS as readonly string[]).includes(rawUsableOverride)) ||
-        (provider === 'groq_free' &&
-          !(GROQ_FREE_VISION_MODELS as readonly string[]).includes(rawUsableOverride)) ||
-        (provider === 'zai_free' &&
-          !(ZAI_FREE_VISION_MODELS as readonly string[]).includes(rawUsableOverride)) ||
-        (provider === 'opencode' &&
-          !(OPENCODE_VISION_MODELS as readonly string[]).includes(rawUsableOverride)))
-        ? ''
-        : rawUsableOverride;
-    let models = usableOverride
-      ? isPinned
-        ? [usableOverride]
-        : [usableOverride, ...defaultModels.filter((m) => m !== usableOverride)]
-      : defaultModels;
+    const overrideIsCapable =
+      !rawUsableOverride || isModelCapable(provider, rawUsableOverride, params.hasImages, hasTools);
+    if (deepdive && provider === 'zai_free' && hasZaiRestrictedFeature) {
+      continue;
+    }
+    const usableOverride = overrideIsCapable ? rawUsableOverride : '';
+    let models =
+      isPinned && rawUsableOverride && !overrideIsCapable
+        ? []
+        : usableOverride
+          ? isPinned
+            ? [usableOverride]
+            : [usableOverride, ...defaultModels.filter((m) => m !== usableOverride)]
+          : defaultModels;
+    models = models.filter((m) => isModelCapable(provider, m, params.hasImages, hasTools));
+    if (models.length === 0) {
+      continue;
+    }
+    hadAnyCapableModel = true;
 
     const authFailedKeys = new Set<string>();
     let providerErroredStatus = 0;
     let providerErrSummary = '';
+    let providerRetryAfterMs: number | null = null;
+    let providerHitTimeout = false;
+    let providerHitWaf = false;
 
     // One attempt per configured free account per DeepDive turn.
     if (rapid && provider === 'gemini_free' && !usableOverride) {
-      models = [...DEEPDIVE_FLASH];
+      models = [...DEEPDIVE_FLASH].filter((m) => isModelCapable(provider, m, params.hasImages, hasTools));
     }
     if (deepdive && provider === 'cloudflare_ai') {
       models = models.slice(0, 2);
     } else if (deepdive || (rapid && provider === 'gemini_free')) {
       models = models.slice(0, 1);
     }
+    if (models.length === 0) {
+      continue;
+    }
+    if (params.signal?.aborted) {
+      lastCanceled = true;
+      break;
+    }
+    if (deadline - Date.now() <= 0) break;
+    const preAllowedKeys = candidateKeys.filter((k) => !authFailedKeys.has(k));
+    const preUsableKeys = deepdive ? preAllowedKeys.slice(0, 2) : preAllowedKeys;
+    if (preUsableKeys.length === 0) continue;
+    // Consume one rateLimiter token per provider attempt slot (never double-charge model fallbacks).
+    if (!rateLimiter.tryConsume(provider, effectiveNow(), 1, keyMultiplier)) {
+      rateLimitSpillCount++;
+      if (!lastResp) {
+        lastErrorCode = 'local_rate_limited';
+        lastRetryable = true;
+        lastRetryAfterMs = 1_000;
+        lastResp = Response.json(
+          {
+            error: providerFailureMessage(429),
+            code: 'local_rate_limited',
+            retryable: true,
+          },
+          { status: 429, headers: { 'Retry-After': '1' } },
+        );
+      }
+      continue;
+    }
     for (let mIdx = 0; mIdx < models.length; mIdx++) {
       const modelId = models[mIdx];
       const hasMoreModels = mIdx + 1 < models.length;
-      if (params.signal?.aborted) break;
+      if (params.signal?.aborted) {
+        lastCanceled = true;
+        break;
+      }
       const remainingAtModel = deadline - Date.now();
       if (remainingAtModel <= 0) break;
       const allowedKeys = candidateKeys.filter(k => !authFailedKeys.has(k));
       const usableKeys = deepdive ? allowedKeys.slice(0, 2) : allowedKeys;
       if (usableKeys.length === 0) break;
-      if (!rateLimiter.tryConsume(provider, params.nowMs ?? Date.now(), 1, keyMultiplier)) {
-        rateLimitSpillCount++;
-        if (!lastResp) lastResp = Response.json({ error: providerFailureMessage(429) }, { status: 429 });
-        break;
-      }
 
       const payload =
         provider === 'nvidia_nim'
@@ -1510,6 +1767,7 @@ export async function dispatchMultiProviderChat(params: {
         }, attemptTimeoutMs);
         if (typeof (attemptTimer as any)?.unref === 'function') (attemptTimer as any).unref();
         let keepAbortWired = false;
+        let activeModel = modelId;
 
         try {
           const isVertexKey = provider === 'gemini_free' && isVertexExpressKey(apiKey);
@@ -1517,7 +1775,6 @@ export async function dispatchMultiProviderChat(params: {
           const useNativeGemini =
             provider === 'gemini_free' && (isVertexKey || (rapid && !env.GEMINI_OPENAI_BASE_URL));
           const endpoint = isVertexKey ? 'vertex/chat' : 'studio/chat';
-          let activeModel = modelId;
           if (rapid && provider === 'gemini_free' && !usableOverride) {
             const available = DEEPDIVE_FLASH.find(m => !missingFlash(params.fetchFn, endpoint, m));
             if (!available) {
@@ -1572,6 +1829,8 @@ export async function dispatchMultiProviderChat(params: {
                   headers: {
                     'x-goog-api-key': apiKey,
                     'Content-Type': 'application/json',
+                    'User-Agent': 'GeminiMinisCloud/1.7.3',
+                    Accept: 'application/json, text/event-stream',
                   },
                   body: bodyText,
                   signal: attemptController.signal,
@@ -1604,6 +1863,8 @@ export async function dispatchMultiProviderChat(params: {
                 headers: {
                   Authorization: `Bearer ${apiKey}`,
                   'Content-Type': 'application/json',
+                  'User-Agent': 'GeminiMinisCloud/1.7.3',
+                  Accept: 'application/json, text/event-stream',
                   ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
                 },
                 body: JSON.stringify(bodyObj),
@@ -1676,8 +1937,21 @@ export async function dispatchMultiProviderChat(params: {
             keepAbortWired = checked.response.headers.get('content-type')?.startsWith('text/event-stream') === true;
             pool?.recordSuccess(apiKey);
             params.breaker.recordSuccess(provider, latencyMs);
-            if (deepdive) params.breaker.observeRapid(provider,!!params.hasImages,resp.headers,
-              params.nowMs ?? Date.now(), latencyMs);
+            if (deepdive) {
+              const attemptTs = effectiveNow();
+              const hasOtherHealthyKeys =
+                pool !== null &&
+                allKeys.length > 1 &&
+                pool.getCandidateKeys(allKeys, attemptTs, { strict: true }).some((k) => k !== apiKey);
+              params.breaker.observeRapid(
+                provider,
+                !!params.hasImages,
+                resp.headers,
+                attemptTs,
+                latencyMs,
+                !hasOtherHealthyKeys,
+              );
+            }
             return {
               upstreamResp: checked.response,
               lastNetworkErr: null,
@@ -1685,12 +1959,15 @@ export async function dispatchMultiProviderChat(params: {
               providerTier: PROVIDER_PUBLIC_TIER[provider],
               upstreamModel: activeModel,
               failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
+              attempts,
               latencyMs,
               routeMs: Math.max(0, Date.now() - dispatchStartMs - latencyMs),
               effortRequested: effortPlan.requested,
               effortApplied: effortPlan.applied,
               effortStatus: effortPlan.status,
               wafBlocked: false,
+              timedOut: false,
+              canceled: false,
               noProvidersConfigured: false,
             };
           }
@@ -1701,8 +1978,10 @@ export async function dispatchMultiProviderChat(params: {
           const errPreview = await resp.text().catch(() => '');
           const errContentType = resp.headers.get('content-type') || '';
           const wafBlockedHere = isUpstreamWafOrHtmlBlock(resp.status, errContentType, errPreview);
-          if (wafBlockedHere) {
-            lastWafBlocked = true;
+          failedAttemptCount += 1;
+          lastAttemptWafBlocked = wafBlockedHere;
+          if (!wafBlockedHere) {
+            allFailedWaf = false;
           }
           const bufferedResp = new Response(errPreview, {
             status: resp.status,
@@ -1713,24 +1992,54 @@ export async function dispatchMultiProviderChat(params: {
           lastNetworkErr = null;
           lastProvider = provider;
           lastModel = activeModel;
+          lastTimedOut = resp.status === 504;
+          lastCanceled = false;
           providerErroredStatus = resp.status;
           providerErrSummary = errPreview || `HTTP ${resp.status}`;
+          lastErrorCode = wafBlockedHere
+            ? 'upstream_waf_blocked'
+            : resp.status === 429
+              ? 'provider_rate_limited'
+              : resp.status === 504
+                ? 'upstream_timeout'
+                : [401, 402, 403].includes(resp.status)
+                  ? 'provider_auth_failed'
+                  : resp.status === 500 || resp.status === 503 || resp.status >= 505
+                    ? 'upstream_5xx'
+                    : 'provider_unavailable';
+          lastRetryable =
+            wafBlockedHere ||
+            resp.status === 429 ||
+            resp.status === 504 ||
+            resp.status === 502 ||
+            resp.status === 503 ||
+            resp.status === 500 ||
+            resp.status >= 505 ||
+            resp.status === 408;
+          const attemptTs = effectiveNow();
 
+          if (wafBlockedHere) {
+            // Transient upstream firewall/HTML block: never poison healthy API keys or trip 15m auth breaker.
+            providerHitWaf = true;
+            providerErroredStatus = 0;
+            providerErrSummary = 'Upstream WAF/HTML block';
+            breakModelLoop = true;
+            break;
+          }
           if ([401, 402, 403].includes(resp.status)) {
-            pool?.recordFailure(apiKey, resp.status, null, Date.now());
+            pool?.recordFailure(apiKey, resp.status, null, attemptTs);
             authFailedKeys.add(apiKey);
             if (hasMoreKeys && !deepdive) continue;
             breakModelLoop = true;
             break;
           }
           if (resp.status === 429) {
-            if (deepdive) params.breaker.observeRapid(provider,!!params.hasImages,resp.headers,params.nowMs ?? Date.now());
-            pool?.recordFailure(
-              apiKey,
-              429,
-              parseRetryAfterHeaderMs(resp.headers.get('retry-after')),
-              Date.now(),
-            );
+            const parsedDelayMs = parseRateLimitDelayMs(resp.headers, attemptTs, MAX_PROVIDER_429_COOLDOWN_MS);
+            const isDailyExhausted = DAILY_QUOTA_EXHAUSTION_RE.test(errPreview);
+            const keyCooldownMs = isDailyExhausted ? DAILY_EXHAUSTION_COOLDOWN_MS : parsedDelayMs;
+            providerRetryAfterMs = isDailyExhausted ? DAILY_EXHAUSTION_COOLDOWN_MS : parsedDelayMs;
+            lastRetryAfterMs = providerRetryAfterMs;
+            pool?.recordFailure(apiKey, 429, keyCooldownMs, attemptTs);
             if (hasMoreKeys) continue;
             if (deepdive) {
               breakModelLoop = true;
@@ -1749,12 +2058,10 @@ export async function dispatchMultiProviderChat(params: {
             break;
           }
           if (resp.status === 503) {
-            pool?.recordFailure(
-              apiKey,
-              503,
-              parseRetryAfterHeaderMs(resp.headers.get('retry-after')),
-              Date.now(),
-            );
+            const parsed503DelayMs = parseRetryAfterHeaderMs(resp.headers.get('retry-after'), MAX_PROVIDER_429_COOLDOWN_MS, attemptTs);
+            providerRetryAfterMs = parsed503DelayMs;
+            lastRetryAfterMs = parsed503DelayMs;
+            pool?.recordFailure(apiKey, 503, parsed503DelayMs, attemptTs);
             if (hasMoreKeys) continue;
             if (!rapid && (hasMoreProviders || hasMoreModels) && !params.signal?.aborted) {
               const delayMs = computeBackoffDelayMs(
@@ -1768,14 +2075,8 @@ export async function dispatchMultiProviderChat(params: {
             break;
           }
           if (resp.status >= 500) {
-            pool?.recordFailure(apiKey, resp.status, null, Date.now());
+            pool?.recordFailure(apiKey, resp.status, null, attemptTs);
             if (hasMoreKeys) continue;
-            break;
-          }
-          if (wafBlockedHere) {
-            providerErroredStatus = resp.status;
-            providerErrSummary = 'Upstream WAF/HTML block';
-            breakModelLoop = true;
             break;
           }
           if ([400, 422].includes(resp.status) && RETRIABLE_ERROR_BODY_RE.test(errPreview)) {
@@ -1790,34 +2091,67 @@ export async function dispatchMultiProviderChat(params: {
             lastNetworkErr: null,
             provider,
             providerTier: PROVIDER_PUBLIC_TIER[provider],
-            upstreamModel: modelId,
+            upstreamModel: activeModel,
             failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
+            attempts,
             latencyMs,
             routeMs: Math.max(0, Date.now() - dispatchStartMs - latencyMs),
             effortRequested: effortPlan.requested,
             effortApplied: effortPlan.applied,
             effortStatus: effortPlan.status,
-            wafBlocked: lastWafBlocked,
+            wafBlocked: lastAttemptWafBlocked || (failedAttemptCount > 0 && allFailedWaf),
+            timedOut: false,
+            canceled: false,
+            errorCode: lastErrorCode,
+            providerStatus: resp.status,
+            retryable: lastRetryable,
+            retryAfterMs: lastRetryAfterMs,
+            cooldownUntilMs: null,
+            providerCooldowns: params.breaker.getProviderCooldowns(configured, attemptTs),
             noProvidersConfigured: false,
           };
         } catch (err) {
+          const attemptTs = effectiveNow();
           if (params.signal?.aborted) {
             lastNetworkErr = err;
+            lastCanceled = true;
+            lastErrorCode = 'client_canceled';
+            lastRetryable = false;
+            breakModelLoop = true;
+            break;
+          }
+          failedAttemptCount += 1;
+          lastAttemptWafBlocked = false;
+          allFailedWaf = false;
+          lastProvider = provider;
+          lastModel = activeModel;
+          lastNetworkErr = attemptController.signal.reason ?? err;
+          if (attemptController.signal.aborted) {
+            pool?.recordFailure(apiKey, 0, null, attemptTs);
+            providerErroredStatus = 504;
+            providerErrSummary = 'First output timed out';
+            providerHitTimeout = true;
+            lastTimedOut = true;
+            lastErrorCode = 'upstream_timeout';
+            lastRetryable = true;
+            lastRetryAfterMs = null;
+            lastResp = Response.json(
+              {
+                error: providerFailureMessage(504, 'timeout'),
+                code: 'upstream_timeout',
+                retryable: true,
+              },
+              { status: 504 },
+            );
             breakModelLoop = true;
             break;
           }
           lastResp = null;
-          lastProvider = provider;
-          lastModel = modelId;
-          lastNetworkErr = attemptController.signal.reason ?? err;
-          if (attemptController.signal.aborted) {
-            pool?.recordFailure(apiKey, 0, null, Date.now());
-            providerErroredStatus = 504;
-            providerErrSummary = 'First output timed out';
-            breakModelLoop = true;
-            break;
-          }
-          pool?.recordFailure(apiKey, 0, null, Date.now());
+          lastTimedOut = false;
+          lastErrorCode = 'upstream_network_error';
+          lastRetryable = true;
+          lastRetryAfterMs = null;
+          pool?.recordFailure(apiKey, 0, null, attemptTs);
           providerErroredStatus = 0;
           providerErrSummary = String((err as any)?.message || err);
           breakModelLoop = true;
@@ -1833,15 +2167,100 @@ export async function dispatchMultiProviderChat(params: {
       if (breakModelLoop) break;
     }
 
-    if (
-      !params.signal?.aborted &&
-      ([401, 402, 403, 404, 429].includes(providerErroredStatus) ||
+    const afterProviderTs = effectiveNow();
+    if (!params.signal?.aborted) {
+      if (providerHitWaf) {
+        params.breaker.recordWafBlock(provider, providerErrSummary, afterProviderTs);
+      } else if (providerErroredStatus === 429) {
+        if (pool && allKeys.length > 0) {
+          const soonestUntil = pool.getSoonestCooldownUntilMs(allKeys, afterProviderTs);
+          if (soonestUntil !== null) {
+            params.breaker.recordPoolCooldown(
+              provider,
+              429,
+              providerErrSummary,
+              soonestUntil,
+              afterProviderTs,
+            );
+          }
+        } else {
+          params.breaker.recordFailure(
+            provider,
+            429,
+            providerErrSummary,
+            afterProviderTs,
+            providerRetryAfterMs,
+          );
+        }
+      } else if (
+        providerHitTimeout ||
+        [401, 402, 403, 404].includes(providerErroredStatus) ||
         providerErroredStatus >= 500 ||
-        (providerErroredStatus === 0 && providerErrSummary))
-    ) {
-      params.breaker.recordFailure(provider, providerErroredStatus, providerErrSummary);
+        (providerErroredStatus === 0 && providerErrSummary)
+      ) {
+        params.breaker.recordFailure(
+          provider,
+          providerErroredStatus,
+          providerErrSummary,
+          afterProviderTs,
+          providerRetryAfterMs,
+        );
+      }
     }
   }
+
+  const finalTs = effectiveNow();
+  const providerCooldowns = params.breaker.getProviderCooldowns(configured, finalTs);
+
+  if (attempts === 0 && !hadAnyCapableModel && !lastCanceled && !params.signal?.aborted && rateLimitSpillCount === 0) {
+    const missingCaps: string[] = [];
+    if (params.hasImages) missingCaps.push('vision');
+    if (hasTools) missingCaps.push('tools');
+    if (hasZaiRestrictedFeature && !hasTools) missingCaps.push('structured_output');
+    const capMsg = `No available AI model supports the requested capabilities (${missingCaps.join(', ') || 'requested features'}).`;
+    return {
+      upstreamResp: Response.json(
+        { error: capMsg, code: 'unsupported_capability', retryable: false },
+        { status: 422 },
+      ),
+      lastNetworkErr: null,
+      provider: lastProvider,
+      providerTier: lastProvider ? PROVIDER_PUBLIC_TIER[lastProvider] : 'none',
+      upstreamModel: lastModel,
+      failoverCount: 0,
+      attempts: 0,
+      latencyMs: 0,
+      routeMs: Math.max(0, Date.now() - dispatchStartMs),
+      wafBlocked: false,
+      timedOut: false,
+      canceled: false,
+      errorCode: 'unsupported_capability',
+      providerStatus: 422,
+      retryable: false,
+      retryAfterMs: null,
+      cooldownUntilMs: null,
+      providerCooldowns,
+      noProvidersConfigured: false,
+    };
+  }
+
+  const providerCooldownUntil = lastProvider
+    ? params.breaker.getCooldownUntilMs(lastProvider, finalTs)
+    : 0;
+  const resolvedRetryAfterMs =
+    lastErrorCode === 'provider_rate_limited' || lastErrorCode === 'local_rate_limited'
+      ? providerCooldownUntil > finalTs
+        ? providerCooldownUntil - finalTs
+        : lastRetryAfterMs
+      : lastRetryAfterMs;
+  const resolvedCooldownUntilMs =
+    providerCooldownUntil > finalTs
+      ? providerCooldownUntil
+      : resolvedRetryAfterMs !== null &&
+          resolvedRetryAfterMs > 0 &&
+          (lastErrorCode === 'provider_rate_limited' || lastErrorCode === 'local_rate_limited')
+        ? finalTs + resolvedRetryAfterMs
+        : null;
 
   return {
     upstreamResp: lastResp,
@@ -1850,9 +2269,18 @@ export async function dispatchMultiProviderChat(params: {
     providerTier: lastProvider ? PROVIDER_PUBLIC_TIER[lastProvider] : 'none',
     upstreamModel: lastModel,
     failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
+    attempts,
     latencyMs: 0,
     routeMs: Math.max(0, Date.now() - dispatchStartMs),
-    wafBlocked: lastWafBlocked,
+    wafBlocked: lastAttemptWafBlocked || (failedAttemptCount > 0 && allFailedWaf),
+    timedOut: lastTimedOut,
+    canceled: lastCanceled || Boolean(params.signal?.aborted),
+    errorCode: lastCanceled || params.signal?.aborted ? 'client_canceled' : lastErrorCode,
+    providerStatus: lastResp?.status ?? (lastTimedOut ? 504 : null),
+    retryable: lastCanceled || params.signal?.aborted ? false : lastRetryable,
+    retryAfterMs: resolvedRetryAfterMs,
+    cooldownUntilMs: resolvedCooldownUntilMs,
+    providerCooldowns,
     noProvidersConfigured: false,
   };
 }

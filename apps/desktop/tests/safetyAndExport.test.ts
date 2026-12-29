@@ -467,7 +467,9 @@ describe('R3 GeminiBot3D 8-mood SSR & PetCompanion state reactivity', () => {
         expect(html).toContain('data-testid="gemini-bot-3d"');
         expect(html).toContain('shape-rendering="geometricPrecision"');
         expect(html).toContain(`data-mood="${mood}"`);
-        expect(html).toContain('r="47"');
+        expect(html).not.toContain('r="47"');
+        expect(html).not.toContain('r="44"');
+        expect(html).not.toContain('stroke-dasharray');
         expect(html).not.toContain('r="51"');
         expect(html.toLowerCase()).not.toContain('<select');
 

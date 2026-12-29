@@ -97,9 +97,31 @@ pub(super) struct Timing {
     pub context_ms: Option<u128>,
     pub payload_bytes: usize,
     pub llm_ttft_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_step_ttft_ms: Option<u128>,
     pub llm_total_ms: Option<u128>,
     pub llm_provider: Option<String>,
     pub llm_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failing_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failing_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_until_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
     pub route_ms: Option<u64>,
     pub failover_count: Option<u32>,
     pub upstream_latency_ms: Option<u64>,

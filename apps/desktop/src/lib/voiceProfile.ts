@@ -112,6 +112,28 @@ const BIT_REVERSE = new Uint16Array(FFT_SIZE);
   }
 }
 
+const COS_TABLE_256 = new Float32Array(HALF_FFT / 2);
+const SIN_TABLE_256 = new Float32Array(HALF_FFT / 2);
+for (let i = 0; i < HALF_FFT / 2; i += 1) {
+  const angle = (-2 * Math.PI * i) / HALF_FFT;
+  COS_TABLE_256[i] = Math.cos(angle);
+  SIN_TABLE_256[i] = Math.sin(angle);
+}
+
+const BIT_REVERSE_256 = new Uint8Array(HALF_FFT);
+{
+  const bits = Math.round(Math.log2(HALF_FFT));
+  for (let i = 0; i < HALF_FFT; i += 1) {
+    let x = i;
+    let r = 0;
+    for (let b = 0; b < bits; b += 1) {
+      r = (r << 1) | (x & 1);
+      x >>= 1;
+    }
+    BIT_REVERSE_256[i] = r;
+  }
+}
+
 const COS_TABLE = new Float32Array(HALF_FFT);
 const SIN_TABLE = new Float32Array(HALF_FFT);
 for (let i = 0; i < HALF_FFT; i += 1) {
@@ -182,9 +204,47 @@ for (let c = 1; c <= NUM_CEPSTRAL; c += 1) {
 // Reusable scratch buffers keep extraction allocation-minimal (<3ms per utterance).
 const FFT_RE = new Float32Array(FFT_SIZE);
 const FFT_IM = new Float32Array(FFT_SIZE);
+const RFFT_RE = new Float32Array(HALF_FFT);
+const RFFT_IM = new Float32Array(HALF_FFT);
 const POWER_SPEC = new Float32Array(HALF_FFT + 1);
 const MEL_LOG_ENERGIES = new Float32Array(NUM_MEL_BANDS);
 const FRAME_WORK = new Float32Array(FRAME_LEN);
+
+function fft256InPlace(re: Float32Array, im: Float32Array): void {
+  for (let i = 0; i < HALF_FFT; i += 1) {
+    const j = BIT_REVERSE_256[i];
+    if (j > i) {
+      const tr = re[i];
+      re[i] = re[j];
+      re[j] = tr;
+      const ti = im[i];
+      im[i] = im[j];
+      im[j] = ti;
+    }
+  }
+  for (let size = 2; size <= HALF_FFT; size <<= 1) {
+    const half = size >> 1;
+    const step = HALF_FFT / size;
+    for (let start = 0; start < HALF_FFT; start += size) {
+      let twIdx = 0;
+      for (let k = 0; k < half; k += 1) {
+        const wr = COS_TABLE_256[twIdx];
+        const wi = SIN_TABLE_256[twIdx];
+        twIdx += step;
+        const evenIdx = start + k;
+        const oddIdx = evenIdx + half;
+        const oddR = re[oddIdx];
+        const oddI = im[oddIdx];
+        const tr = wr * oddR - wi * oddI;
+        const ti = wr * oddI + wi * oddR;
+        re[oddIdx] = re[evenIdx] - tr;
+        im[oddIdx] = im[evenIdx] - ti;
+        re[evenIdx] += tr;
+        im[evenIdx] += ti;
+      }
+    }
+  }
+}
 
 function fftInPlace(re: Float32Array, im: Float32Array): void {
   for (let i = 0; i < FFT_SIZE; i += 1) {
@@ -333,32 +393,65 @@ export function extractEnvelope10ms(samples16k: Float32Array): number[][] {
     mean /= avail;
 
     let sumSq = 0;
-    FFT_RE.fill(0);
-    FFT_IM.fill(0);
-    for (let n = 0; n < avail; n += 1) {
-      const centered = samples16k[offset + n] - mean;
-      sumSq += centered * centered;
-      FFT_RE[n] = centered * HAMMING_WINDOW[n];
+    const pairs = avail >> 1;
+    for (let m = 0; m < pairs; m += 1) {
+      const n = m << 1;
+      const c0 = samples16k[offset + n] - mean;
+      const c1 = samples16k[offset + n + 1] - mean;
+      sumSq += c0 * c0 + c1 * c1;
+      RFFT_RE[m] = c0 * HAMMING_WINDOW[n];
+      RFFT_IM[m] = c1 * HAMMING_WINDOW[n + 1];
+    }
+    let filledPairs = pairs;
+    if ((avail & 1) === 1) {
+      const n = avail - 1;
+      const c0 = samples16k[offset + n] - mean;
+      sumSq += c0 * c0;
+      RFFT_RE[pairs] = c0 * HAMMING_WINDOW[n];
+      RFFT_IM[pairs] = 0;
+      filledPairs = pairs + 1;
     }
     const totalRms = Math.sqrt(sumSq / avail);
     if (totalRms <= 1e-7) {
       out[f] = [0, 0, 0, 0, 0];
       continue;
     }
+    // Zero only the packed tail corresponding to [avail..FRAME_LEN..FFT_SIZE].
+    if (filledPairs < HALF_FFT) {
+      RFFT_RE.fill(0, filledPairs);
+      RFFT_IM.fill(0, filledPairs);
+    }
 
-    fftInPlace(FFT_RE, FFT_IM);
+    // 256-point packed real-to-complex FFT (even -> re, odd -> im), unpacking only LOW_BIN_START..ENV_B3_END.
+    fft256InPlace(RFFT_RE, RFFT_IM);
     let b0 = 0;
     let b1 = 0;
     let b2 = 0;
     let b3 = 0;
-    for (let k = LOW_BIN_START; k <= ENV_B3_END; k += 1) {
-      const re = FFT_RE[k];
-      const im = FFT_IM[k];
+    const unpackEnd = Math.min(ENV_B3_END, HALF_FFT - 1);
+    for (let k = LOW_BIN_START; k <= unpackEnd; k += 1) {
+      const mk = HALF_FFT - k;
+      const zr = RFFT_RE[k];
+      const zi = RFFT_IM[k];
+      const zmR = RFFT_RE[mk];
+      const zmI = RFFT_IM[mk];
+      const er = 0.5 * (zr + zmR);
+      const ei = 0.5 * (zi - zmI);
+      const or = 0.5 * (zi + zmI);
+      const oi = 0.5 * (zmR - zr);
+      const wr = COS_TABLE[k];
+      const wi = SIN_TABLE[k];
+      const re = er + wr * or - wi * oi;
+      const im = ei + wr * oi + wi * or;
       const p = (re * re + im * im) / FFT_SIZE;
       if (k <= ENV_B0_END) b0 += p;
       else if (k <= ENV_B1_END) b1 += p;
       else if (k <= ENV_B2_END) b2 += p;
       else b3 += p;
+    }
+    if (ENV_B3_END >= HALF_FFT) {
+      const nyq = RFFT_RE[0] - RFFT_IM[0];
+      b3 += (nyq * nyq) / FFT_SIZE;
     }
 
     out[f] = [

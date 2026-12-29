@@ -80,13 +80,16 @@ import {
   verifyWorkerRequestSignature,
 } from './workerBridge.js';
 import {
+  ALL_UPSTREAM_PROVIDERS,
   AdminRoutingStore,
+  DEFAULT_PROVIDER_429_COOLDOWN_MS,
   ProviderCircuitBreaker,
   dispatchMultiProviderChat,
   providerFailureMessage,
   getProviderBaseUrl,
   getProviderModelCatalog,
   sanitizeProviderErrorText,
+  type CloudChatErrorCode,
 } from './upstreamRouter.js';
 import {
   extractLastUserPrompt,
@@ -140,7 +143,7 @@ function readCloudServiceVersion(): string {
   } catch {
     // Fallback when deployed outside the monorepo root
   }
-  return '1.7.2';
+  return '1.7.3';
 }
 
 const CLOUD_SERVICE_VERSION = readCloudServiceVersion();
@@ -602,6 +605,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   app.post('/v1/ai/chat/completions', async (req, reply) => {
     const traceId = resolveCorrelationId(req);
     reply.header('X-Correlation-Id', traceId);
+    reply.header('X-Studio-Trace-Id', traceId);
     const reqStartedMs = Date.now();
     const { userId, email, deviceId, clientApp } = await requireVerifiedStudioClient(req);
     const body = z
@@ -615,17 +619,108 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       .passthrough()
       .parse(req.body);
 
+    const msUntilNextUtcMidnight = () => {
+      const now = new Date();
+      const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+      return Math.max(1_000, next - now.getTime());
+    };
+
+    const sendChatError = (opts: {
+      httpStatus: number;
+      error: string;
+      code: CloudChatErrorCode;
+      provider?: string | null;
+      model?: string | null;
+      providerTier?: string;
+      providerStatus?: number | null;
+      attempts?: number;
+      failovers?: number;
+      latencyMs?: number;
+      routeMs?: number;
+      retryable: boolean;
+      retryAfterMs?: number | null;
+      cooldownUntilMs?: number | null;
+      providerCooldowns?: Record<string, number>;
+      quota?: Record<string, unknown>;
+    }) => {
+      const nowMs = Date.now();
+      const providerCooldowns =
+        opts.providerCooldowns ?? circuitBreaker.getProviderCooldowns(ALL_UPSTREAM_PROVIDERS, nowMs);
+      let retryAfterMs =
+        typeof opts.retryAfterMs === 'number' && Number.isFinite(opts.retryAfterMs) && opts.retryAfterMs > 0
+          ? Math.round(opts.retryAfterMs)
+          : null;
+      if (
+        retryAfterMs === null &&
+        (opts.httpStatus === 429 || opts.httpStatus === 503) &&
+        Object.keys(providerCooldowns).length > 0
+      ) {
+        retryAfterMs = Math.min(...Object.values(providerCooldowns));
+      }
+      const cooldownUntilMs =
+        typeof opts.cooldownUntilMs === 'number' && Number.isFinite(opts.cooldownUntilMs)
+          ? Math.round(opts.cooldownUntilMs)
+          : retryAfterMs !== null &&
+              (opts.httpStatus === 429 ||
+                opts.httpStatus === 503 ||
+                opts.code === 'all_providers_cooldown' ||
+                opts.code === 'provider_circuit_open')
+            ? nowMs + retryAfterMs
+            : null;
+      const attempts = opts.attempts ?? 0;
+      const failovers = opts.failovers ?? 0;
+      const latencyMs = opts.latencyMs ?? 0;
+      const routeMs = opts.routeMs ?? Math.max(0, nowMs - reqStartedMs - latencyMs);
+      const headerProvider = opts.provider || 'none';
+      const headerModel =
+        opts.model && SAFE_HEADER_MODEL_RE.test(opts.model) ? opts.model : 'none';
+
+      reply.header('X-Studio-Trace-Id', traceId);
+      reply.header('X-Studio-Provider', headerProvider);
+      reply.header('X-Studio-Model', headerModel);
+      reply.header('X-Studio-Provider-Tier', opts.providerTier || 'none');
+      reply.header('X-Studio-Failover-Count', String(failovers));
+      reply.header('X-Studio-Upstream-Latency-Ms', String(latencyMs));
+      reply.header('X-Studio-Route-Ms', String(routeMs));
+      if (retryAfterMs !== null && (opts.httpStatus === 429 || opts.httpStatus === 503 || cooldownUntilMs !== null)) {
+        reply.header('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
+      }
+
+      const payload: Record<string, unknown> = {
+        error: opts.error,
+        code: opts.code,
+        trace_id: traceId,
+        provider: opts.provider ?? null,
+        model: opts.model ?? null,
+        provider_status: opts.providerStatus ?? null,
+        attempts,
+        failovers,
+        retryable: opts.retryable,
+        retry_after_ms: retryAfterMs,
+        cooldown_until_ms: cooldownUntilMs,
+        provider_cooldowns: providerCooldowns,
+      };
+      if (opts.quota) {
+        payload.quota = opts.quota;
+      }
+      return reply.code(opts.httpStatus).send(payload);
+    };
+
     const account = await getAccountQuotaStatus(db, userId);
     if (
       !account.is_unlimited &&
       account.daily_token_limit !== null &&
       account.tokens_used_today >= account.daily_token_limit
     ) {
-      reply.header('X-Studio-Failover-Count', '0');
-      return reply.code(429).send({
+      const waitMs = msUntilNextUtcMidnight();
+      return sendChatError({
+        httpStatus: 429,
         error: 'Daily token quota exceeded. Upgrade your plan or wait until tomorrow UTC.',
         code: 'quota_exceeded',
-        quota: account,
+        retryable: false,
+        retryAfterMs: waitMs,
+        cooldownUntilMs: Date.now() + waitMs,
+        quota: account as unknown as Record<string, unknown>,
       });
     }
     if (
@@ -634,11 +729,15 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       account.daily_deepdive_seconds_limit !== null &&
       account.deepdive_seconds_used_today >= account.daily_deepdive_seconds_limit
     ) {
-      reply.header('X-Studio-Failover-Count', '0');
-      return reply.code(429).send({
+      const waitMs = msUntilNextUtcMidnight();
+      return sendChatError({
+        httpStatus: 429,
         error: `Daily DeepDive limit reached (${Math.ceil(account.deepdive_seconds_used_today / 60)}/${account.daily_deepdive_minutes_limit} min used today on ${account.plan_name} plan). Upgrade your plan or wait until tomorrow UTC.`,
         code: 'deepdive_quota_exceeded',
-        quota: account,
+        retryable: false,
+        retryAfterMs: waitMs,
+        cooldownUntilMs: Date.now() + waitMs,
+        quota: account as unknown as Record<string, unknown>,
       });
     }
 
@@ -709,6 +808,16 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       routingMs: typeof dispatch.routeMs === 'number' ? dispatch.routeMs : null,
     };
 
+    const dispatchAttempts =
+      typeof dispatch.attempts === 'number'
+        ? dispatch.attempts
+        : dispatch.provider
+          ? dispatch.failoverCount + 1
+          : 0;
+    const providerCooldowns =
+      dispatch.providerCooldowns ??
+      circuitBreaker.getProviderCooldowns(ALL_UPSTREAM_PROVIDERS, Date.now());
+
     if (dispatch.noProvidersConfigured) {
       const totalMs = Date.now() - reqStartedMs;
       await recordCloudChatAudit(db, {
@@ -731,8 +840,22 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         },
         'chat completion failed: no providers configured',
       );
-      return reply.code(503).send({
+      return sendChatError({
+        httpStatus: 503,
         error: 'No Cloud AI upstream providers are configured on cloud proxy',
+        code: 'no_providers_configured',
+        provider: null,
+        model: null,
+        providerTier: dispatch.providerTier,
+        providerStatus: null,
+        attempts: 0,
+        failovers: dispatch.failoverCount,
+        latencyMs: dispatch.latencyMs,
+        routeMs: typeof dispatch.routeMs === 'number' ? dispatch.routeMs : totalMs,
+        retryable: false,
+        retryAfterMs: null,
+        cooldownUntilMs: null,
+        providerCooldowns,
       });
     }
 
@@ -740,12 +863,19 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     if (!upstreamResp) {
       const totalMs = Date.now() - reqStartedMs;
       const errText = String(lastNetworkErr?.message || '');
-      const status = clientClosed ? 'canceled' : 'failed';
-      const errorCode = clientClosed
+      const isCanceled = clientClosed || Boolean(dispatch.canceled);
+      const isTimeout =
+        !isCanceled &&
+        (Boolean(dispatch.timedOut) ||
+          lastNetworkErr?.name === 'AbortError' ||
+          /timeout|timed out/i.test(errText));
+      const status = isCanceled ? 'canceled' : 'failed';
+      const errorCode: CloudChatErrorCode = isCanceled
         ? 'client_canceled'
-        : lastNetworkErr?.name === 'AbortError' || /timeout|timed out/i.test(errText)
+        : isTimeout
           ? 'upstream_timeout'
           : 'upstream_network_error';
+      const httpStatus = isCanceled ? 499 : isTimeout ? 504 : 502;
       await recordCloudChatAudit(db, {
         ...auditBase,
         assistantResponse: '',
@@ -768,8 +898,24 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         },
         'chat completion failed: no upstream response',
       );
-      return reply.code(502).send({
-        error: providerFailureMessage(502, errText),
+      return sendChatError({
+        httpStatus,
+        error: isCanceled
+          ? 'Request was canceled by client.'
+          : providerFailureMessage(isTimeout ? 504 : 502, isTimeout ? 'timeout' : errText),
+        code: errorCode,
+        provider: dispatch.provider,
+        model: dispatch.upstreamModel,
+        providerTier: dispatch.providerTier,
+        providerStatus: isCanceled ? null : isTimeout ? 504 : null,
+        attempts: dispatchAttempts,
+        failovers: dispatch.failoverCount,
+        latencyMs: dispatch.latencyMs,
+        routeMs: typeof dispatch.routeMs === 'number' ? dispatch.routeMs : totalMs,
+        retryable: !isCanceled,
+        retryAfterMs: dispatch.retryAfterMs ?? null,
+        cooldownUntilMs: dispatch.cooldownUntilMs ?? null,
+        providerCooldowns,
       });
     }
 
@@ -777,60 +923,135 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       const errText = await upstreamResp.text().catch(() => '');
       const status = upstreamResp.status;
       const totalMs = Date.now() - reqStartedMs;
-      if (dispatch.wafBlocked) {
-        await recordCloudChatAudit(db, {
-          ...auditBase,
-          assistantResponse: '',
-          latencyMs: totalMs,
-          totalMs,
-          ttftMs: null,
-          status: 'failed',
-          errorCode: 'upstream_waf_blocked',
-        });
-        req.log.warn(
-          {
-            trace_id: traceId,
-            status: 'failed',
-            error_code: 'upstream_waf_blocked',
-            provider_status: status,
-            resolved_provider: dispatch.provider,
-            resolved_model: dispatch.upstreamModel,
-            failover_count: dispatch.failoverCount,
-            routing_ms: auditBase.routingMs,
-            total_ms: totalMs,
-          },
-          'chat completion blocked by upstream WAF',
-        );
-        return reply.code(502).send({
-          error: 'Upstream AI provider blocked the request (WAF/HTML response). Retry shortly or try another model.',
-          code: 'upstream_waf_blocked',
-          provider_status: status,
-          failovers: dispatch.failoverCount,
-        });
+      const headerRetryAfterMs = parseRetryAfterHeaderMs(
+        upstreamResp.headers.get('retry-after'),
+        600_000,
+      );
+      let parsedErrBody: Record<string, any> | null = null;
+      try {
+        const maybe = JSON.parse(errText);
+        if (maybe && typeof maybe === 'object') parsedErrBody = maybe;
+      } catch {
+        parsedErrBody = null;
       }
-      // Provider credentials and Studio client authentication are independent.
-      // An upstream 401 must never trigger a user sign-in refresh.
-      const clientStatus = [401, 402, 403, 404].includes(status) ? 502 : status;
-      const errorCode =
-        clientStatus === 429
-          ? 'provider_rate_limited'
-          : clientStatus === 504
-            ? 'upstream_timeout'
-            : 'provider_unavailable';
+
+      const isCanceled = clientClosed || Boolean(dispatch.canceled);
+      let errorCode: CloudChatErrorCode;
+      let clientStatus: number;
+      let retryable: boolean;
+      let errorMessage: string;
+
+      if (isCanceled) {
+        errorCode = 'client_canceled';
+        clientStatus = 499;
+        retryable = false;
+        errorMessage = 'Request was canceled by client.';
+      } else if (dispatch.errorCode === 'all_providers_cooldown') {
+        errorCode = 'all_providers_cooldown';
+        clientStatus = status === 503 ? 503 : 429;
+        retryable = true;
+        errorMessage =
+          typeof parsedErrBody?.error === 'string'
+            ? sanitizeProviderErrorText(parsedErrBody.error)
+            : providerFailureMessage(clientStatus);
+      } else if (dispatch.errorCode === 'provider_circuit_open') {
+        errorCode = 'provider_circuit_open';
+        clientStatus = 503;
+        retryable = true;
+        errorMessage =
+          typeof parsedErrBody?.error === 'string'
+            ? sanitizeProviderErrorText(parsedErrBody.error)
+            : providerFailureMessage(503);
+      } else if (dispatch.errorCode === 'local_rate_limited') {
+        errorCode = 'local_rate_limited';
+        clientStatus = 429;
+        retryable = true;
+        errorMessage =
+          typeof parsedErrBody?.error === 'string'
+            ? sanitizeProviderErrorText(parsedErrBody.error)
+            : providerFailureMessage(429);
+      } else if (dispatch.errorCode === 'unsupported_capability') {
+        errorCode = 'unsupported_capability';
+        clientStatus = status >= 400 && status < 500 ? status : 422;
+        retryable = false;
+        errorMessage =
+          typeof parsedErrBody?.error === 'string'
+            ? sanitizeProviderErrorText(parsedErrBody.error)
+            : 'No available AI model supports the requested capabilities.';
+      } else if (dispatch.wafBlocked) {
+        errorCode = 'upstream_waf_blocked';
+        clientStatus = 502;
+        retryable = true;
+        errorMessage =
+          'Upstream AI provider blocked the request (WAF/HTML response). Retry shortly or try another model.';
+      } else if (dispatch.timedOut || status === 504) {
+        errorCode = 'upstream_timeout';
+        clientStatus = 504;
+        retryable = true;
+        errorMessage = providerFailureMessage(504, 'timeout');
+      } else if ([401, 402, 403].includes(status)) {
+        // Provider credentials and Studio client authentication are independent.
+        // An upstream 401 must never trigger a user sign-in refresh.
+        errorCode = 'provider_auth_failed';
+        clientStatus = 502;
+        retryable = false;
+        errorMessage = providerFailureMessage(status, errText);
+      } else if (status === 404) {
+        errorCode = 'provider_unavailable';
+        clientStatus = 502;
+        retryable = false;
+        errorMessage = providerFailureMessage(status, errText);
+      } else if (status === 429) {
+        errorCode = 'provider_rate_limited';
+        clientStatus = 429;
+        retryable = true;
+        errorMessage = providerFailureMessage(429, errText);
+      } else if (status === 500 || status === 503 || status >= 505) {
+        errorCode = 'upstream_5xx';
+        clientStatus = status;
+        retryable = true;
+        errorMessage = providerFailureMessage(status, errText);
+      } else {
+        errorCode = 'provider_unavailable';
+        clientStatus = status;
+        retryable = status === 502 || status === 408;
+        errorMessage = providerFailureMessage(status, errText);
+      }
+
+      let retryAfterMs: number | null = dispatch.retryAfterMs ?? headerRetryAfterMs ?? null;
+      if (retryAfterMs === null && dispatch.provider && providerCooldowns[dispatch.provider]) {
+        retryAfterMs = providerCooldowns[dispatch.provider];
+      }
+      if (
+        retryAfterMs === null &&
+        (errorCode === 'provider_rate_limited' ||
+          errorCode === 'all_providers_cooldown' ||
+          errorCode === 'provider_circuit_open' ||
+          errorCode === 'local_rate_limited')
+      ) {
+        const vals = Object.values(providerCooldowns).filter((v) => v > 0);
+        retryAfterMs =
+          vals.length > 0
+            ? Math.min(...vals)
+            : errorCode === 'local_rate_limited'
+              ? 1_000
+              : DEFAULT_PROVIDER_429_COOLDOWN_MS;
+      }
+
       await recordCloudChatAudit(db, {
         ...auditBase,
         assistantResponse: '',
         latencyMs: totalMs,
         totalMs,
         ttftMs: null,
-        status: clientClosed ? 'canceled' : 'failed',
-        errorCode: clientClosed ? 'client_canceled' : errorCode,
+        status: isCanceled ? 'canceled' : 'failed',
+        errorCode,
       });
       req.log.warn(
         {
           trace_id: traceId,
-          status: clientClosed ? 'canceled' : 'failed',
-          error_code: clientClosed ? 'client_canceled' : errorCode,
+          status: isCanceled ? 'canceled' : 'failed',
+          error_code: errorCode,
           provider_status: status,
           resolved_provider: dispatch.provider,
           resolved_model: dispatch.upstreamModel,
@@ -838,13 +1059,26 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           routing_ms: auditBase.routingMs,
           total_ms: totalMs,
         },
-        'chat completion failed: upstream non-ok response',
+        dispatch.wafBlocked
+          ? 'chat completion blocked by upstream WAF'
+          : 'chat completion failed: upstream non-ok response',
       );
-      return reply.code(clientStatus).send({
-        error: providerFailureMessage(status, errText),
-        code: 'provider_unavailable',
-        provider_status: status,
+      return sendChatError({
+        httpStatus: clientStatus,
+        error: errorMessage,
+        code: errorCode,
+        provider: dispatch.provider,
+        model: dispatch.upstreamModel,
+        providerTier: dispatch.providerTier,
+        providerStatus: status,
+        attempts: dispatchAttempts,
         failovers: dispatch.failoverCount,
+        latencyMs: dispatch.latencyMs,
+        routeMs: typeof dispatch.routeMs === 'number' ? dispatch.routeMs : totalMs,
+        retryable,
+        retryAfterMs,
+        cooldownUntilMs: dispatch.cooldownUntilMs ?? null,
+        providerCooldowns,
       });
     }
 

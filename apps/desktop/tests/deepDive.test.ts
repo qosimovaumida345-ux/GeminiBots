@@ -3,6 +3,8 @@ import {
   acousticEnd,
   activePhase,
   canSubmit,
+  computeComposerRows,
+  formatRetryCountdownSec,
   isFreshClickPulse,
   isNoiseTranscript,
   resolveOrbState,
@@ -82,7 +84,17 @@ describe('DeepDive final turn boundary', () => {
     expect(resolveOrbStatusLabel('model', 'thinking')).toBe('Thinking');
     expect(resolveOrbStatusLabel('action', 'executing')).toBe('Working');
     expect(resolveOrbStatusLabel('action', 'approval')).toBe('Approval');
+    expect(resolveOrbStatusLabel('model', 'waiting', '', 'Retrying in 4s')).toBe('Retrying in 4s');
+    expect(resolveOrbStatusLabel('model', 'waiting')).toBe('Waiting');
     expect(resolveOrbStatusLabel('idle', '', '', 'Working')).toBe('Working');
+    expect(formatRetryCountdownSec(10_500, null, 6_000)).toBe(5);
+    expect(formatRetryCountdownSec(5_000, null, 6_000)).toBe(0);
+    expect(formatRetryCountdownSec(null, 3_100, 0)).toBe(4);
+    expect(computeComposerRows('')).toBe(1);
+    expect(computeComposerRows('Salom')).toBe(1);
+    expect(computeComposerRows('1\n2')).toBe(2);
+    expect(computeComposerRows('1\n2\n3\n4\n5')).toBe(4);
+    expect(computeComposerRows('O‘zbekcha '.repeat(14))).toBeGreaterThanOrEqual(2);
   });
 
   it.each(['Roblox', 'Telegram', 'Robloxni …', 'och va', 'Robloxni ee…', 'open the app and', 'открой и'])(
@@ -107,6 +119,8 @@ describe('DeepDive final turn boundary', () => {
   );
 
   it('never treats final responses, login, quota or voice hold as active', () => {
+    expect(activePhase('waiting')).toBe(true);
+    expect(resolveOrbState('waiting')).toBe('model');
     for (const phase of ['error', 'done', 'verified', 'voice_hold', 'limit_429', 'login_401']) {
       expect(activePhase(phase)).toBe(false);
     }
@@ -154,7 +168,15 @@ describe('DeepDive final turn boundary', () => {
     expect(src).toContain('setPaused(true)');
     expect(src).toContain('setPaused(false)');
     expect(src).toContain('onTrackEnded');
-    expect(src).toContain('type="text"');
+    expect(src).toContain('<textarea');
+    expect(src).toContain('dd-composer-input');
+    expect(src).toContain('isComposing');
+    expect(src).toContain('shouldSubmitComposerKey');
+    expect(src).toContain('shouldDedupeTurnSubmit');
+    expect(src).toContain('applyDeepDiveTheme');
+    expect(src).toContain('multiline_rows: multilineRows');
+    expect(src).toContain('has_note:');
+    expect(src).toContain('desired_height: null');
     expect(src).toContain('park_orb');
     expect(src).toContain('has_approval');
 
@@ -619,5 +641,78 @@ describe('DeepDive voice turn transport',()=>{
     const overlayCss = readFileSync('src/styles/openskyOverlay.css', 'utf8');
     expect(overlayCss).toContain('rgba(16, 185, 129, 0.08)');
     expect(overlayCss).toContain('#059669');
+  });
+
+  it('guards composer Enter/Shift+Enter/IME, dedupes text/voice double-submits, and syncs theme attributes', async () => {
+    const {
+      applyDeepDiveTheme,
+      shouldDedupeTurnSubmit,
+      shouldSubmitComposerKey,
+    } = await import('../src/components/DeepDiveWindow');
+
+    // Enter submits; Shift+Enter inserts newline; IME composing or keyCode 229 never submits.
+    expect(shouldSubmitComposerKey({ key: 'Enter', shiftKey: false, isComposing: false })).toBe(true);
+    expect(shouldSubmitComposerKey({ key: 'Enter', shiftKey: true, isComposing: false })).toBe(false);
+    expect(shouldSubmitComposerKey({ key: 'Enter', shiftKey: false, isComposing: true })).toBe(false);
+    expect(shouldSubmitComposerKey({ key: 'Enter', shiftKey: false, keyCode: 229 })).toBe(false);
+    expect(shouldSubmitComposerKey({ key: 'Enter', shiftKey: false }, true)).toBe(false);
+    expect(shouldSubmitComposerKey({ key: 'a', shiftKey: false })).toBe(false);
+
+    // Cross-mode text/voice dedupe blocks in-flight and rapid duplicate submits while allowing fresh turns.
+    expect(
+      shouldDedupeTurnSubmit({ inFlight: true, lastText: 'a', lastSource: 'voice_auto', lastAtMs: 1000 }, 'b', 'typed', 1005),
+    ).toBe(true);
+    expect(
+      shouldDedupeTurnSubmit(
+        { inFlight: false, lastText: 'chrome ni och', lastSource: 'voice_auto', lastAtMs: 1000 },
+        'Chrome ni   och',
+        'typed',
+        1800,
+      ),
+    ).toBe(true);
+    expect(
+      shouldDedupeTurnSubmit(
+        { inFlight: false, lastText: 'chrome ni och', lastSource: 'voice_auto', lastAtMs: 1000 },
+        'Chrome ni och',
+        'typed',
+        3000,
+      ),
+    ).toBe(false);
+    expect(
+      shouldDedupeTurnSubmit(
+        { inFlight: false, lastText: 'chrome ni och', lastSource: 'typed', lastAtMs: 1000 },
+        'Notepadni och',
+        'typed',
+        1100,
+      ),
+    ).toBe(false);
+
+    // Theme sync sets both data-theme and data-theme-pref on documentElement.
+    const attrs = new Map<string, string>();
+    const prevDoc = (globalThis as any).document;
+    const prevWin = (globalThis as any).window;
+    (globalThis as any).document = {
+      documentElement: {
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+      },
+    };
+    (globalThis as any).window = {
+      localStorage: { getItem: () => 'light' },
+      matchMedia: () => ({ matches: true }),
+    };
+    try {
+      expect(applyDeepDiveTheme()).toBe('light');
+      expect(attrs.get('data-theme')).toBe('light');
+      expect(attrs.get('data-theme-pref')).toBe('light');
+      expect(applyDeepDiveTheme('dark')).toBe('dark');
+      expect(attrs.get('data-theme')).toBe('dark');
+      expect(applyDeepDiveTheme('system')).toBe('dark');
+      expect(attrs.get('data-theme-pref')).toBe('system');
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDoc;
+      if (prevWin === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = prevWin;
+    }
   });
 });
