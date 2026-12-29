@@ -10,11 +10,11 @@ export interface KeyPoolStats {
   cooling_keys: number;
 }
 
-const DEFAULT_429_COOLDOWN_MS = 60_000;
-const MIN_429_COOLDOWN_MS = 15_000;
+const DEFAULT_429_COOLDOWN_MS = 12_000;
+const MIN_429_COOLDOWN_MS = 1_000;
 const MAX_429_COOLDOWN_MS = 10 * 60_000;
 const AUTH_COOLDOWN_MS = 15 * 60_000;
-const SERVER_ERROR_COOLDOWN_MS = 20_000;
+const SERVER_ERROR_COOLDOWN_MS = 10_000;
 
 function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -112,6 +112,31 @@ export function parseRateLimitDelayMs(
   }
   if (retryAfter === 0) return 0;
   return null;
+}
+
+export function parseRateLimitDelayFromBodyMs(
+  bodyText: string,
+  maxCapMs = 120_000,
+): number | null {
+  if (!bodyText) return null;
+  const jsonMatch = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)(ms|s|m|h)"/i.exec(bodyText);
+  if (jsonMatch) {
+    const parsed = parseResetDurationMs(`${jsonMatch[1]}${jsonMatch[2]}`, Date.now(), maxCapMs);
+    if (parsed !== null) return parsed;
+  }
+  const proseMatch =
+    /(?:(?:retry|try\s+again|available|resets?)\s+(?:after|in)|wait(?:\s+(?:for|after|in))?)\s+((?:\d+(?:\.\d+)?\s*(?:milliseconds?|msec|ms|seconds?|sec|s|minutes?|min|m|hours?|hr|h)(?![a-z])\s*){1,3})/i.exec(
+      bodyText,
+    );
+  if (!proseMatch) return null;
+  const normalized = proseMatch[1]
+    .toLowerCase()
+    .replace(/milliseconds?|msec/g, 'ms')
+    .replace(/seconds?|sec/g, 's')
+    .replace(/minutes?|min/g, 'm')
+    .replace(/hours?|hr/g, 'h')
+    .replace(/\s+/g, '');
+  return parseResetDurationMs(normalized, Date.now(), maxCapMs);
 }
 
 export function collectEnvApiKeys(

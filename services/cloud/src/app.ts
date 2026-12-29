@@ -338,7 +338,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return dbEmail === normalizedTokenEmail && isAdminEmail(normalizedTokenEmail) && isAdminEmail(dbEmail);
   }
 
-  app.get('/healthz', async () => {
+  app.get('/healthz', { logLevel: 'silent' }, async () => {
     const mem = cloudRuns.getMemoryTelemetry();
     const cfg = cloudRuns.getWorkerConfig();
     return {
@@ -373,7 +373,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return reply.send({ ok: true, traces });
   });
 
-  app.get('/readyz', async (_req, reply) => {
+  app.get('/readyz', { logLevel: 'silent' }, async (_req, reply) => {
     try {
       await db.ping();
       return { ready: true, database: 'connected' };
@@ -646,25 +646,34 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       const nowMs = Date.now();
       const providerCooldowns =
         opts.providerCooldowns ?? circuitBreaker.getProviderCooldowns(ALL_UPSTREAM_PROVIDERS, nowMs);
+      const isGlobalBlock =
+        opts.code === 'all_providers_cooldown' || opts.code === 'provider_circuit_open';
       let retryAfterMs =
         typeof opts.retryAfterMs === 'number' && Number.isFinite(opts.retryAfterMs) && opts.retryAfterMs > 0
           ? Math.round(opts.retryAfterMs)
           : null;
-      if (
+      if (retryAfterMs === null && isGlobalBlock) {
+        const vals = Object.values(providerCooldowns).filter((v) => v > 0);
+        if (vals.length > 0) {
+          retryAfterMs = Math.min(...vals);
+        }
+      } else if (
         retryAfterMs === null &&
-        (opts.httpStatus === 429 || opts.httpStatus === 503) &&
-        Object.keys(providerCooldowns).length > 0
+        opts.provider &&
+        typeof providerCooldowns[opts.provider] === 'number' &&
+        providerCooldowns[opts.provider] > 0 &&
+        (opts.httpStatus === 429 || opts.httpStatus === 503)
       ) {
-        retryAfterMs = Math.min(...Object.values(providerCooldowns));
+        retryAfterMs = Math.round(providerCooldowns[opts.provider]);
       }
       const cooldownUntilMs =
         typeof opts.cooldownUntilMs === 'number' && Number.isFinite(opts.cooldownUntilMs)
           ? Math.round(opts.cooldownUntilMs)
           : retryAfterMs !== null &&
               (opts.httpStatus === 429 ||
-                opts.httpStatus === 503 ||
-                opts.code === 'all_providers_cooldown' ||
-                opts.code === 'provider_circuit_open')
+                isGlobalBlock ||
+                (opts.httpStatus === 503 &&
+                  Boolean(opts.provider && providerCooldowns[opts.provider] > 0)))
             ? nowMs + retryAfterMs
             : null;
       const attempts = opts.attempts ?? 0;
@@ -1055,7 +1064,10 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           provider_status: status,
           resolved_provider: dispatch.provider,
           resolved_model: dispatch.upstreamModel,
+          attempts: dispatchAttempts,
           failover_count: dispatch.failoverCount,
+          retry_after_ms: retryAfterMs,
+          provider_cooldowns: providerCooldowns,
           routing_ms: auditBase.routingMs,
           total_ms: totalMs,
         },

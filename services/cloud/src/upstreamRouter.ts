@@ -17,6 +17,7 @@ import {
   getNimApiKeys,
   groqKeyPool,
   nimKeyPool,
+  parseRateLimitDelayFromBodyMs,
   parseRateLimitDelayMs,
   parseResetDurationMs,
   parseRetryAfterHeaderMs,
@@ -521,9 +522,23 @@ export const DEFAULT_PROVIDER_429_COOLDOWN_MS = 12_000;
 export const MIN_PROVIDER_429_COOLDOWN_MS = 1_000;
 export const MAX_PROVIDER_429_COOLDOWN_MS = 120_000;
 export const DAILY_EXHAUSTION_COOLDOWN_MS = 600_000;
+export const SERVER_5XX_COOLDOWN_MS = 20_000;
+export const NOT_FOUND_COOLDOWN_MS = 90_000;
 
 export const DAILY_QUOTA_EXHAUSTION_RE =
-  /\b(?:daily limit|daily quota|neurons?|quota exceeded for the day|per day|requests per day|tokens per day|free allocation|billing|insufficient credits?|exceeded your current quota|out of credits?|day limit)\b/i;
+  /\b(?:daily limit|daily quota|neurons?|quota exceeded for the day|per day|requests per day|tokens per day|requests_per_day|tokens_per_day|free allocation|day limit|insufficient credits?|out of credits?|billing hard limit|billing disabled|billing not active|payment required)\b|PerDay/i;
+
+const PER_MINUTE_QUOTA_RE =
+  /\b(?:per minute|requests per minute|tokens per minute|rpm|tpm|per second)\b|PerMinute/i;
+const STRICT_DAILY_QUOTA_RE =
+  /\b(?:daily limit|daily quota|neurons?|quota exceeded for the day|per day|requests per day|tokens per day|requests_per_day|tokens_per_day|day limit)\b|PerDay/i;
+
+export function isDailyQuotaExhausted(errorText: string): boolean {
+  if (PER_MINUTE_QUOTA_RE.test(errorText) && !STRICT_DAILY_QUOTA_RE.test(errorText)) {
+    return false;
+  }
+  return DAILY_QUOTA_EXHAUSTION_RE.test(errorText);
+}
 
 export type CloudChatErrorCode =
   | 'quota_exceeded'
@@ -674,7 +689,7 @@ export class ProviderCircuitBreaker {
       rec.openedUntilMs = nowMs + 15 * 60 * 1000;
     } else if (status === 429) {
       let cooldownMs: number;
-      if (DAILY_QUOTA_EXHAUSTION_RE.test(errorText)) {
+      if (isDailyQuotaExhausted(errorText)) {
         cooldownMs = DAILY_EXHAUSTION_COOLDOWN_MS;
       } else if (
         typeof retryAfterMs === 'number' &&
@@ -691,8 +706,10 @@ export class ProviderCircuitBreaker {
       const until = nowMs + cooldownMs;
       rec.openedUntilMs = until;
       this.limitedUntil.set(provider, Math.max(this.limitedUntil.get(provider) ?? 0, until));
-    } else if ((status >= 500 || status === 0 || status === 404) && consecutive >= 2) {
-      rec.openedUntilMs = nowMs + 90_000;
+    } else if ((status >= 500 || status === 0) && consecutive >= 2) {
+      rec.openedUntilMs = nowMs + SERVER_5XX_COOLDOWN_MS;
+    } else if (status === 404 && consecutive >= 2) {
+      rec.openedUntilMs = nowMs + NOT_FOUND_COOLDOWN_MS;
     } else if (status >= 400 && status < 500 && consecutive >= 4) {
       rec.openedUntilMs = nowMs + 60_000;
     }
@@ -1673,6 +1690,7 @@ export async function dispatchMultiProviderChat(params: {
     hadAnyCapableModel = true;
 
     const authFailedKeys = new Set<string>();
+    const attemptedModels = new Set<string>();
     let providerErroredStatus = 0;
     let providerErrSummary = '';
     let providerRetryAfterMs: number | null = null;
@@ -1683,7 +1701,10 @@ export async function dispatchMultiProviderChat(params: {
     if (rapid && provider === 'gemini_free' && !usableOverride) {
       models = [...DEEPDIVE_FLASH].filter((m) => isModelCapable(provider, m, params.hasImages, hasTools));
     }
-    if (deepdive && provider === 'cloudflare_ai') {
+    if (
+      deepdive &&
+      (provider === 'cloudflare_ai' || provider === 'nvidia_nim' || provider === 'gemini_free')
+    ) {
       models = models.slice(0, 2);
     } else if (deepdive || (rapid && provider === 'gemini_free')) {
       models = models.slice(0, 1);
@@ -1736,6 +1757,7 @@ export async function dispatchMultiProviderChat(params: {
           : buildOpenAiCompatiblePayload(providerBody, modelId, params.effectiveEffort, provider, { rapid });
 
       let breakModelLoop = false;
+      const iterAttemptedModels = new Set<string>();
 
       for (let kIdx = 0; kIdx < usableKeys.length; kIdx++) {
         const apiKey = usableKeys[kIdx];
@@ -1776,13 +1798,24 @@ export async function dispatchMultiProviderChat(params: {
             provider === 'gemini_free' && (isVertexKey || (rapid && !env.GEMINI_OPENAI_BASE_URL));
           const endpoint = isVertexKey ? 'vertex/chat' : 'studio/chat';
           if (rapid && provider === 'gemini_free' && !usableOverride) {
-            const available = DEEPDIVE_FLASH.find(m => !missingFlash(params.fetchFn, endpoint, m));
-            if (!available) {
-              providerErroredStatus = 404;
-              providerErrSummary = 'DeepDive Flash models unavailable (404)';
-              break;
+            const triedKeyModel = `${endpoint}:${activeModel}`;
+            if (missingFlash(params.fetchFn, endpoint, activeModel) || attemptedModels.has(triedKeyModel)) {
+              const available = DEEPDIVE_FLASH.find(
+                (m) =>
+                  !missingFlash(params.fetchFn, endpoint, m) &&
+                  !attemptedModels.has(`${endpoint}:${m}`),
+              );
+              if (!available) {
+                if (!providerErroredStatus) {
+                  providerErroredStatus = 404;
+                  providerErrSummary = 'DeepDive Flash models unavailable (404)';
+                }
+                breakModelLoop = true;
+                break;
+              }
+              activeModel = available;
             }
-            activeModel = available;
+            iterAttemptedModels.add(`${endpoint}:${activeModel}`);
           }
           let effortPlan = resolveProviderEffortPlan(provider, activeModel, params.effectiveEffort, { rapid });
           let resp: Response;
@@ -2029,16 +2062,20 @@ export async function dispatchMultiProviderChat(params: {
           if ([401, 402, 403].includes(resp.status)) {
             pool?.recordFailure(apiKey, resp.status, null, attemptTs);
             authFailedKeys.add(apiKey);
-            if (hasMoreKeys && !deepdive) continue;
+            if (hasMoreKeys) continue;
             breakModelLoop = true;
             break;
           }
           if (resp.status === 429) {
-            const parsedDelayMs = parseRateLimitDelayMs(resp.headers, attemptTs, MAX_PROVIDER_429_COOLDOWN_MS);
-            const isDailyExhausted = DAILY_QUOTA_EXHAUSTION_RE.test(errPreview);
-            const keyCooldownMs = isDailyExhausted ? DAILY_EXHAUSTION_COOLDOWN_MS : parsedDelayMs;
-            providerRetryAfterMs = isDailyExhausted ? DAILY_EXHAUSTION_COOLDOWN_MS : parsedDelayMs;
-            lastRetryAfterMs = providerRetryAfterMs;
+            const parsedDelayMs =
+              parseRateLimitDelayMs(resp.headers, attemptTs, MAX_PROVIDER_429_COOLDOWN_MS) ??
+              parseRateLimitDelayFromBodyMs(errPreview, MAX_PROVIDER_429_COOLDOWN_MS);
+            const isDailyExhausted = isDailyQuotaExhausted(errPreview);
+            const keyCooldownMs = isDailyExhausted
+              ? DAILY_EXHAUSTION_COOLDOWN_MS
+              : (parsedDelayMs ?? DEFAULT_PROVIDER_429_COOLDOWN_MS);
+            providerRetryAfterMs = keyCooldownMs;
+            lastRetryAfterMs = keyCooldownMs;
             pool?.recordFailure(apiKey, 429, keyCooldownMs, attemptTs);
             if (hasMoreKeys) continue;
             if (deepdive) {
@@ -2062,7 +2099,7 @@ export async function dispatchMultiProviderChat(params: {
             providerRetryAfterMs = parsed503DelayMs;
             lastRetryAfterMs = parsed503DelayMs;
             pool?.recordFailure(apiKey, 503, parsed503DelayMs, attemptTs);
-            if (hasMoreKeys) continue;
+            if (hasMoreKeys && !(deepdive && hasMoreModels)) continue;
             if (!rapid && (hasMoreProviders || hasMoreModels) && !params.signal?.aborted) {
               const delayMs = computeBackoffDelayMs(
                 transientRetryIdx,
@@ -2076,6 +2113,10 @@ export async function dispatchMultiProviderChat(params: {
           }
           if (resp.status >= 500) {
             pool?.recordFailure(apiKey, resp.status, null, attemptTs);
+            if (resp.status === 504 && rapid) {
+              breakModelLoop = true;
+              break;
+            }
             if (hasMoreKeys) continue;
             break;
           }
@@ -2164,6 +2205,7 @@ export async function dispatchMultiProviderChat(params: {
         }
       }
 
+      for (const triedKey of iterAttemptedModels) attemptedModels.add(triedKey);
       if (breakModelLoop) break;
     }
 
@@ -2192,9 +2234,30 @@ export async function dispatchMultiProviderChat(params: {
             providerRetryAfterMs,
           );
         }
+      } else if ([401, 402, 403].includes(providerErroredStatus)) {
+        if (pool && allKeys.length > 0) {
+          const soonestUntil = pool.getSoonestCooldownUntilMs(allKeys, afterProviderTs);
+          if (soonestUntil !== null) {
+            params.breaker.recordFailure(
+              provider,
+              providerErroredStatus,
+              providerErrSummary,
+              afterProviderTs,
+              providerRetryAfterMs,
+            );
+          }
+        } else {
+          params.breaker.recordFailure(
+            provider,
+            providerErroredStatus,
+            providerErrSummary,
+            afterProviderTs,
+            providerRetryAfterMs,
+          );
+        }
       } else if (
         providerHitTimeout ||
-        [401, 402, 403, 404].includes(providerErroredStatus) ||
+        providerErroredStatus === 404 ||
         providerErroredStatus >= 500 ||
         (providerErroredStatus === 0 && providerErrSummary)
       ) {
