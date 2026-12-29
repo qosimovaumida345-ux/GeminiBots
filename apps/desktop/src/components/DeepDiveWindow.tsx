@@ -255,7 +255,7 @@ function DeepDiveShowcaseBoard() {
           <SkydiveEmblem size={44} active animated state="model" />
           <div>
             <h1>DeepDive</h1>
-            <p>Approved mint/seafoam cloud &amp; dark inward chevron identity</p>
+            <p>Approved mint-emerald glass cloud &amp; right-down pointer prism identity</p>
           </div>
         </header>
 
@@ -283,6 +283,57 @@ function DeepDiveShowcaseBoard() {
                 <span>{st.detail}</span>
               </div>
             ))}
+          </div>
+        </section>
+
+        <section className="dd-showcase-section" aria-label="Five HUD visual states">
+          <h2>5 HUD States</h2>
+          <div className="dd-showcase-hud-strip">
+            <div className="dd-showcase-hud-card" data-hud-state="idle">
+              <span className="dd-showcase-label">Idle</span>
+              <SkydiveEmblem size={48} active state="idle" />
+            </div>
+            <div className="dd-showcase-hud-card" data-hud-state="open">
+              <span className="dd-showcase-label">Open</span>
+              <SkydiveEmblem size={48} active state="idle" />
+              <div className="dd-orb-pill dd-showcase-open-pill" data-orb-state="idle">
+                <span className="dd-orb-pill-text">Ask DeepDive</span>
+                <Mic size={12} aria-hidden="true" />
+              </div>
+            </div>
+            <div className="dd-showcase-hud-card" data-hud-state="listening">
+              <span className="dd-showcase-label">Listening</span>
+              <SkydiveEmblem size={48} active animated state="listening" />
+              <div className="dd-orb-pill" data-orb-state="listening" data-status="Listening">
+                <span className="dd-mic-wave" aria-hidden="true"><i /><i /><i /><i /><i /></span>
+                <span className="dd-orb-pill-text">Listening</span>
+                <span className="dd-stop-circle dd-pill-stop" aria-hidden="true">
+                  <Square size={8} fill="currentColor" />
+                </span>
+              </div>
+            </div>
+            <div className="dd-showcase-hud-card" data-hud-state="acting">
+              <span className="dd-showcase-label">Acting</span>
+              <SkydiveEmblem size={48} active animated state="action" />
+              <div className="dd-orb-pill" data-orb-state="action" data-status="Opening settings">
+                <span className="dd-orb-pill-text">Opening settings</span>
+                <span className="dd-stop-circle dd-pill-stop" aria-hidden="true">
+                  <Square size={8} fill="currentColor" />
+                </span>
+              </div>
+            </div>
+            <div className="dd-showcase-hud-card" data-hud-state="reply">
+              <span className="dd-showcase-label">Reply</span>
+              <SkydiveEmblem size={48} active animated state="listening" />
+              <div className="dd-orb-pill" data-orb-state="listening" data-status="Listening">
+                <span className="dd-mic-wave" aria-hidden="true"><i /><i /><i /><i /><i /></span>
+                <span className="dd-orb-pill-text">Listening</span>
+                <span className="dd-stop-circle dd-pill-stop" aria-hidden="true">
+                  <Square size={8} fill="currentColor" />
+                </span>
+              </div>
+              <div className="dd-showcase-reply-bubble">I can show you how.</div>
+            </div>
           </div>
         </section>
 
@@ -2163,6 +2214,7 @@ function DeepDiveWindowInner({
   const canPause = state.phase === 'executing' || state.phase === 'thinking';
   const showCollapsedStop = Boolean(
     busy ||
+      showMicWave ||
       voice === 'audio' ||
       sending ||
       isPaused ||

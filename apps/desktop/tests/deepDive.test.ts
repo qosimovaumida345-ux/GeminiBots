@@ -564,4 +564,60 @@ describe('DeepDive voice turn transport',()=>{
       globalThis.setTimeout = origSetTimeout;
     }
   });
+
+  it('renders curved emerald quadratic arrow path, circle emerald wash, concentric click ripple, and prism emblem glyph', async () => {
+    const React = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { DeepDiveEmblem } = await import('../src/components/SkydiveEmblem');
+    const { DeepDiveOverlay, computeCurvedArrowPath } = await import('../src/components/DeepDiveOverlay');
+
+    const emblemHtml = renderToStaticMarkup(
+      React.createElement(DeepDiveEmblem, { size: 48, active: true, animated: true, state: 'action' }),
+    );
+    expect(emblemHtml).toContain('data-brand="deepdive"');
+    expect(emblemHtml).toContain('data-orb-state="action"');
+    expect(emblemHtml).toContain('data-glyph="prism"');
+    expect(emblemHtml).toContain('#34D399');
+    expect(emblemHtml).toContain('#6EE7B7');
+    expect(emblemHtml).toContain('#D1FAE5');
+    expect(emblemHtml).toContain('Q 79.7 67.2 71.1 68.7');
+    expect(emblemHtml).not.toContain('M 42.5 51.5 L 60 69.5 L 77.5 51.5');
+
+    const curve = computeCurvedArrowPath(700, 200, 520, 280);
+    expect(curve.d).toMatch(/^M 700 200 Q [\d.-]+ [\d.-]+ 520 280$/);
+    expect(curve.cy).toBeLessThan(240);
+
+    const overlayHtml = renderToStaticMarkup(
+      React.createElement(DeepDiveOverlay, {
+        viewport: { width: 1000, height: 500, scaleFactor: 1 },
+        nowMs: 50_100,
+        initialPayload: {
+          id: 'v172-visual',
+          orb: true,
+          follow: true,
+          x: 420,
+          y: 440,
+          pulse: true,
+          click_at_ms: 50_000,
+          annotations: [
+            { kind: 'arrow', x: 700, y: 400, x2: 520, y2: 560, text: 'Open Display' },
+            { kind: 'circle', x: 360, y: 400, w: 120, h: 90, text: 'Display' },
+            { kind: 'answer', text: 'I can show you how.', region: 'top' },
+          ],
+        },
+      }),
+    );
+    expect(overlayHtml).toMatch(/<path[^>]*class="dd-svg-arrow"[^>]*data-testid="dd-annotation-arrow"[^>]*data-annotation-kind="arrow"[^>]*d="M 700 200 Q [\d.-]+ [\d.-]+ 520 280"/);
+    expect(overlayHtml).toContain('fill="#10B981"');
+    expect(overlayHtml).toContain('stroke="#059669"');
+    expect(overlayHtml).toContain('data-testid="dd-annotation-circle"');
+    expect(overlayHtml).toContain('dd-agent-press is-secondary');
+    expect(overlayHtml).toContain('translate3d(420px,220px,0)');
+    expect(overlayHtml).toContain('pointer-events:none');
+    expect(overlayHtml).toContain('I can show you how.');
+
+    const overlayCss = readFileSync('src/styles/openskyOverlay.css', 'utf8');
+    expect(overlayCss).toContain('rgba(16, 185, 129, 0.08)');
+    expect(overlayCss).toContain('#059669');
+  });
 });

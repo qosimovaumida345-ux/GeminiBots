@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.7.2] - 2026-12-29
+
+### Added
+- **Universal `drag` and `window_action` tools (`computer_use.rs`, `deepdive.rs`):** Added `set_window_state_by_hwnd` (`minimize`/`maximize`/`restore`), `resize_window_by_hwnd` (`320..=3840`, `240..=2160`), and `send_drag_atomic_restore` (smooth paced drag with RAII `MOUSEEVENTF_LEFTUP` and cursor restore, rejecting `0`, invalid HWND, self PID, and shell classes). Wired `drag` (patch-diff verified, `finish:true` disallowed) and `window_action` (state/bounds verified) into `deepdive_propose`.
+- **Safe deterministic local app fast path (`deepdive.rs`):** Added `parse_pure_launch_or_close_reflex` + `run_local_app_reflex` for unambiguous single-intent open/close on known desktop apps and open-only websites across Uzbek (`xromni och`, `telegramni och`, `sozlamalarni och`, etc.), English, and Russian — strictly rejecting negations, questions, multi-step conjunctions/verbs, self targets, and `>5` tokens, with transparent fallback to the full AI planner if unverified.
+- **Mint-emerald prism DeepDive HUD & curved overlay arrows (`SkydiveEmblem.tsx`, `DeepDiveOverlay.tsx`, `DeepDiveWindow.tsx`, `deepDive.css`, `openskyOverlay.css`):** Updated the inner emblem glyph to the bold rounded play-triangle/pointer prism, rendered `arrow` marks as smooth quadratic Bezier emerald SVG paths with emerald arrowheads, added soft emerald fill wash on `circle` marks and concentric click ripples, and polished Light/Dark frosted glass HUD pills across `Idle`, `Open`, `Listening`, `Acting`, and `Reply`.
+
+### Fixed
+- **Minimized/cold Chrome launch & user-app Job safety (`computer_use.rs`, `browser_cdp.rs`, `deepdive.rs`):** Preserved `IsIconic` windows in `enum_top_cb` using `GetWindowPlacement` normal bounds while filtering tiny `PopupHost` overlays; fixed `window_matches_query` aliases (`"google chrome"`, `"Who's using Chrome?"`, `"microsoft edge"`, `"telegram desktop"`, `"roblox player"`, `"system settings"`); read Chrome `Local State` `profile.last_used` (read-only) before falling back to `"Default"`; gated `register_child_job` strictly to `isolated == true`; extended heavy-app launch polling to `5500 ms` with restore/foreground settle and direct Chrome executable fallback; and eliminated premature active WS dialing in `smart_connect_browser_for_bot` before checking `ask`/`deny` permissions.
+- **On-screen drawing & mid-turn reliability (`deepdive.rs`, `upstreamRouter.ts`):** Enabled center-only `circle`/`box` UIA snapping (or `96x58` default), UIA name/ref lookup (`target="Display"`), incoming outside-to-edge arrow vectors on physical bounds, one-shot `800 ms` checkpoint retry at exact `step_idx` after verified steps on transient `provider_unavailable`/timeout, omission of empty `previous`/`conversation_history`/`previous_steps` fields, and `cloudflare_ai` 2-model failover (`gemma-4` -> `llama-4-scout`) within `18_000 ms` rapid / `6_500 ms` per-attempt budgets.
+
 ## [1.7.1] - 2026-12-29
 
 ### Fixed

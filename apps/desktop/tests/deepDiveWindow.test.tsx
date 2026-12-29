@@ -194,4 +194,98 @@ describe('DeepDiveWindow v1.5.9 voice resilience, waveform & error visibility', 
     expect(src).toContain("kind: aiPoint ? 'label' : 'answer'");
     expect(src).toContain('const answerText = sanitizeDeepDiveDisplayText(state.answer || state.annotation?.text || \'\');');
   });
+
+  it('renders all 5 mint-emerald HUD visual states cleanly across Light and Dark styles', () => {
+    // Idle: cloud only (no pill, no stop button).
+    const idleHtml = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow
+          initialState={{ id: 't-hud-idle', phase: 'ready', orb_state: 'idle' }}
+          initialExpanded={false}
+        />
+      </I18nProvider>,
+    );
+    expect(idleHtml).toContain('data-testid="deepdive-orb"');
+    expect(idleHtml).not.toContain('data-testid="deepdive-orb-pill"');
+    expect(idleHtml).not.toContain('data-testid="deepdive-pill-stop"');
+
+    // Open: expanded frosted bar with input and mic.
+    const openHtml = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow
+          initialState={{ id: 't-hud-open', phase: 'ready', orb_state: 'idle' }}
+          initialExpanded={true}
+        />
+      </I18nProvider>,
+    );
+    expect(openHtml).toContain('data-testid="deepdive-input"');
+    expect(openHtml).toContain('data-testid="deepdive-mic"');
+
+    // Listening: soundwave + Listening + circular stop button.
+    const listenHtml = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow
+          initialState={{ id: 't-hud-listen', phase: 'listening', orb_state: 'listening' }}
+          initialExpanded={false}
+        />
+      </I18nProvider>,
+    );
+    expect(listenHtml).toContain('data-testid="deepdive-mic-wave"');
+    expect(listenHtml).toContain('>Listening</span>');
+    expect(listenHtml).toContain('data-testid="deepdive-pill-stop"');
+
+    // Acting: status label + stop button.
+    const actingHtml = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow
+          initialState={{ id: 't-hud-act', phase: 'executing', orb_state: 'action' }}
+          initialExpanded={false}
+        />
+      </I18nProvider>,
+    );
+    expect(actingHtml).toContain('data-orb-state="action"');
+    expect(actingHtml).toContain('data-status="Working"');
+    expect(actingHtml).toContain('data-testid="deepdive-pill-stop"');
+
+    // Reply: pill with stop button stays visible when answer is present.
+    const replyHtml = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow
+          initialState={{ id: 't-hud-reply', phase: 'listening', orb_state: 'listening', answer: 'I can show you how.' }}
+          initialExpanded={false}
+        />
+      </I18nProvider>,
+    );
+    expect(replyHtml).toContain('data-testid="deepdive-orb-pill"');
+    expect(replyHtml).toContain('data-testid="deepdive-pill-stop"');
+
+    // Showcase renders the 5-state strip matching Kai's approved reference.
+    const prevWindow = (globalThis as any).window;
+    (globalThis as any).window = {
+      location: { search: '?window=skydive&dd_showcase=1' },
+    };
+    try {
+      const showcaseHtml = renderToStaticMarkup(
+        <I18nProvider>
+          <DeepDiveWindow />
+        </I18nProvider>,
+      );
+      for (const st of ['idle', 'open', 'listening', 'acting', 'reply']) {
+        expect(showcaseHtml).toContain(`data-hud-state="${st}"`);
+      }
+      expect(showcaseHtml).toContain('Ask DeepDive');
+      expect(showcaseHtml).toContain('Opening settings');
+      expect(showcaseHtml).toContain('I can show you how.');
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = prevWindow;
+    }
+
+    // Light and Dark theme selectors both exist cleanly for expanded HUD and waveform.
+    const css = readFileSync('src/styles/deepDive.css', 'utf8');
+    expect(css).toContain("[data-theme='light'] .deepdive:not(.dd-setup)");
+    expect(css).toContain("html:not([data-theme='light']).skydive-window-mode .deepdive:not(.dd-setup)");
+    expect(css).toContain("[data-theme='dark'] .dd-mic-wave i");
+    expect(css).toContain('.dd-agent-press.is-secondary');
+  });
 });

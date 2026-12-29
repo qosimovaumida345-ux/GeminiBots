@@ -1,4 +1,4 @@
-import {describe,expect,it} from 'vitest';
+import {describe,expect,it,vi} from 'vitest';
 import {geminiKeyPool,groqKeyPool} from '../src/keyPool.js';
 import {
   DEEPDIVE_FLASH,
@@ -329,6 +329,162 @@ describe('DeepDive routing with controlled HTTP',()=>{
   });
   expect(r.provider).toBe('groq_free');
   expect(r.upstreamModel).toBe('qwen/qwen3.8-27b');
+ });
+ it('falls back across cloudflare_ai models (gemma-4 -> llama-4-scout) on 503 during rapid DeepDive vision turns',async()=>{
+  groqKeyPool.reset();geminiKeyPool.reset();
+  const breaker=new ProviderCircuitBreaker();
+  const calls:Array<{url:string;model:string;hasKwargs:boolean}>=[];
+  const r=await dispatchMultiProviderChat({
+    env:{...cfg,CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
+    breaker,
+    requestedModel:'skydive-auto',
+    effectiveEffort:'off',
+    hasImages:true,
+    body:{deepdive:true,messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/jpeg;base64,AAAA'}}]}]},
+    fetchFn:async(url,init)=>{
+      const body=JSON.parse(String(init?.body||'{}'));
+      calls.push({url:String(url),model:body.model,hasKwargs:'chat_template_kwargs' in body});
+      if(body.model==='@cf/google/gemma-4-26b-a4b-it'){
+        return new Response('overloaded',{status:503});
+      }
+      return Response.json({choices:[{message:{content:'scout ok'},finish_reason:'stop'}]});
+    },
+  });
+  expect(r.upstreamResp?.status).toBe(200);
+  expect(r.provider).toBe('cloudflare_ai');
+  expect(r.upstreamModel).toBe('@cf/meta/llama-4-scout-17b-16e-instruct');
+  expect(r.failoverCount).toBe(1);
+  expect(breaker.isOpen('cloudflare_ai')).toBe(false);
+  expect(calls).toEqual([
+    {
+      url:'https://api.cloudflare.com/client/v4/accounts/acc_test/ai/v1/chat/completions',
+      model:'@cf/google/gemma-4-26b-a4b-it',
+      hasKwargs:true,
+    },
+    {
+      url:'https://api.cloudflare.com/client/v4/accounts/acc_test/ai/v1/chat/completions',
+      model:'@cf/meta/llama-4-scout-17b-16e-instruct',
+      hasKwargs:false,
+    },
+  ]);
+ });
+ it('advances rapid DeepDive vision failover on 503/504/429 without blocking healthy providers',async()=>{
+  groqKeyPool.reset();geminiKeyPool.reset();
+  const breaker=new ProviderCircuitBreaker();
+  const seen:Array<{host:string;model:string}>=[];
+  const env={
+    ...cfg,
+    CLOUDFLARE_ACCOUNT_ID:'acc_test',
+    CLOUDFLARE_API_TOKEN:'cf_test',
+    ZAI_API_KEY:'zai_fixture',
+    DEEPDIVE_ZAI_VERIFIED:'1',
+    NVIDIA_NIM_API_KEY:'nvapi_fixture',
+    OPENCODE_API_KEY:'oc_fixture',
+  };
+  const visionBody={deepdive:true,messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/jpeg;base64,AAAA'}}]}]};
+
+  const r1=await dispatchMultiProviderChat({
+    env,breaker,requestedModel:'skydive-auto',effectiveEffort:'off',hasImages:true,body:visionBody,
+    fetchFn:async(url,init)=>{
+      const u=String(url);
+      const parsed=JSON.parse(String(init?.body||'{}'));
+      const model=u.includes('googleapis.com')?'gemini-3.5-flash-lite':String(parsed.model||'');
+      seen.push({host:new URL(u).hostname,model});
+      if(u.includes('api.cloudflare.com')){
+        return new Response('cf fail',{status:model==='@cf/google/gemma-4-26b-a4b-it'?503:504});
+      }
+      if(u.includes('api.groq.com')){
+        return new Response('rate limited',{status:429,headers:{'retry-after':'10'}});
+      }
+      return Response.json({candidates:[{content:{parts:[{text:'gemini ok'}]}}],usageMetadata:{promptTokenCount:1,candidatesTokenCount:1,totalTokenCount:2}});
+    },
+  });
+  expect(r1.upstreamResp?.status).toBe(200);
+  expect(r1.provider).toBe('gemini_free');
+  expect(r1.upstreamModel).toBe('gemini-3.5-flash-lite');
+  expect(r1.failoverCount).toBe(3);
+  expect(seen).toEqual([
+    {host:'api.cloudflare.com',model:'@cf/google/gemma-4-26b-a4b-it'},
+    {host:'api.cloudflare.com',model:'@cf/meta/llama-4-scout-17b-16e-instruct'},
+    {host:'api.groq.com',model:'qwen/qwen3.8-27b'},
+    {host:'generativelanguage.googleapis.com',model:'gemini-3.5-flash-lite'},
+  ]);
+  expect(breaker.isOpen('groq_free')).toBe(true);
+  expect(breaker.isOpen('cloudflare_ai')).toBe(false);
+  expect(breaker.isOpen('gemini_free')).toBe(false);
+  expect(breaker.isOpen('nvidia_nim')).toBe(false);
+
+  // Fresh breaker: 429 on cloudflare_ai skips second CF model immediately and advances
+  // through groq_free (503) -> gemini_free (504) -> zai_free (503) -> nvidia_nim (200).
+  // opencode remains excluded on deepdive turns.
+  groqKeyPool.reset();geminiKeyPool.reset();
+  const breaker2=new ProviderCircuitBreaker();
+  const seenHosts:string[]=[];
+  const r2=await dispatchMultiProviderChat({
+    env,breaker:breaker2,requestedModel:'skydive-auto',effectiveEffort:'off',hasImages:true,body:visionBody,
+    fetchFn:async(url)=>{
+      const u=String(url);
+      const host=new URL(u).hostname;
+      seenHosts.push(host);
+      if(u.includes('api.cloudflare.com')) return new Response('cf 429',{status:429});
+      if(u.includes('api.groq.com')) return new Response('groq 503',{status:503});
+      if(u.includes('googleapis.com')) return new Response('gem 504',{status:504});
+      if(u.includes('api.z.ai')) return new Response('zai 503',{status:503});
+      return Response.json({choices:[{message:{content:'nim ok'},finish_reason:'stop'}]});
+    },
+  });
+  expect(r2.upstreamResp?.status).toBe(200);
+  expect(r2.provider).toBe('nvidia_nim');
+  expect(seenHosts).toEqual([
+    'api.cloudflare.com',
+    'api.groq.com',
+    'generativelanguage.googleapis.com',
+    'api.z.ai',
+    'integrate.api.nvidia.com',
+  ]);
+  expect(breaker2.isOpen('cloudflare_ai')).toBe(true);
+  expect(breaker2.isOpen('groq_free')).toBe(false);
+  expect(breaker2.isOpen('gemini_free')).toBe(false);
+  expect(breaker2.isOpen('zai_free')).toBe(false);
+  expect(breaker2.isOpen('nvidia_nim')).toBe(false);
+ });
+ it('uses 18s dispatch deadline and 6.5s per-attempt timeout on rapid DeepDive turns',async()=>{
+  const timeouts:number[]=[];
+  const realSetTimeout=globalThis.setTimeout;
+  const timeoutSpy=vi.spyOn(globalThis,'setTimeout').mockImplementation(((fn:TimerHandler,ms?:number,...args:any[])=>{
+    if(typeof ms==='number') timeouts.push(ms);
+    return realSetTimeout(fn,ms,...args);
+  }) as typeof setTimeout);
+  let now=1_800_000_000_000;
+  let calls=0;
+  const nowSpy=vi.spyOn(Date,'now').mockImplementation(()=>now);
+  try{
+    const r=await dispatchMultiProviderChat({
+      env:{CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
+      breaker:new ProviderCircuitBreaker(),
+      requestedModel:'skydive-auto',
+      effectiveEffort:'off',
+      hasImages:true,
+      nowMs:now,
+      body:{deepdive:true,messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/jpeg;base64,AAAA'}}]}]},
+      fetchFn:async()=>{
+        calls++;
+        if(calls===1){
+          now+=16_000;
+          return new Response('transient 503',{status:503});
+        }
+        return Response.json({choices:[{message:{content:'within 18s deadline'},finish_reason:'stop'}]});
+      },
+    });
+    expect(r.upstreamResp?.status).toBe(200);
+    expect(calls).toBe(2);
+    expect(r.upstreamModel).toBe('@cf/meta/llama-4-scout-17b-16e-instruct');
+    expect(timeouts).toContain(6500);
+    expect(timeouts).toContain(2000);
+  }finally{
+    timeoutSpy.mockRestore();
+    nowSpy.mockRestore();
+  }
  });
  it('does not commit rapid/off stream on reasoning-only deltas before visible content or tool call',async()=>{
   const enc=new TextEncoder();

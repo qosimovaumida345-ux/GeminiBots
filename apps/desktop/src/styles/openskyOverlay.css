@@ -79,12 +79,12 @@
 }
 
 .dd-mark-answer {
-  background: rgba(17, 19, 24, 0.94);
+  background: rgba(11, 14, 18, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 14px;
+  border-radius: 20px;
   box-shadow:
     0 12px 30px -6px var(--dd-shadow),
-    0 2px 10px rgba(0, 0, 0, 0.22);
+    0 2px 10px rgba(0, 0, 0, 0.28);
   color: var(--dd-text);
   font-family: var(--dd-font);
   font-size: var(--dd-size-answer);
@@ -94,7 +94,7 @@
   max-width: min(460px, calc(100vw - 32px));
   overflow: hidden;
   overflow-wrap: anywhere;
-  padding: 10px 16px;
+  padding: 9px 18px;
   pointer-events: none;
   position: absolute;
   white-space: pre-wrap;
@@ -130,12 +130,12 @@
 .dd-svg-halo {
   animation: dd-stroke-draw 280ms var(--dd-ease-out) forwards;
   fill: none;
-  stroke: rgba(3, 12, 28, 0.45);
+  stroke: rgba(3, 12, 28, 0.34);
   stroke-dasharray: 1;
   stroke-dashoffset: 1;
   stroke-linecap: round;
   stroke-linejoin: round;
-  stroke-width: 6.5;
+  stroke-width: 5.5;
   pointer-events: none;
 }
 
@@ -151,12 +151,22 @@
   stroke-dashoffset: 1;
   stroke-linecap: round;
   stroke-linejoin: round;
-  stroke-width: 3.5;
+  stroke-width: 3.2;
+}
+
+.dd-svg-arrow {
+  animation-duration: 320ms;
+  filter: drop-shadow(0 1px 4px rgba(5, 150, 105, 0.38)) drop-shadow(0 0 1.2px var(--dd-outline));
+  stroke: #059669;
+  stroke-width: 3;
 }
 
 .dd-svg-circle {
   animation-duration: 340ms;
-  stroke-width: 3.2;
+  fill: rgba(16, 185, 129, 0.08);
+  filter: drop-shadow(0 0 8px rgba(52, 211, 153, 0.38)) drop-shadow(0 0 1.5px var(--dd-outline));
+  stroke: #10B981;
+  stroke-width: 2.8;
 }
 
 @keyframes dd-stroke-draw {

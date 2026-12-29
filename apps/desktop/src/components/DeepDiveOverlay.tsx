@@ -171,6 +171,37 @@ const SKYDIVE_DEMO_MARKS: DeepDiveAnnotation[] = [
   },
 ];
 
+/**
+ * Build a smooth quadratic Bezier SVG path arcing cleanly from (x1, y1) to (x2, y2)
+ * so arrows bow gracefully like Kai's approved "Open Display" reference cue.
+ */
+export function computeCurvedArrowPath(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): { d: string; cx: number; cy: number } {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len = Math.hypot(dx, dy);
+  if (len < 1) {
+    return { d: `M ${x1} ${y1} Q ${x1} ${y1} ${x2} ${y2}`, cx: x1, cy: y1 };
+  }
+  const mx = (x1 + x2) / 2;
+  const my = (y1 + y2) / 2;
+  // Prefer upward arch (negative SVG Y normal) so arrows stay legible above target labels.
+  let nx = -dy / len;
+  let ny = dx / len;
+  if (ny > 0.01 || (Math.abs(ny) <= 0.01 && nx < 0)) {
+    nx = -nx;
+    ny = -ny;
+  }
+  const bend = Math.min(48, Math.max(14, len * 0.22));
+  const cx = Math.round((mx + nx * bend) * 10) / 10;
+  const cy = Math.round((my + ny * bend) * 10) / 10;
+  return { d: `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`, cx, cy };
+}
+
 function estimateTextBox(text: string, maxWidth = 460, fontSize = 16): { width: number; height: number } {
   const safeMax = Math.max(120, maxWidth);
   const avgCharW = fontSize * 0.56;
@@ -648,7 +679,7 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
   const hasVisibleMarks = marks.length > 0;
   if (!showOrb && !hasVisibleMarks && !heardLabel) return null;
 
-  const arrowDefs: Array<{ id: string; color: string }> = [];
+  const arrowDefs: Array<{ id: string; color: string; stroke: string }> = [];
   const svgElements: React.ReactNode[] = [];
   const domElements: React.ReactNode[] = [];
   const regionOffsets: Record<string, number> = {};
@@ -746,25 +777,44 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
       const isArrow = kind === 'arrow';
       const markerId = isArrow ? `dd-arrow-head-${idx}` : '';
       if (isArrow) {
-        arrowDefs.push({ id: markerId, color: safeColor || '#10B981' });
+        arrowDefs.push({
+          id: markerId,
+          color: safeColor || '#10B981',
+          stroke: safeColor || '#059669',
+        });
+        const curve = computeCurvedArrowPath(seg.x1, seg.y1, seg.x2, seg.y2);
+        svgElements.push(
+          <g key={key} className="dd-svg-mark-group">
+            <path className="dd-svg-halo" d={curve.d} pathLength={1} />
+            <path
+              className="dd-svg-arrow"
+              data-testid="dd-annotation-arrow"
+              data-annotation-kind="arrow"
+              d={curve.d}
+              pathLength={1}
+              markerEnd={`url(#${markerId})`}
+              style={safeColor ? { stroke: safeColor } : undefined}
+            />
+          </g>,
+        );
+      } else {
+        svgElements.push(
+          <g key={key} className="dd-svg-mark-group">
+            <line className="dd-svg-halo" x1={seg.x1} y1={seg.y1} x2={seg.x2} y2={seg.y2} pathLength={1} />
+            <line
+              className="dd-svg-line"
+              data-testid="dd-annotation-line"
+              data-annotation-kind="line"
+              x1={seg.x1}
+              y1={seg.y1}
+              x2={seg.x2}
+              y2={seg.y2}
+              pathLength={1}
+              style={safeColor ? { stroke: safeColor } : undefined}
+            />
+          </g>,
+        );
       }
-      svgElements.push(
-        <g key={key} className="dd-svg-mark-group">
-          <line className="dd-svg-halo" x1={seg.x1} y1={seg.y1} x2={seg.x2} y2={seg.y2} pathLength={1} />
-          <line
-            className={isArrow ? 'dd-svg-arrow' : 'dd-svg-line'}
-            data-testid={isArrow ? 'dd-annotation-arrow' : 'dd-annotation-line'}
-            data-annotation-kind={kind}
-            x1={seg.x1}
-            y1={seg.y1}
-            x2={seg.x2}
-            y2={seg.y2}
-            pathLength={1}
-            markerEnd={isArrow ? `url(#${markerId})` : undefined}
-            style={safeColor ? { stroke: safeColor } : undefined}
-          />
-        </g>,
-      );
       if (annText) {
         const captionSize = estimateTextBox(annText, Math.min(360, vw - 32), 14);
         const caption = computeCaptionLayout(seg.bounds, captionSize, vw, vh, 12, 8);
@@ -911,16 +961,16 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
                   key={def.id}
                   id={def.id}
                   viewBox="0 0 12 12"
-                  refX="9"
+                  refX="8.8"
                   refY="6"
-                  markerWidth="7"
-                  markerHeight="7"
+                  markerWidth="7.5"
+                  markerHeight="7.5"
                   orient="auto-start-reverse"
                 >
                   <path
-                    d="M 1 1.5 L 10.5 6 L 1 10.5 L 3.2 6 Z"
+                    d="M 1.8 2 L 10.2 6 L 1.8 10 L 3.8 6 Z"
                     fill={def.color}
-                    stroke="rgba(242, 251, 255, 0.88)"
+                    stroke={def.stroke}
                     strokeWidth="0.9"
                     strokeLinejoin="round"
                   />
@@ -938,7 +988,12 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
           data-testid="deepdive-agent-pointer"
           style={{ transform: `translate3d(${hotspotX}px,${hotspotY}px,0)` }}
         >
-          {showPulse && <span className="dd-agent-press" key={clickAtMs} />}
+          {showPulse && (
+            <>
+              <span className="dd-agent-press" key={clickAtMs} aria-hidden="true" />
+              <span className="dd-agent-press is-secondary" key={`${clickAtMs}-outer`} aria-hidden="true" />
+            </>
+          )}
           <div style={{ transform: `scale(${hotspotX > vw - 36 ? -1 : 1},${hotspotY > vh - 36 ? -1 : 1})` }}>
             <svg
               className={showPulse ? 'is-pressed' : ''}

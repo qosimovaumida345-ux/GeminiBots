@@ -6850,45 +6850,55 @@ pub async fn smart_connect_browser_for_bot(
                 }
             }
         }
-        if let Some((native_family, native_dir, port, ws_path)) =
-            discover_active_native_devtools().await
+        let passive_roots: Vec<(String, PathBuf)> = default_discovery_roots()
+            .into_iter()
+            .map(|r| (r.family, r.user_data_dir))
+            .collect();
+        if let Some((native_family, native_dir, port, ws_path, is_connected)) =
+            discover_native_devtools_passive_in_roots(&passive_roots).await
         {
-            if check_tcp_port_alive_async(port).await && probe_cdp_endpoint(port, Some(&ws_path)).await {
-                let norm_native = normalize_path_cmp(&native_dir);
-                if let Some(p) = profiles
-                    .iter()
-                    .find(|p| normalize_path_cmp(Path::new(&p.user_data_dir)) == norm_native)
-                    .or_else(|| {
-                        profiles.iter().find(|p| {
-                            p.is_detected
-                                && p.browser_family.as_deref() == Some(native_family.as_str())
-                        })
+            let norm_native = normalize_path_cmp(&native_dir);
+            if let Some(p) = profiles
+                .iter()
+                .find(|p| normalize_path_cmp(Path::new(&p.user_data_dir)) == norm_native)
+                .or_else(|| {
+                    profiles.iter().find(|p| {
+                        p.is_detected
+                            && p.browser_family.as_deref() == Some(native_family.as_str())
                     })
-                {
-                    let perm = evaluate_bot_browser_permission(db, &active_bot_id, &p.id)
-                        .unwrap_or_else(|_| "ask".into());
-                    if perm == "deny" {
-                        mgr.revoke_profile_session_allow(&active_bot_id, &p.id);
-                        return Ok(deny_response(p));
-                    }
-                    let allowed_now = grant_session_allow
-                        || perm == "allow"
-                        || mgr.is_profile_session_allowed_for_bot(&active_bot_id, &p.id);
-                    if !allowed_now {
-                        let (eff, st) = compute_permission_projection(&perm, None, &p.id, false);
-                        return Ok(json!({
-                            "ok": true,
-                            "connected": false,
-                            "needs_session_permission": true,
-                            "bot_id": active_bot_id,
-                            "desired": perm,
-                            "effective": eff,
-                            "status": st,
-                            "profile": p.to_summary(),
-                            "profiles": profiles.iter().map(|x| x.to_summary()).collect::<Vec<_>>(),
-                            "message": format!("Allow '{active_bot_id}' to connect to Chrome profile '{}' once for this session?", p.name),
-                        }));
-                    }
+                })
+            {
+                let perm = evaluate_bot_browser_permission(db, &active_bot_id, &p.id)
+                    .unwrap_or_else(|_| "ask".into());
+                if perm == "deny" {
+                    mgr.revoke_profile_session_allow(&active_bot_id, &p.id);
+                    return Ok(deny_response(p));
+                }
+                let allowed_now = grant_session_allow
+                    || perm == "allow"
+                    || mgr.is_profile_session_allowed_for_bot(&active_bot_id, &p.id);
+                if !allowed_now {
+                    let (eff, st) = compute_permission_projection(&perm, None, &p.id, false);
+                    return Ok(json!({
+                        "ok": true,
+                        "connected": false,
+                        "needs_session_permission": true,
+                        "bot_id": active_bot_id,
+                        "desired": perm,
+                        "effective": eff,
+                        "status": st,
+                        "profile": p.to_summary(),
+                        "profiles": profiles.iter().map(|x| x.to_summary()).collect::<Vec<_>>(),
+                        "message": format!("Allow '{active_bot_id}' to connect to Chrome profile '{}' once for this session?", p.name),
+                    }));
+                }
+                let endpoint_ready = if is_connected {
+                    true
+                } else {
+                    check_tcp_port_alive_async(port).await
+                        && probe_cdp_endpoint(port, Some(&ws_path)).await
+                };
+                if endpoint_ready {
                     mgr.allow_profile_for_bot_session(&active_bot_id, &p.id);
                     let opened = open_browser_session(
                         db,
@@ -8703,5 +8713,64 @@ mod tests {
         assert_eq!(blocked["effective"], "deny");
         assert_eq!(blocked["status"], "denied");
         assert!(!mgr.is_profile_session_allowed_for_bot("direct_model", "prof_deny_test"));
+    }
+
+    #[tokio::test]
+    async fn rediscovery_preserves_allow_permission_and_ask_does_not_probe_devtools() {
+        use std::io::Write;
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let mgr = BrowserCdpManager::new();
+        let ud = dir.path().join("ChromeUserData");
+        let def_dir = ud.join("Default");
+        std::fs::create_dir_all(&def_dir).unwrap();
+        std::fs::write(def_dir.join("Preferences"), r#"{"profile":{"name":"Work"}}"#).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut f = std::fs::File::create(ud.join("DevToolsActivePort")).unwrap();
+        writeln!(f, "{port}").unwrap();
+        writeln!(f, "/devtools/browser/test-no-probe").unwrap();
+        drop(f);
+
+        let roots = vec![BrowserDiscoveryRoot {
+            family: "chrome".into(),
+            user_data_dir: ud.clone(),
+            executable_path: None,
+        }];
+        clear_passive_listener_cache();
+        let first = discover_local_browser_profiles_in_roots(&db, &roots).await.unwrap();
+        assert_eq!(first.len(), 1);
+        let pid = first[0].id.clone();
+
+        // Persist `allow` and verify re-discovery keeps exact profile ID and permission.
+        set_bot_browser_permission(&db, "direct_model", &pid, "allow", "user").unwrap();
+        let second = discover_local_browser_profiles_in_roots(&db, &roots).await.unwrap();
+        assert_eq!(second[0].id, pid);
+        assert_eq!(
+            evaluate_bot_browser_permission(&db, "direct_model", &pid).unwrap(),
+            "allow"
+        );
+
+        // Switching to `ask` must stop before any TCP/WS probe.
+        set_bot_browser_permission(&db, "direct_model", &pid, "ask", "user").unwrap();
+        let ask_res = smart_connect_browser_for_bot(
+            &db,
+            &mgr,
+            Some("direct_model"),
+            Some(&pid),
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ask_res["connected"], false);
+        assert_eq!(ask_res["needs_session_permission"], true);
+
+        match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("rediscovery/ask must never dial DevTools TCP/WS, got: {other:?}"),
+        }
     }
 }

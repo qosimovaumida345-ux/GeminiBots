@@ -140,7 +140,7 @@ function readCloudServiceVersion(): string {
   } catch {
     // Fallback when deployed outside the monorepo root
   }
-  return '1.7.1';
+  return '1.7.2';
 }
 
 const CLOUD_SERVICE_VERSION = readCloudServiceVersion();

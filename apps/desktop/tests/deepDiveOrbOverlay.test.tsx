@@ -579,7 +579,7 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
         }}
       />,
     );
-    expect(negHtml).toMatch(/data-testid="dd-annotation-arrow"[^>]*x1="800"[^>]*y1="200"[^>]*x2="200"[^>]*y2="50"/);
+    expect(negHtml).toMatch(/data-testid="dd-annotation-arrow"[^>]*d="M 800 200 Q [\d.-]+ [\d.-]+ 200 50"/);
     expect(negHtml).toMatch(/data-testid="dd-annotation-line"[^>]*x1="700"[^>]*y1="150"[^>]*x2="400"[^>]*y2="75"/);
     expect(negHtml).toContain('stroke:#22d3ee');
 

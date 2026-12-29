@@ -1388,7 +1388,7 @@ export async function dispatchMultiProviderChat(params: {
     }
   }
   const dispatchStartMs = Date.now();
-  const deadline = dispatchStartMs + (rapid ? 15_000 : deep ? 40_000 : 25_000);
+  const deadline = dispatchStartMs + (rapid ? 18_000 : deep ? 40_000 : 25_000);
   let lastWafBlocked = false;
 
   for (let pIdx = 0; pIdx < candidateProviders.length; pIdx++) {
@@ -1453,7 +1453,11 @@ export async function dispatchMultiProviderChat(params: {
     if (rapid && provider === 'gemini_free' && !usableOverride) {
       models = [...DEEPDIVE_FLASH];
     }
-    if (deepdive || (rapid && provider === 'gemini_free')) models = models.slice(0, 1);
+    if (deepdive && provider === 'cloudflare_ai') {
+      models = models.slice(0, 2);
+    } else if (deepdive || (rapid && provider === 'gemini_free')) {
+      models = models.slice(0, 1);
+    }
     for (let mIdx = 0; mIdx < models.length; mIdx++) {
       const modelId = models[mIdx];
       const hasMoreModels = mIdx + 1 < models.length;
@@ -1500,7 +1504,7 @@ export async function dispatchMultiProviderChat(params: {
           }
           params.signal.addEventListener('abort', onOuterAbort, { once: true });
         }
-        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, rapid ? 5500 : deep ? 12_000 : 8_000);
+        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, rapid ? 6500 : deep ? 12_000 : 8_000);
         const attemptTimer = setTimeout(() => {
           attemptController.abort(new Error(`Upstream attempt timed out after ${attemptTimeoutMs}ms`));
         }, attemptTimeoutMs);
