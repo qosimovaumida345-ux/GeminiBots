@@ -301,8 +301,8 @@ export function humanizeBackendNote(note: string): string {
 }
 
 export function resolveVoiceStartThreshold(startThreshold?: number | null): number {
-  const raw = typeof startThreshold === 'number' && Number.isFinite(startThreshold) ? startThreshold : 0.0065;
-  return Math.max(0.0045, Math.min(0.018, raw));
+  const raw = typeof startThreshold === 'number' && Number.isFinite(startThreshold) ? startThreshold : 0.009;
+  return Math.max(0.0055, Math.min(0.018, raw));
 }
 
 type CalibrationStep = 'idle' | 'ambient' | 'enroll_1' | 'enroll_2' | 'enroll_3' | 'verify';
@@ -1864,7 +1864,7 @@ function DeepDiveWindowInner({
       setHint(current => current === 'stt_loading' ? '' : current);
       const ctrl = await startLiveVadCapture({
         oneTurn: false,
-        silenceThreshold: threshold, continueThreshold:threshold*.52, minSpeechMs:120,
+        silenceThreshold: threshold, continueThreshold:threshold*.52, minSpeechMs:220,
         localOnly: working,
         onSpeechStart:()=>{
           const seq=++phrase;

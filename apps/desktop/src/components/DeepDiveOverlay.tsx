@@ -24,6 +24,7 @@ import {
   type DeepDiveAnnotation,
   type DeepDiveOverlayPayload,
 } from '../lib/deepDive';
+import { playAgentClickSfx } from '../lib/overlaySfx';
 import '../styles/openskyOverlay.css';
 import '../styles/deepDive.css';
 
@@ -575,6 +576,18 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
   const effectiveNow = nowMs ?? clock;
   const clickAtMs = payload?.click_at_ms ?? null;
   const showPulse = isFreshClickPulse(clickAtMs, effectiveNow, 650);
+  const lastSfxClickRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (nowMs !== undefined || !showPulse || typeof clickAtMs !== 'number' || clickAtMs <= 0) return;
+    if (typeof window !== 'undefined') {
+      const qs = new URLSearchParams(window.location.search);
+      if (qs.has('demo') || qs.has('showcase')) return;
+    }
+    if (lastSfxClickRef.current === clickAtMs) return;
+    lastSfxClickRef.current = clickAtMs;
+    playAgentClickSfx('click');
+  }, [clickAtMs, nowMs, showPulse]);
 
   useEffect(() => {
     if (nowMs !== undefined) return;
@@ -990,6 +1003,7 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
         >
           {showPulse && (
             <>
+              <span className="dd-agent-spotlight" key={`${clickAtMs}-spot`} aria-hidden="true" />
               <span className="dd-agent-press" key={clickAtMs} aria-hidden="true" />
               <span className="dd-agent-press is-secondary" key={`${clickAtMs}-outer`} aria-hidden="true" />
             </>

@@ -847,6 +847,108 @@ pub struct LiveFrameCache {
     pub captured_at: Option<std::time::Instant>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentCursorEntry {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub color: String,
+    pub x: i32,
+    pub y: i32,
+    pub action: String,
+    pub click_at_ms: u64,
+    #[serde(default)]
+    pub label: String,
+    pub updated_at_ms: u64,
+}
+
+pub fn resolve_agent_cursor_color(agent_name: &str) -> String {
+    let lower = agent_name.trim().to_ascii_lowercase();
+    if lower.contains("spark") {
+        return "#00E5A0".to_string();
+    }
+    if lower.contains("planner") || lower.contains("koordinator") || lower.contains("coord") {
+        return "#8B5CF6".to_string();
+    }
+    if lower.contains("executor") || lower.contains("builder") {
+        return "#3B82F6".to_string();
+    }
+    if lower.contains("reviewer") || lower.contains("qa") {
+        return "#F59E0B".to_string();
+    }
+    if lower.contains("researcher") {
+        return "#EC4899".to_string();
+    }
+    if lower.contains("releaser") {
+        return "#14B8A6".to_string();
+    }
+    if lower.contains("deepdive") || lower.contains("skydive") {
+        return "#10B981".to_string();
+    }
+    const PALETTE: &[&str] = &[
+        "#06B6D4", "#F97316", "#A855F7", "#22C55E", "#EF4444", "#EAB308", "#6366F1", "#EC4899",
+    ];
+    let mut hash: u32 = 2166136261;
+    for b in lower.bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    PALETTE[(hash as usize) % PALETTE.len()].to_string()
+}
+
+fn upsert_agent_cursor_vec(
+    cursors: &mut Vec<AgentCursorEntry>,
+    agent_name: &str,
+    x: i32,
+    y: i32,
+    action: &str,
+    label: &str,
+    now_ms: u64,
+) {
+    let clean_name = if agent_name.trim().is_empty() {
+        "Gemini"
+    } else {
+        agent_name.trim()
+    };
+    let agent_id = clean_name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let id = if agent_id.is_empty() { "gemini".into() } else { agent_id };
+    cursors.retain(|c| now_ms.saturating_sub(c.updated_at_ms) <= 10_000);
+    let is_click = matches!(action, "click" | "right_click" | "double_click");
+    if let Some(existing) = cursors.iter_mut().find(|c| c.agent_id == id) {
+        existing.agent_name = clean_name.to_string();
+        existing.color = resolve_agent_cursor_color(clean_name);
+        existing.x = x;
+        existing.y = y;
+        existing.action = action.to_string();
+        if is_click {
+            existing.click_at_ms = now_ms;
+        }
+        existing.label = label.chars().take(48).collect();
+        existing.updated_at_ms = now_ms;
+    } else {
+        cursors.push(AgentCursorEntry {
+            agent_id: id,
+            agent_name: clean_name.to_string(),
+            color: resolve_agent_cursor_color(clean_name),
+            x,
+            y,
+            action: action.to_string(),
+            click_at_ms: if is_click { now_ms } else { 0 },
+            label: label.chars().take(48).collect(),
+            updated_at_ms: now_ms,
+        });
+        if cursors.len() > 8 {
+            let drain = cursors.len() - 8;
+            cursors.drain(0..drain);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotComputerState {
     pub active: bool,
@@ -948,6 +1050,8 @@ pub struct BotComputerState {
     pub last_dhash: u64,
     #[serde(default)]
     pub vision_skipped: bool,
+    #[serde(default)]
+    pub agent_cursors: Vec<AgentCursorEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1022,6 +1126,8 @@ pub struct BotComputerOverlayState {
     pub caption: Option<OverlayCaption>,
     #[serde(default)]
     pub captions: Vec<OverlayCaption>,
+    #[serde(default)]
+    pub agent_cursors: Vec<AgentCursorEntry>,
 }
 
 impl From<&BotComputerState> for BotComputerOverlayState {
@@ -1092,6 +1198,12 @@ impl From<&BotComputerState> for BotComputerOverlayState {
             pending_steer_count: s.pending_steer_count,
             caption: active_caption,
             captions: live_captions,
+            agent_cursors: s
+                .agent_cursors
+                .iter()
+                .filter(|c| now_ms.saturating_sub(c.updated_at_ms) <= 10_000)
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -1386,6 +1498,7 @@ impl Default for BotComputerState {
             captions: Vec::new(),
             last_dhash: 0,
             vision_skipped: false,
+            agent_cursors: Vec::new(),
         }
     }
 }
@@ -1787,6 +1900,7 @@ pub struct BotDesktopManager {
     pub steer_pending: Arc<AtomicBool>,
     steer_queue: Arc<Mutex<VecDeque<SteerInstruction>>>,
     pub(crate) controlling_run: Arc<Mutex<Option<String>>>,
+    pub desktop_action_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl BotDesktopManager {
@@ -1811,6 +1925,7 @@ impl BotDesktopManager {
             last_uia_markdown: Arc::new(Mutex::new(String::new())),
             steer_pending: Arc::new(AtomicBool::new(false)),
             controlling_run: Arc::new(Mutex::new(None)),
+            desktop_action_lock: Arc::new(tokio::sync::Mutex::new(())),
             steer_queue: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
         }
     }
@@ -3021,16 +3136,63 @@ impl BotDesktopManager {
         action_badge: Option<&str>,
     ) -> BotComputerState {
         self.update_state(|s| {
+            let now_ms = now_epoch_ms();
             s.cursor_x = cursor_x;
             s.cursor_y = cursor_y;
             s.screen_cursor_x = screen_cursor_x;
             s.screen_cursor_y = screen_cursor_y;
             if matches!(cursor_action, "click" | "right_click" | "double_click") {
-                s.click_at_ms = now_epoch_ms();
+                s.click_at_ms = now_ms;
             }
             s.cursor_action = cursor_action.to_string();
             if let Some(badge) = action_badge {
                 s.action_badge = badge.to_string();
+            }
+            if screen_cursor_x != 0 || screen_cursor_y != 0 {
+                let bot = s.active_bot_name.clone();
+                let label = action_badge.unwrap_or(cursor_action).to_string();
+                upsert_agent_cursor_vec(
+                    &mut s.agent_cursors,
+                    &bot,
+                    screen_cursor_x,
+                    screen_cursor_y,
+                    cursor_action,
+                    &label,
+                    now_ms,
+                );
+            }
+        })
+    }
+
+    pub fn upsert_agent_cursor(
+        &self,
+        agent_name: &str,
+        screen_x: i32,
+        screen_y: i32,
+        action: &str,
+        label: &str,
+    ) -> BotComputerState {
+        self.update_state(|s| {
+            upsert_agent_cursor_vec(
+                &mut s.agent_cursors,
+                agent_name,
+                screen_x,
+                screen_y,
+                action,
+                label,
+                now_epoch_ms(),
+            );
+        })
+    }
+
+    pub fn clear_agent_cursors(&self, agent_name: Option<&str>) -> BotComputerState {
+        self.update_state(|s| {
+            if let Some(name) = agent_name {
+                let lower = name.trim().to_ascii_lowercase();
+                s.agent_cursors
+                    .retain(|c| c.agent_name.to_ascii_lowercase() != lower);
+            } else {
+                s.agent_cursors.clear();
             }
         })
     }
@@ -3084,6 +3246,13 @@ impl BotDesktopManager {
                 s.cursor_action = "plan".into();
             } else if is_terminal {
                 s.cursor_action = "idle".into();
+                if let Some(bn) = bot_name {
+                    let lower = bn.trim().to_ascii_lowercase();
+                    s.agent_cursors
+                        .retain(|c| c.agent_name.to_ascii_lowercase() != lower);
+                } else {
+                    s.agent_cursors.clear();
+                }
             }
         })
     }
@@ -3113,6 +3282,7 @@ impl BotDesktopManager {
             self.stop_skydive_live_feed();
             self.clear_ephemeral_frame();
             self.clear_agent_cursor_tracking();
+            self.clear_agent_cursors(None);
             self.clear_annotations();
             return self.close_session().await;
         }
@@ -5390,7 +5560,12 @@ pub fn normalize_virtual_screen_coord(coord: i32, origin: i32, extent: i32) -> i
     if offset <= 0 { return 0; }
     if offset >= pixels - 1 { return 65535; }
     (((offset * 2 + 1) * 32768) / pixels) as i32
+}
 
+#[inline]
+pub fn is_pointer_within_tolerance(actual: (i32, i32), target: (i32, i32), max_delta: i32) -> bool {
+    let tol = max_delta.max(0);
+    (actual.0 - target.0).abs() <= tol && (actual.1 - target.1).abs() <= tol
 }
 
 pub fn is_frame_all_black_grid(pixels: &[u8], width: u32, height: u32) -> bool {
@@ -9353,10 +9528,14 @@ mod win32_desktop {
                 return Err(format_win32_input_error("Real OS SetCursorPos final"));
             }
             let mut actual = POINT { x: 0, y: 0 };
-            if GetCursorPos(&mut actual) == 0 || (actual.x, actual.y) != (screen_x, screen_y) {
+            if GetCursorPos(&mut actual) == 0
+                || !is_pointer_within_tolerance((actual.x, actual.y), (screen_x, screen_y), 2)
+            {
                 let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(screen_x, screen_y);
                 actual = POINT { x: 0, y: 0 };
-                if GetCursorPos(&mut actual) == 0 || (actual.x, actual.y) != (screen_x, screen_y) {
+                if GetCursorPos(&mut actual) == 0
+                    || !is_pointer_within_tolerance((actual.x, actual.y), (screen_x, screen_y), 2)
+                {
                     return Err(anyhow!(
                         "Cancelled: pointer did not reach ({screen_x}, {screen_y}), got ({}, {})",
                         actual.x,
@@ -9364,6 +9543,22 @@ mod win32_desktop {
                     ));
                 }
             }
+            // Emit a real Win32 virtual-desk MOUSEEVENTF_MOVE event so Roblox (WINDOWSCLIENT),
+            // Unity/Unreal, and Chromium register hover/MouseEnter before button-down.
+            let game_move_inp = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: normalize_virtual_screen_coord(screen_x, vx, vw),
+                        dy: normalize_virtual_screen_coord(screen_y, vy, vh),
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        time: 0,
+                        dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                    },
+                },
+            };
+            let _ = SendInput(1, &game_move_inp, std::mem::size_of::<INPUT>() as i32);
             if let Some(n) = notifier {
                 n.record_agent_cursor_pos(actual.x, actual.y);
                 if action == "move_cursor" {
@@ -9457,7 +9652,7 @@ mod win32_desktop {
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(22));
+                    std::thread::sleep(Duration::from_millis(28));
                     let send_one = |flags: u32, data: u32| -> u32 {
                         let inp = make_btn(flags, data);
                         SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32)
@@ -9500,7 +9695,7 @@ mod win32_desktop {
                             let mut rg = MouseReleaseGuard {
                                 release_flag: (s1 == 1).then_some(MOUSEEVENTF_LEFTUP),
                             };
-                            hold_sleep(34, "during left click hold", s1 == 1)?;
+                            hold_sleep(42, "during left click hold", s1 == 1)?;
                             rg.release_flag = None;
                             let s2 = send_one(MOUSEEVENTF_LEFTUP, 0);
                             (s1 + s2, 2u32)
@@ -9529,7 +9724,7 @@ mod win32_desktop {
                             let mut rg = MouseReleaseGuard {
                                 release_flag: (s1 == 1).then_some(MOUSEEVENTF_RIGHTUP),
                             };
-                            hold_sleep(34, "during right click hold", s1 == 1)?;
+                            hold_sleep(42, "during right click hold", s1 == 1)?;
                             rg.release_flag = None;
                             let s2 = send_one(MOUSEEVENTF_RIGHTUP, 0);
                             (s1 + s2, 2u32)
@@ -15265,5 +15460,18 @@ mod tests {
         assert_eq!(launch_poll_timeout_ms("vscode"), 5500);
         assert_eq!(launch_poll_timeout_ms("discord"), 5500);
         assert_eq!(launch_poll_timeout_ms("notepad"), 3800);
+    }
+
+    #[test]
+    fn game_pointer_tolerance_and_virtual_coord_normalization_work() {
+        assert!(is_pointer_within_tolerance((500, 300), (500, 300), 2));
+        assert!(is_pointer_within_tolerance((502, 298), (500, 300), 2));
+        assert!(!is_pointer_within_tolerance((503, 300), (500, 300), 2));
+        assert!(!is_pointer_within_tolerance((500, 303), (500, 300), 2));
+        // Negative multi-monitor virtual desktop origin maps cleanly to [0, 65535].
+        assert_eq!(normalize_virtual_screen_coord(-1920, -1920, 3840), 0);
+        assert_eq!(normalize_virtual_screen_coord(1919, -1920, 3840), 65535);
+        let mid = normalize_virtual_screen_coord(0, -1920, 3840);
+        assert!(mid > 32700 && mid < 32850, "unexpected mid coord: {mid}");
     }
 }

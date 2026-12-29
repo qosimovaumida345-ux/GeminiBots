@@ -411,6 +411,64 @@ describe('R1 Smooth 1.2x Cursor Overlay specs, (0,0) visibility & CSS invariants
     );
     expect(zeroHtml).not.toContain('data-testid="computer-overlay-cursor"');
     expect(zeroHtml).not.toContain('data-testid="cursor-click-ripple"');
+    expect(zeroHtml).not.toContain('data-testid="multi-agent-cursor"');
+
+    // Multi-agent silent computer_use renders distinct color-coded Skydive cursors + badges + colored click ripple
+    const multiNow = Date.now();
+    const multiHtml = renderToStaticMarkup(
+      React.createElement(ComputerOverlay, {
+        initialState: {
+          active: true,
+          phase: 'executing',
+          mon_x: 0,
+          mon_y: 0,
+          mon_scale: 1,
+          agent_cursors: [
+            {
+              agent_id: 'spark',
+              agent_name: 'Spark',
+              color: '#00E5A0',
+              x: 240,
+              y: 190,
+              action: 'click',
+              click_at_ms: multiNow,
+              label: 'Opening Chrome',
+              updated_at_ms: multiNow,
+            },
+            {
+              agent_id: 'executor',
+              agent_name: 'Executor',
+              color: '#3B82F6',
+              x: 620,
+              y: 340,
+              action: 'type',
+              click_at_ms: 0,
+              label: 'Editing code',
+              updated_at_ms: multiNow,
+            },
+            {
+              agent_id: 'reviewer',
+              agent_name: 'Reviewer',
+              color: '#F59E0B',
+              x: 940,
+              y: 220,
+              action: 'move',
+              click_at_ms: 0,
+              label: 'Checking tests',
+              updated_at_ms: multiNow,
+            },
+          ],
+        },
+      }),
+    );
+    expect(multiHtml.match(/data-testid="multi-agent-cursor"/g)).toHaveLength(3);
+    expect(multiHtml).toContain('data-agent-color="#00E5A0"');
+    expect(multiHtml).toContain('data-agent-color="#3B82F6"');
+    expect(multiHtml).toContain('data-agent-color="#F59E0B"');
+    expect(multiHtml).toContain('Opening Chrome');
+    expect(multiHtml).toContain('Editing code');
+    expect(multiHtml).toContain('Checking tests');
+    expect(multiHtml).toContain('dd-multi-agent-ripple');
   });
 
   it('enforces native pointer ownership, one-shot ripple, and WebView2-safe Pet dock styling in studio.css', () => {

@@ -13,10 +13,10 @@ import {
 import { I18nProvider } from '../src/lib/i18n';
 
 describe('DeepDiveWindow v1.5.9 voice resilience, waveform & error visibility', () => {
-  it('uses calibrated startThreshold in [0.0045, 0.018] without clamping down to 0.0055', () => {
-    expect(resolveVoiceStartThreshold(undefined)).toBe(0.0065);
-    expect(resolveVoiceStartThreshold(null)).toBe(0.0065);
-    expect(resolveVoiceStartThreshold(0.002)).toBe(0.0045);
+  it('uses calibrated v1.7.4 anti-click startThreshold in [0.0055, 0.018] with 0.009 default', () => {
+    expect(resolveVoiceStartThreshold(undefined)).toBe(0.009);
+    expect(resolveVoiceStartThreshold(null)).toBe(0.009);
+    expect(resolveVoiceStartThreshold(0.002)).toBe(0.0055);
     expect(resolveVoiceStartThreshold(0.0092)).toBe(0.0092);
     expect(resolveVoiceStartThreshold(0.014)).toBe(0.014);
     expect(resolveVoiceStartThreshold(0.05)).toBe(0.018);

@@ -1,8 +1,52 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type { ComputerAnnotation, OverlayCaption } from '../lib/runtime';
 import { detectRuntimeConnection } from '../lib/runtime';
 import { isTauriDesktop } from '../lib/platform';
+import { playAgentClickSfx } from '../lib/overlaySfx';
+
+export interface AgentCursorEntry {
+  agent_id: string;
+  agent_name: string;
+  color: string;
+  x: number;
+  y: number;
+  action: string;
+  click_at_ms?: number;
+  label?: string;
+  updated_at_ms?: number;
+}
+
+const SKYDIVE_AGENT_CURSOR_PATH =
+  'M 1.3 7.5 C -0.2 3.1 2.8 -0.4 7.2 1.2 L 22.6 6.8 C 27.0 8.4 26.8 13.6 22.2 14.9 C 18.4 16.0 15.8 18.8 14.6 22.8 C 13.3 27.3 8.1 27.4 6.6 23.0 Z';
+
+export function resolveAgentCursorColor(agentName?: string): string {
+  const lower = (agentName || '').trim().toLowerCase();
+  if (lower.includes('spark')) return '#00E5A0';
+  if (lower.includes('planner') || lower.includes('koordinator') || lower.includes('coord')) return '#8B5CF6';
+  if (lower.includes('executor') || lower.includes('builder')) return '#3B82F6';
+  if (lower.includes('reviewer') || lower.includes('qa')) return '#F59E0B';
+  if (lower.includes('researcher')) return '#EC4899';
+  if (lower.includes('releaser')) return '#14B8A6';
+  if (lower.includes('deepdive') || lower.includes('skydive')) return '#10B981';
+  const palette = ['#06B6D4', '#F97316', '#A855F7', '#22C55E', '#EF4444', '#EAB308', '#6366F1', '#EC4899'];
+  let hash = 2166136261;
+  for (let i = 0; i < lower.length; i += 1) {
+    hash ^= lower.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return palette[hash % palette.length];
+}
+
+function isLightAccentColor(color: string): boolean {
+  const hex = color.trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(hex)) return false;
+  const r = parseInt(hex.slice(0, 2), 16);
+  const g = parseInt(hex.slice(2, 4), 16);
+  const b = parseInt(hex.slice(4, 6), 16);
+  // Relative sRGB luminance approximation; mint (#00E5A0 ~0.60), green (#22C55E), amber (#F59E0B), and yellow (#EAB308) read sharper with dark ink.
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.52;
+}
 
 export interface ComputerOverlayState {
   active?: boolean;
@@ -58,6 +102,7 @@ export interface ComputerOverlayState {
   verified_text?: string;
   verification_ok?: boolean | null;
   updated_at?: string;
+  agent_cursors?: AgentCursorEntry[];
 }
 
 function isClickCursorAction(action?: string): boolean {
@@ -179,6 +224,52 @@ function readInitialOverlayState(initialState?: ComputerOverlayState): ComputerO
   const params = new URLSearchParams(window.location.search);
   const phase = params.get('phase') || 'idle';
   const rawGlow = params.get('glow');
+  if (params.get('ma_demo') === '1') {
+    const nowMs = Date.now();
+    return {
+      active: true,
+      phase: 'executing',
+      glow_mode: 'none',
+      mon_x: 0,
+      mon_y: 0,
+      mon_scale: 1,
+      agent_cursors: [
+        {
+          agent_id: 'spark',
+          agent_name: 'Spark',
+          color: resolveAgentCursorColor('Spark'),
+          x: 200,
+          y: 220,
+          action: 'click',
+          click_at_ms: nowMs,
+          label: 'Opening Chrome',
+          updated_at_ms: nowMs,
+        },
+        {
+          agent_id: 'executor',
+          agent_name: 'Executor',
+          color: resolveAgentCursorColor('Executor'),
+          x: 420,
+          y: 350,
+          action: 'type',
+          click_at_ms: 0,
+          label: 'Editing code',
+          updated_at_ms: nowMs,
+        },
+        {
+          agent_id: 'reviewer',
+          agent_name: 'Reviewer',
+          color: resolveAgentCursorColor('Reviewer'),
+          x: 610,
+          y: 200,
+          action: 'move',
+          click_at_ms: 0,
+          label: 'Checking tests',
+          updated_at_ms: nowMs,
+        },
+      ],
+    };
+  }
   const glow: 'none' | 'blue' =
     rawGlow === 'none'
       ? 'none'
@@ -220,6 +311,7 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
   );
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
   const [deepDiveActive, setDeepDiveActive] = useState<boolean>(false);
+  const seenClickKeysRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     document.documentElement.classList.add('overlay-window-mode');
     document.body.classList.add('overlay-window-mode');
@@ -372,9 +464,22 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
     typeof overlay.click_at_ms === 'number' &&
     overlay.click_at_ms > 0 &&
     Date.now() - overlay.click_at_ms < 600;
+  const activeAgentCursors = !deepDiveActive && Array.isArray(overlay.agent_cursors)
+    ? overlay.agent_cursors.filter(
+        (c) =>
+          c &&
+          Number.isFinite(c.x) &&
+          Number.isFinite(c.y) &&
+          (!c.updated_at_ms || nowTickMs - c.updated_at_ms <= 10000),
+      )
+    : [];
   const isOverlayVisible =
     !deepDiveActive &&
-    (Boolean(overlay.active) || showCaption || activeAnnotations.length > 0 || showClick);
+    (Boolean(overlay.active) ||
+      showCaption ||
+      activeAnnotations.length > 0 ||
+      showClick ||
+      activeAgentCursors.length > 0);
 
   useEffect(() => {
     const now = Date.now();
@@ -409,6 +514,60 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
       for (const id of timeouts) window.clearTimeout(id);
     };
   }, [overlay.annotations, overlay.caption]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (new URLSearchParams(window.location.search).get('ma_demo') !== '1') return;
+    let settleId: number | null = null;
+    const intervalId = window.setInterval(() => {
+      const ts = Date.now();
+      setNowTickMs(ts);
+      setOverlay((prev) => ({
+        ...prev,
+        agent_cursors: (prev.agent_cursors || []).map((c, idx) => ({
+          ...c,
+          updated_at_ms: ts,
+          click_at_ms: idx === 0 ? ts : c.click_at_ms,
+        })),
+      }));
+      if (settleId !== null) window.clearTimeout(settleId);
+      settleId = window.setTimeout(() => setNowTickMs(Date.now()), 620);
+    }, 1800);
+    return () => {
+      window.clearInterval(intervalId);
+      if (settleId !== null) window.clearTimeout(settleId);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || deepDiveActive) return;
+    if (new URLSearchParams(window.location.search).get('ma_demo') === '1') return;
+    const seen = seenClickKeysRef.current;
+    if (seen.size > 120) seen.clear();
+    const now = Date.now();
+    if (showClick && typeof overlay.click_at_ms === 'number' && overlay.click_at_ms > 0) {
+      const key = `legacy:${overlay.click_at_ms}`;
+      if (!seen.has(key) && now - overlay.click_at_ms < 600) {
+        seen.add(key);
+        const a = (overlay.cursor_action || 'click').toLowerCase();
+        playAgentClickSfx(
+          a === 'double_click' ? 'double_click' : a === 'right_click' ? 'right_click' : 'click',
+        );
+      }
+    }
+    for (const c of activeAgentCursors) {
+      if (typeof c.click_at_ms === 'number' && c.click_at_ms > 0 && now - c.click_at_ms < 600) {
+        const key = `${c.agent_id || c.agent_name}:${c.click_at_ms}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          const a = (c.action || 'click').toLowerCase();
+          playAgentClickSfx(
+            a === 'double_click' ? 'double_click' : a === 'right_click' ? 'right_click' : 'click',
+          );
+        }
+      }
+    }
+  }, [activeAgentCursors, deepDiveActive, overlay.click_at_ms, overlay.cursor_action, showClick]);
 
   if (!isOverlayVisible) {
     return null;
@@ -678,6 +837,82 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
           style={{ left: cssX, top: cssY }}
         />
       )}
+
+      {activeAgentCursors.map((c) => {
+        const px = snapZero((c.x - annotOriginX) / annotDpr);
+        const py = snapZero((c.y - annotOriginY) / annotDpr);
+        const color = c.color || resolveAgentCursorColor(c.agent_name);
+        const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280;
+        const flipLeft = px > vw - 180;
+        const badgeTextColor = isLightAccentColor(color) ? '#052018' : '#ffffff';
+        const clickFresh =
+          typeof c.click_at_ms === 'number' &&
+          c.click_at_ms > 0 &&
+          nowTickMs - c.click_at_ms < 600;
+        return (
+          <div
+            key={c.agent_id || c.agent_name}
+            className="dd-multi-agent-pointer"
+            data-testid="multi-agent-cursor"
+            data-agent-name={c.agent_name}
+            data-agent-color={color}
+            style={{
+              transform: `translate3d(${px}px, ${py}px, 0)`,
+            }}
+            aria-hidden="true"
+          >
+            {clickFresh && (
+              <>
+                <span
+                  key={`${c.click_at_ms}-spot`}
+                  className="dd-multi-agent-spotlight"
+                  style={{
+                    borderColor: color,
+                    boxShadow: `0 0 0 2px ${color}33, 0 0 18px ${color}55`,
+                  }}
+                />
+                <span
+                  key={c.click_at_ms}
+                  className="dd-multi-agent-ripple"
+                  style={{ borderColor: color }}
+                />
+                <span
+                  key={`${c.click_at_ms}-outer`}
+                  className="dd-multi-agent-ripple is-outer"
+                  style={{ borderColor: color }}
+                />
+              </>
+            )}
+            <svg
+              className={`dd-multi-agent-svg ${clickFresh ? 'is-pressed' : ''}`}
+              width="30"
+              height="30"
+              viewBox="-4 -4 34 34"
+              fill="none"
+            >
+              <path
+                d={SKYDIVE_AGENT_CURSOR_PATH}
+                fill={color}
+                stroke="#ffffff"
+                strokeWidth="2.4"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+            </svg>
+            <div
+              className={`dd-multi-agent-tag ${flipLeft ? 'is-flip-left' : ''}`}
+              style={{
+                background: color,
+                color: badgeTextColor,
+                boxShadow: `0 4px 14px ${color}55, 0 0 0 1px rgba(255,255,255,0.82)`,
+              }}
+            >
+              <strong>{c.agent_name}</strong>
+              {c.label && <span>{c.label}</span>}
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 };

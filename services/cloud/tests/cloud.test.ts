@@ -132,7 +132,7 @@ describe('Cloud API: Auth, Tenant Isolation, Stripe Billing & Durable Scheduler'
   it('distinguishes /healthz and /readyz and enforces entitled models', async () => {
     const h = await app.inject({ method: 'GET', url: '/healthz' });
     expect(h.statusCode).toBe(200);
-    expect(h.json().version).toBe('1.7.3');
+    expect(h.json().version).toBe('1.7.4');
     const r = await app.inject({ method: 'GET', url: '/readyz' });
     expect(r.statusCode).toBe(200);
 
@@ -2339,6 +2339,9 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       'cloudflare_ai',
       'zai_free',
       'groq_free',
+      'cerebras_free',
+      'sambanova_free',
+      'mistral_free',
       'opencode',
     ]);
     for (const models of [...Object.values(OPENCODE_MODEL_MAP), catalog.nvidia_nim, catalog.opencode]) {
@@ -2718,6 +2721,9 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         'cloudflare_ai',
         'zai_free',
         'groq_free',
+        'cerebras_free',
+        'sambanova_free',
+        'mistral_free',
         'opencode',
       ]);
 
@@ -2763,6 +2769,9 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         'cloudflare_ai',
         'zai_free',
         'groq_free',
+        'cerebras_free',
+        'sambanova_free',
+        'mistral_free',
         'opencode',
       ]);
       expect(healedConfig.disabled_providers).toEqual([]);

@@ -14,6 +14,100 @@ export interface ActiveVoiceCapture {
   getLevel?: () => number;
 }
 
+export interface VadFrameStats {
+  rms: number;
+  peak: number;
+  crestFactor: number;
+  zcr: number;
+  impulsive: boolean;
+}
+
+/**
+ * Classifies a raw PCM frame so impulsive mouse clicks, mechanical key taps,
+ * and high-frequency hiss never trigger speech capture.
+ */
+export function analyzeVadFrame(samples: Float32Array, _sampleRate = 16000): VadFrameStats {
+  const n = samples.length;
+  if (n === 0) {
+    return { rms: 0, peak: 0, crestFactor: 0, zcr: 0, impulsive: true };
+  }
+  let sumSq = 0;
+  let peak = 0;
+  let crossings = 0;
+  let prev = Number.isFinite(samples[0]) ? samples[0] : 0;
+  for (let i = 0; i < n; i += 1) {
+    const s = Number.isFinite(samples[i]) ? samples[i] : 0;
+    sumSq += s * s;
+    const abs = Math.abs(s);
+    if (abs > peak) peak = abs;
+    if (i > 0 && ((prev >= 0 && s < 0) || (prev < 0 && s >= 0))) {
+      crossings += 1;
+    }
+    prev = s;
+  }
+  const rms = Math.sqrt(sumSq / n);
+  const crestFactor = peak / Math.max(rms, 1e-6);
+  const zcr = n > 1 ? crossings / (n - 1) : 0;
+  const impulsive = crestFactor > 4.2 || zcr > 0.36;
+  return { rms, peak, crestFactor, zcr, impulsive };
+}
+
+/**
+ * Rejects trimmed 16 kHz PCM clips that consist only of mouse clicks,
+ * double-clicks, isolated keyboard clacks, or broadband high-frequency hiss.
+ * Evaluated BEFORE high-pass filtering so low-frequency / steady test signals pass cleanly.
+ */
+export function isImpulsiveNoiseClip(samples16k: Float32Array, sampleRate = 16000): boolean {
+  if (samples16k.length === 0) return true;
+  const peak = computePeakAmplitude(samples16k);
+  if (peak < 0.003) return true;
+
+  const frameLen = Math.max(1, Math.round(sampleRate * 0.01));
+  const numFrames = Math.ceil(samples16k.length / frameLen);
+  const frameRms = new Float32Array(numFrames);
+  const frameZcr = new Float32Array(numFrames);
+  for (let f = 0; f < numFrames; f += 1) {
+    const start = f * frameLen;
+    const end = Math.min(samples16k.length, start + frameLen);
+    const len = Math.max(1, end - start);
+    let sumSq = 0;
+    let crossings = 0;
+    let prev = Number.isFinite(samples16k[start]) ? samples16k[start] : 0;
+    for (let i = start; i < end; i += 1) {
+      const s = Number.isFinite(samples16k[i]) ? samples16k[i] : 0;
+      sumSq += s * s;
+      if (i > start && ((prev >= 0 && s < 0) || (prev < 0 && s >= 0))) {
+        crossings += 1;
+      }
+      prev = s;
+    }
+    frameRms[f] = Math.sqrt(sumSq / len);
+    frameZcr[f] = len > 1 ? crossings / (len - 1) : 0;
+  }
+
+  const gate = Math.max(0.002, peak * 0.10);
+  let activeFrames = 0;
+  let activeSqSum = 0;
+  let activeZcrSum = 0;
+  for (let f = 0; f < numFrames; f += 1) {
+    if (frameRms[f] >= gate) {
+      activeFrames += 1;
+      activeSqSum += frameRms[f] * frameRms[f];
+      activeZcrSum += frameZcr[f];
+    }
+  }
+  if (activeFrames === 0) return true;
+
+  const activeRms = Math.sqrt(activeSqSum / activeFrames);
+  const activeZcr = activeZcrSum / activeFrames;
+  const crest = peak / Math.max(activeRms, 1e-6);
+
+  if (activeFrames <= 11 && (crest > 3.8 || activeZcr > 0.28)) return true;
+  if (activeFrames <= 16 && crest > 5.8) return true;
+  if (activeZcr > 0.38) return true;
+  return false;
+}
+
 export function computePeakAmplitude(samples: Float32Array): number {
   let peak = 0;
   for (let i = 0; i < samples.length; i++) {
@@ -887,7 +981,8 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     if (options.oneTurn && committed) return;
     const vadMs = Math.max(0,Date.now()-endedAt);
     const durationMs = endedAt - speechStartedAt;
-    const enough = inSpeech && voiced >= 2;
+    const minVoicedFrames = minSpeechMs >= 200 && durationMs < 400 ? 3 : 2;
+    const enough = inSpeech && voiced >= minVoicedFrames;
     if (!enough || durationMs < minSpeechMs) {
       if(inSpeech) options.onDiscard?.();
       resetUtteranceState();
@@ -901,6 +996,10 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
       return;
     }
     const trimmed16k = trimSpeechSilence(raw16k, 16000);
+    if (isImpulsiveNoiseClip(trimmed16k, 16000)) {
+      options.onDiscard?.();
+      return;
+    }
     const filtered16k = applyHighPass80Hz(trimmed16k);
     const normalized = normalizeSoftVoiceSamples(filtered16k);
     const pcm16 = floatToPcm16(normalized);
@@ -923,12 +1022,8 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
 
   const handleAudioFrame = (input: Float32Array) => {
     if (!active || paused) return;
-    let sumSq = 0;
-    for (let i = 0; i < input.length; i += 1) {
-      const s = input[i];
-      sumSq += s * s;
-    }
-    const rms = Math.sqrt(sumSq / Math.max(1, input.length));
+    const frameStats = analyzeVadFrame(input, sampleRate);
+    const rms = frameStats.rms;
     currentLevel = rms;
     options.onLevel?.(rms);
 
@@ -966,6 +1061,16 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     }
 
     if (rms >= effectiveThreshold) {
+      if (frameStats.impulsive) {
+        // Ignore mouse clicks / key taps for speech onset & tail extension, while preserving mid-sentence audio.
+        if (inSpeech) {
+          streamPcm.write(input);
+        } else {
+          preRoll.push(new Float32Array(input));
+          if (preRoll.length > VAD_PRE_ROLL_FRAMES) preRoll.shift();
+        }
+        return;
+      }
       if (inSpeech && now - lastVoiceAt > 320) pauses++;
       voiced++;
       tail = rms;

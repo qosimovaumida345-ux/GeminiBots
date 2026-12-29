@@ -11,12 +11,18 @@ import {
 } from './vertexExpress.js';
 import {
   type ApiKeyPool,
+  cerebrasKeyPool,
   geminiKeyPool,
+  getCerebrasApiKeys,
   getGeminiApiKeys,
   getGroqApiKeys,
+  getMistralApiKeys,
   getNimApiKeys,
+  getSambaNovaApiKeys,
   groqKeyPool,
+  mistralKeyPool,
   nimKeyPool,
+  sambanovaKeyPool,
   parseRateLimitDelayFromBodyMs,
   parseRateLimitDelayMs,
   parseResetDurationMs,
@@ -41,6 +47,9 @@ export type UpstreamProviderId =
   | 'gemini_free'
   | 'cloudflare_ai'
   | 'groq_free'
+  | 'cerebras_free'
+  | 'sambanova_free'
+  | 'mistral_free'
   | 'zai_free'
   | 'opencode';
 export type PublicProviderTier = 'tier2-relay' | 'tier3-core';
@@ -51,6 +60,9 @@ export const ALL_UPSTREAM_PROVIDERS: UpstreamProviderId[] = [
   'cloudflare_ai',
   'zai_free',
   'groq_free',
+  'cerebras_free',
+  'sambanova_free',
+  'mistral_free',
   'opencode',
 ];
 
@@ -60,6 +72,9 @@ export const DEFAULT_PROVIDER_RPM_LIMITS: Record<UpstreamProviderId, number> = {
   cloudflare_ai: 300,
   zai_free: 60,
   groq_free: 30,
+  cerebras_free: 120,
+  sambanova_free: 20,
+  mistral_free: 30,
   opencode: 120,
 };
 
@@ -118,6 +133,9 @@ const PROVIDER_PUBLIC_TIER: Record<UpstreamProviderId, PublicProviderTier> = {
   cloudflare_ai: 'tier2-relay',
   zai_free: 'tier2-relay',
   groq_free: 'tier2-relay',
+  cerebras_free: 'tier2-relay',
+  sambanova_free: 'tier2-relay',
+  mistral_free: 'tier2-relay',
   opencode: 'tier2-relay',
 };
 
@@ -144,6 +162,25 @@ export const GROQ_FREE_MODELS = [
   'openai/gpt-oss-20b',
 ] as const;
 export const GROQ_FREE_VISION_MODELS = ['qwen/qwen3.8-27b'] as const;
+
+export const CEREBRAS_FREE_MODELS = ['qwen-3.8-27b', 'gpt-oss-120b'] as const;
+
+export const SAMBANOVA_FREE_MODELS = [
+  'gemma-4-31B-it',
+  'gpt-oss-120b',
+  'GLM-5.3',
+  'MiniMax-M3.1-Flash',
+] as const;
+export const SAMBANOVA_FREE_VISION_MODELS = ['gemma-4-31B-it'] as const;
+
+export const MISTRAL_FREE_MODELS = [
+  'mistral-small-latest',
+  'pixtral-12b-2409',
+] as const;
+export const MISTRAL_FREE_VISION_MODELS = [
+  'mistral-small-latest',
+  'pixtral-12b-2409',
+] as const;
 
 export const ZAI_FREE_MODELS = ['GLM-4.6V-Flash', 'GLM-4.7-Flash'] as const;
 export const ZAI_FREE_VISION_MODELS = ['GLM-4.6V-Flash'] as const;
@@ -197,6 +234,21 @@ export function resolveGroqFreeModels(requestedModel: string, hasImages = false)
   return ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
 }
 
+export function resolveCerebrasFreeModels(_requestedModel: string, hasImages = false): string[] {
+  if (hasImages) return [];
+  return [...CEREBRAS_FREE_MODELS];
+}
+
+export function resolveSambaNovaFreeModels(_requestedModel: string, hasImages = false): string[] {
+  if (hasImages) return [...SAMBANOVA_FREE_VISION_MODELS];
+  return [...SAMBANOVA_FREE_MODELS];
+}
+
+export function resolveMistralFreeModels(_requestedModel: string, hasImages = false): string[] {
+  if (hasImages) return [...MISTRAL_FREE_VISION_MODELS];
+  return [...MISTRAL_FREE_MODELS];
+}
+
 export function resolveZaiFreeModels(_requestedModel: string, hasImages = false): string[] {
   if (hasImages) {
     return [...ZAI_FREE_VISION_MODELS];
@@ -224,6 +276,9 @@ export function getProviderModelCatalog(): Record<UpstreamProviderId, string[]> 
     cloudflare_ai: [...CLOUDFLARE_AI_MODELS],
     zai_free: [...ZAI_FREE_MODELS],
     groq_free: [...GROQ_FREE_MODELS],
+    cerebras_free: [...CEREBRAS_FREE_MODELS],
+    sambanova_free: [...SAMBANOVA_FREE_MODELS],
+    mistral_free: [...MISTRAL_FREE_MODELS],
     opencode: unique(Object.values(OPENCODE_MODEL_MAP).flat()),
   };
 }
@@ -784,6 +839,9 @@ export class ProviderCircuitBreaker {
       if (provider === 'nvidia_nim') nimKeyPool.reset();
       if (provider === 'gemini_free') geminiKeyPool.reset();
       if (provider === 'groq_free') groqKeyPool.reset();
+      if (provider === 'cerebras_free') cerebrasKeyPool.reset();
+      if (provider === 'sambanova_free') sambanovaKeyPool.reset();
+      if (provider === 'mistral_free') mistralKeyPool.reset();
       this.rateLimiter.reset(provider);
       return;
     }
@@ -799,6 +857,9 @@ export class ProviderCircuitBreaker {
     nimKeyPool.reset();
     geminiKeyPool.reset();
     groqKeyPool.reset();
+    cerebrasKeyPool.reset();
+    sambanovaKeyPool.reset();
+    mistralKeyPool.reset();
     this.rateLimiter.reset();
   }
 
@@ -840,6 +901,15 @@ function getProviderApiKeysAndPool(
   if (provider === 'groq_free') {
     return { keys: getGroqApiKeys(env), pool: groqKeyPool };
   }
+  if (provider === 'cerebras_free') {
+    return { keys: getCerebrasApiKeys(env), pool: cerebrasKeyPool };
+  }
+  if (provider === 'sambanova_free') {
+    return { keys: getSambaNovaApiKeys(env), pool: sambanovaKeyPool };
+  }
+  if (provider === 'mistral_free') {
+    return { keys: getMistralApiKeys(env), pool: mistralKeyPool };
+  }
   if (provider === 'nvidia_nim') {
     return { keys: getNimApiKeys(env), pool: nimKeyPool };
   }
@@ -878,6 +948,12 @@ export function getProviderBaseUrl(
     raw = env.GEMINI_OPENAI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai';
   } else if (provider === 'groq_free') {
     raw = env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1';
+  } else if (provider === 'cerebras_free') {
+    raw = env.CEREBRAS_BASE_URL || 'https://api.cerebras.ai/v1';
+  } else if (provider === 'sambanova_free') {
+    raw = env.SAMBANOVA_BASE_URL || 'https://api.sambanova.ai/v1';
+  } else if (provider === 'mistral_free') {
+    raw = env.MISTRAL_BASE_URL || 'https://api.mistral.ai/v1';
   } else if (provider === 'zai_free') {
     raw = env.ZAI_BASE_URL || 'https://api.z.ai/api/paas/v4';
   } else if (provider === 'opencode') {
@@ -959,6 +1035,9 @@ export function sanitizeProviderErrorText(raw: string, extraKeys: string[] = [])
     ...getGroqApiKeys(process.env),
     ...getGeminiApiKeys(process.env),
     ...getNimApiKeys(process.env),
+    ...getCerebrasApiKeys(process.env),
+    ...getSambaNovaApiKeys(process.env),
+    ...getMistralApiKeys(process.env),
     ...extraKeys,
   ];
   return redactSecretValues(condensed, activeSecrets)
@@ -969,14 +1048,17 @@ export function sanitizeProviderErrorText(raw: string, extraKeys: string[] = [])
     .replace(/https?:\/\/aiplatform\.googleapis\.com[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/api\.cloudflare\.com[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/api\.groq\.com[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(/https?:\/\/api\.cerebras\.ai[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(/https?:\/\/api\.sambanova\.ai[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(/https?:\/\/api\.mistral\.ai[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/api\.z\.ai[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/([?&]key=)[^&\s"']+/gi, '$1[redacted]')
-    .replace(/\b(?:AIza[0-9A-Za-z_-]{16,}|AQ\.[0-9A-Za-z._-]{16,}|gsk_[0-9A-Za-z_-]{12,}|nvapi-[0-9A-Za-z_-]{12,})\b/g, '[redacted]')
+    .replace(/\b(?:AIza[0-9A-Za-z_-]{16,}|AQ\.[0-9A-Za-z._-]{16,}|gsk_[0-9A-Za-z_-]{12,}|nvapi-[0-9A-Za-z_-]{12,}|csk-[0-9A-Za-z_-]{12,})\b/g, '[redacted]')
     .replace(
-      /RUNCRATE_API_KEY|OPENCODE_API_KEY|NVIDIA_NIM_API_KEYS|NVIDIA_NIM_API_KEY|GEMINI_API_KEYS|GEMINI_API_KEY|GOOGLE_API_KEYS|GOOGLE_API_KEY|CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID|GROQ_API_KEYS|GROQ_API_KEY|ZAI_API_KEY/g,
+      /RUNCRATE_API_KEY|OPENCODE_API_KEY|NVIDIA_NIM_API_KEYS|NVIDIA_NIM_API_KEY|GEMINI_API_KEYS|GEMINI_API_KEY|GOOGLE_API_KEYS|GOOGLE_API_KEY|CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID|GROQ_API_KEYS|GROQ_API_KEY|CEREBRAS_API_KEYS|CEREBRAS_API_KEY|SAMBANOVA_API_KEYS|SAMBANOVA_API_KEY|MISTRAL_API_KEYS|MISTRAL_API_KEY|ZAI_API_KEY/g,
       'Cloud AI service key',
     )
-    .replace(/\b(?:runcrate|opencode|nvidia[_ -]?nim|gemini_free|cloudflare_ai|groq_free|zai_free)\b/gi, 'Gemini 4 Studio');
+    .replace(/\b(?:runcrate|opencode|nvidia[_ -]?nim|gemini_free|cloudflare_ai|groq_free|cerebras_free|sambanova_free|mistral_free|zai_free)\b/gi, 'Gemini 4 Studio');
 }
 
 function buildOpenAiCompatiblePayload(
@@ -1207,6 +1289,15 @@ function isModelCapable(
   }
   if (provider === 'groq_free') {
     return (GROQ_FREE_VISION_MODELS as readonly string[]).includes(modelId);
+  }
+  if (provider === 'cerebras_free') {
+    return false;
+  }
+  if (provider === 'sambanova_free') {
+    return (SAMBANOVA_FREE_VISION_MODELS as readonly string[]).includes(modelId);
+  }
+  if (provider === 'mistral_free') {
+    return (MISTRAL_FREE_VISION_MODELS as readonly string[]).includes(modelId);
   }
   if (provider === 'zai_free') {
     return (ZAI_FREE_VISION_MODELS as readonly string[]).includes(modelId);
@@ -1472,7 +1563,12 @@ export function selectDeepDiveKeys(
   provider: UpstreamProviderId,
   allowedKeys: string[],
 ): string[] {
-  if (provider === 'groq_free') {
+  if (
+    provider === 'groq_free' ||
+    provider === 'cerebras_free' ||
+    provider === 'sambanova_free' ||
+    provider === 'mistral_free'
+  ) {
     return allowedKeys.slice(0, 3);
   }
   if (provider === 'gemini_free') {
@@ -1531,6 +1627,9 @@ export async function dispatchMultiProviderChat(params: {
         p === 'gemini_free' ||
         p === 'cloudflare_ai' ||
         p === 'groq_free' ||
+        p === 'sambanova_free' ||
+        p === 'mistral_free' ||
+        (p === 'cerebras_free' && !params.hasImages) ||
         (p === 'zai_free' && env.DEEPDIVE_ZAI_VERIFIED === '1')) &&
       Boolean(getProviderApiKey(p, env)),
   );
@@ -1696,7 +1795,17 @@ export async function dispatchMultiProviderChat(params: {
     if (deepdive) {
       // Preserve the existing initial order. Reorder measured slots only,
       // so an untried route is never assigned a synthetic latency.
-      const order: UpstreamProviderId[] = ['cloudflare_ai','groq_free','gemini_free','zai_free','nvidia_nim','opencode'];
+      const order: UpstreamProviderId[] = [
+        'cloudflare_ai',
+        'groq_free',
+        'gemini_free',
+        'sambanova_free',
+        'mistral_free',
+        'cerebras_free',
+        'zai_free',
+        'nvidia_nim',
+        'opencode',
+      ];
       candidateProviders.sort((a,b)=>order.indexOf(a)-order.indexOf(b));
       const samples = candidateProviders.map((p,i)=>({p,i,ms:params.breaker.rapidLatency(p,!!params.hasImages,effectiveNowMs)}))
         .filter(x=>x.ms!==undefined);
@@ -1753,9 +1862,15 @@ export async function dispatchMultiProviderChat(params: {
             ? resolveCloudflareAiModels(params.requestedModel, params.hasImages)
             : provider === 'groq_free'
               ? resolveGroqFreeModels(params.requestedModel, params.hasImages)
-              : provider === 'zai_free'
-                ? resolveZaiFreeModels(params.requestedModel, params.hasImages)
-                : resolveNimFallbackModels(
+              : provider === 'cerebras_free'
+                ? resolveCerebrasFreeModels(params.requestedModel, params.hasImages)
+                : provider === 'sambanova_free'
+                  ? resolveSambaNovaFreeModels(params.requestedModel, params.hasImages)
+                  : provider === 'mistral_free'
+                    ? resolveMistralFreeModels(params.requestedModel, params.hasImages)
+                    : provider === 'zai_free'
+                      ? resolveZaiFreeModels(params.requestedModel, params.hasImages)
+                      : resolveNimFallbackModels(
                     resolveNimUpstreamModel(params.requestedModel, params.hasImages),
                     params.hasImages,
                   );
@@ -1983,7 +2098,7 @@ export async function dispatchMultiProviderChat(params: {
                   headers: {
                     'x-goog-api-key': apiKey,
                     'Content-Type': 'application/json',
-                    'User-Agent': 'GeminiMinisCloud/1.7.3',
+                    'User-Agent': 'GeminiMinisCloud/1.7.4',
                     Accept: 'application/json, text/event-stream',
                   },
                   body: bodyText,
@@ -2017,7 +2132,7 @@ export async function dispatchMultiProviderChat(params: {
                 headers: {
                   Authorization: `Bearer ${apiKey}`,
                   'Content-Type': 'application/json',
-                  'User-Agent': 'GeminiMinisCloud/1.7.3',
+                  'User-Agent': 'GeminiMinisCloud/1.7.4',
                   Accept: 'application/json, text/event-stream',
                   ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
                 },

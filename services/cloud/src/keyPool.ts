@@ -365,6 +365,9 @@ export class ApiKeyPool {
 export const groqKeyPool = new ApiKeyPool();
 export const geminiKeyPool = new ApiKeyPool();
 export const nimKeyPool = new ApiKeyPool();
+export const cerebrasKeyPool = new ApiKeyPool();
+export const sambanovaKeyPool = new ApiKeyPool();
+export const mistralKeyPool = new ApiKeyPool();
 
 export function getGroqApiKeys(env: NodeJS.ProcessEnv = process.env): string[] {
   return collectEnvApiKeys(env, ['GROQ_API_KEYS'], ['GROQ_API_KEY']);
@@ -380,6 +383,18 @@ export function getGeminiApiKeys(env: NodeJS.ProcessEnv = process.env): string[]
 
 export function getNimApiKeys(env: NodeJS.ProcessEnv = process.env): string[] {
   return collectEnvApiKeys(env, ['NVIDIA_NIM_API_KEYS'], ['NVIDIA_NIM_API_KEY']);
+}
+
+export function getCerebrasApiKeys(env: NodeJS.ProcessEnv = process.env): string[] {
+  return collectEnvApiKeys(env, ['CEREBRAS_API_KEYS'], ['CEREBRAS_API_KEY']);
+}
+
+export function getSambaNovaApiKeys(env: NodeJS.ProcessEnv = process.env): string[] {
+  return collectEnvApiKeys(env, ['SAMBANOVA_API_KEYS'], ['SAMBANOVA_API_KEY']);
+}
+
+export function getMistralApiKeys(env: NodeJS.ProcessEnv = process.env): string[] {
+  return collectEnvApiKeys(env, ['MISTRAL_API_KEYS'], ['MISTRAL_API_KEY']);
 }
 
 export function redactSecretValues(text: string, keys: string[]): string {

@@ -4197,6 +4197,139 @@ fn parse_spoken_languages(v: Option<&Value>) -> Vec<&'static str> {
     spoken
 }
 
+/// Rejects WAV clips dominated by impulsive mechanical transients (mouse clicks,
+/// keyboard taps) or broadband hiss while leaving speech and tiny dummy payloads
+/// (non-WAV or < 320 samples) untouched.
+fn is_impulsive_click_or_noise_wav(audio_b64: &str) -> bool {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let Ok(bytes) = STANDARD.decode(audio_b64.trim()) else {
+        return false;
+    };
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return false;
+    }
+
+    let mut pos = 12usize;
+    let mut audio_format = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(chunk_size).min(bytes.len());
+        if chunk_id == b"fmt " && payload_end - payload_start >= 16 {
+            audio_format = u16::from_le_bytes([bytes[payload_start], bytes[payload_start + 1]]);
+            channels = u16::from_le_bytes([bytes[payload_start + 2], bytes[payload_start + 3]]);
+            sample_rate = u32::from_le_bytes([
+                bytes[payload_start + 4],
+                bytes[payload_start + 5],
+                bytes[payload_start + 6],
+                bytes[payload_start + 7],
+            ]);
+            bits_per_sample =
+                u16::from_le_bytes([bytes[payload_start + 14], bytes[payload_start + 15]]);
+        } else if chunk_id == b"data" {
+            data_slice = Some(&bytes[payload_start..payload_end]);
+        }
+        pos = payload_start
+            .saturating_add(chunk_size)
+            .saturating_add(chunk_size % 2);
+        if pos <= payload_start {
+            break;
+        }
+    }
+
+    if audio_format != 1
+        || channels == 0
+        || bits_per_sample != 16
+        || !(8_000..=48_000).contains(&sample_rate)
+    {
+        return false;
+    }
+    let Some(data) = data_slice else {
+        return false;
+    };
+    let ch = channels as usize;
+    let frame_bytes = ch * 2;
+    let total_samples = data.len() / frame_bytes;
+    if total_samples < 320 {
+        return false;
+    }
+
+    let mut mono = Vec::with_capacity(total_samples);
+    for i in 0..total_samples {
+        let base = i * frame_bytes;
+        let mut acc = 0.0f32;
+        for c in 0..ch {
+            let off = base + c * 2;
+            acc += i16::from_le_bytes([data[off], data[off + 1]]) as f32 / 32_768.0;
+        }
+        mono.push(acc / ch as f32);
+    }
+
+    let win = (sample_rate as usize / 100).max(80);
+    let mut active_frames = 0usize;
+    let mut speech_like_frames = 0usize;
+    let mut impulsive_frames = 0usize;
+    let mut hiss_frames = 0usize;
+
+    let mut offset = 0usize;
+    while offset + win <= mono.len() {
+        let frame = &mono[offset..offset + win];
+        let mut sum_sq = 0.0f32;
+        let mut peak = 0.0f32;
+        let mut crossings = 0usize;
+        let mut prev_pos = frame[0] >= 0.0;
+        for &s in frame {
+            sum_sq += s * s;
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            let cur_pos = s >= 0.0;
+            if cur_pos != prev_pos {
+                crossings += 1;
+                prev_pos = cur_pos;
+            }
+        }
+        let rms = (sum_sq / frame.len() as f32).sqrt();
+        if rms > 0.008 || peak > 0.03 {
+            active_frames += 1;
+            let crest = peak / rms.max(1e-6);
+            let zcr = crossings as f32 / frame.len() as f32;
+            let is_impulsive = crest > 4.2;
+            let is_hiss = zcr > 0.36;
+            if is_impulsive {
+                impulsive_frames += 1;
+            }
+            if is_hiss {
+                hiss_frames += 1;
+            }
+            if !is_impulsive && !is_hiss && rms > 0.008 {
+                speech_like_frames += 1;
+            }
+        }
+        offset += win;
+    }
+
+    if active_frames == 0 {
+        return false;
+    }
+    if speech_like_frames == 0 && (impulsive_frames > 0 || hiss_frames > 0) {
+        return true;
+    }
+    active_frames >= 2 && speech_like_frames <= 1 && (impulsive_frames + hiss_frames) >= active_frames - 1
+}
+
 fn format_actual_fg_label() -> String {
     let (fh, ft) = native::get_foreground_window_meta();
     if fh == 0 {
@@ -10348,6 +10481,13 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
             timing.ended_age_ms=b["ended_age_ms"].as_u64().map(|ms| ms.min(60000));
             timing.trailing_trim_ms=b["trailing_trim_ms"].as_u64().map(|ms| ms.min(60000));
             let format=match b["format"].as_str(){Some("ogg")=>"ogg",Some("wav")|None=>"wav",_=>bail!("unclear format")};
+            if format == "wav" && is_impulsive_click_or_noise_wav(&clip) {
+                timing.finish();
+                return Ok(json!({
+                    "reason": "noise",
+                    "noise_kind": "impulsive_click",
+                }));
+            }
             #[cfg(windows)]
             let local_first_uz = !listen_only
                 && format == "wav"
@@ -12906,6 +13046,61 @@ mod tests {
         assert!(parse_spoken_languages(Some(&invalid)).is_empty());
         assert!(parse_spoken_languages(Some(&json!("uz"))).is_empty());
         assert!(parse_spoken_languages(None).is_empty());
+    }
+
+    #[test]
+    fn impulsive_click_wav_gate_rejects_clicks_and_hiss_but_keeps_speech_and_tiny_dummies() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let encode_pcm16_wav = |samples: &[i16], sr: u32| -> String {
+            let data_bytes = (samples.len() * 2) as u32;
+            let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            buf.extend_from_slice(b"WAVE");
+            buf.extend_from_slice(b"fmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+            buf.extend_from_slice(&sr.to_le_bytes());
+            buf.extend_from_slice(&(sr * 2).to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&data_bytes.to_le_bytes());
+            for s in samples {
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            STANDARD.encode(buf)
+        };
+
+        // Tiny dummy payloads and non-WAV are untouched.
+        assert!(!is_impulsive_click_or_noise_wav("UklGRg=="));
+        assert!(!is_impulsive_click_or_noise_wav("not-base64!!!"));
+        assert!(!is_impulsive_click_or_noise_wav(&encode_pcm16_wav(&vec![0i16; 160], 16_000)));
+
+        // Sharp mouse click transient (2-sample spike inside 200ms silence) -> rejected.
+        let mut click = vec![0i16; 3_200];
+        click[800] = 24_000;
+        click[801] = -20_000;
+        click[802] = 10_000;
+        assert!(is_impulsive_click_or_noise_wav(&encode_pcm16_wav(&click, 16_000)));
+
+        // Broadband alternating hiss (ZCR ~ 1.0) -> rejected.
+        let hiss: Vec<i16> = (0..3_200)
+            .map(|i| if i % 2 == 0 { 4_000 } else { -4_000 })
+            .collect();
+        assert!(is_impulsive_click_or_noise_wav(&encode_pcm16_wav(&hiss, 16_000)));
+
+        // Normal voiced speech-like vowel (200Hz + 400Hz harmonics, 300ms) -> allowed.
+        let speech: Vec<i16> = (0..4_800)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                let sig = 0.25 * (2.0 * std::f32::consts::PI * 200.0 * t).sin()
+                    + 0.12 * (2.0 * std::f32::consts::PI * 400.0 * t).sin();
+                (sig * 32_767.0) as i16
+            })
+            .collect();
+        assert!(!is_impulsive_click_or_noise_wav(&encode_pcm16_wav(&speech, 16_000)));
     }
 
     #[tokio::test]

@@ -9,8 +9,8 @@ import {
 } from '../src/lib/runtime';
 
 describe('v1.0.7+ Durable Cloud Runs, Updater Polish & Offline Reconnect Auto-Sync', () => {
-  it('reads APP_VERSION dynamically from package.json (1.7.3) and provides Cloud i18n labels in EN/UZ/RU', () => {
-    expect(APP_VERSION).toBe('1.7.3');
+  it('reads APP_VERSION dynamically from package.json (1.7.4) and provides Cloud i18n labels in EN/UZ/RU', () => {
+    expect(APP_VERSION).toBe('1.7.4');
     expect(
       formatUpdateNotesSummary('# Changelog\n\n## [1.4.2] - 2026-12-14\n### Seamless Update\n- **Fixed**: Clean notes `here`.'),
     ).toBe('Seamless Update · Fixed: Clean notes here.');

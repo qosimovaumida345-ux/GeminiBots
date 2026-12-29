@@ -12,7 +12,8 @@ use crate::context::{
 };
 use crate::db::Database;
 use crate::extensions::{
-    ensure_starter_skills, find_mcp_record, load_mcp_records, load_skill_detail, scan_skills,
+    ensure_starter_skills, find_mcp_record, install_mcp_preset, install_skill_markdown,
+    list_connector_presets, load_mcp_records, load_skill_detail, scan_skills,
     search_skills_ranked, McpManager, SkillMetadata,
 };
 use crate::free_apis::{call_public_api, search_free_apis};
@@ -3223,6 +3224,41 @@ impl RunManager {
                 }),
             },
             ToolDefinition {
+                name: "create_skill".into(),
+                description: "Create or update a persistent reusable SKILL.md workflow directly from chat (global or workspace scope) so any bot can search and load it immediately.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Short slug or display name (e.g. deploy-helper)" },
+                        "description": { "type": "string", "description": "One-sentence summary of when to use the skill" },
+                        "instructions": { "type": "string", "description": "Complete markdown workflow instructions" },
+                        "scope": { "type": "string", "enum": ["global", "workspace"], "default": "global" }
+                    },
+                    "required": ["name", "description", "instructions"]
+                }),
+            },
+            ToolDefinition {
+                name: "manage_connections".into(),
+                description: "Inspect or connect MCP servers and external service connectors directly from chat (secrets redacted).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list_presets", "list_mcp_servers", "list_connectors", "add_mcp_server", "install_mcp_preset", "probe_mcp"]
+                        },
+                        "name": { "type": "string" },
+                        "preset_id": { "type": "string" },
+                        "transport": { "type": "string", "enum": ["stdio", "sse", "http"] },
+                        "command": { "type": "string" },
+                        "args": { "type": "array", "items": { "type": "string" } },
+                        "url": { "type": "string" },
+                        "env": { "type": "object" }
+                    },
+                    "required": ["action"]
+                }),
+            },
+            ToolDefinition {
                 name: "mcp_list_tools".into(),
                 description: "List connected MCP servers, their connection status, and available tool schemas (use server_name and optional query filter to inspect inputSchema before calling mcp_call)".into(),
                 parameters: json!({
@@ -4804,6 +4840,12 @@ impl RunManager {
                 "snapshot" | "reload_verify"
             );
 
+        let is_read_only_manage_conn = tool_name == "manage_connections"
+            && matches!(
+                args.get("action").and_then(|v| v.as_str()).unwrap_or("list_presets"),
+                "list_presets" | "list_mcp_servers" | "list_connectors" | "probe_mcp"
+            );
+
         let class = match tool_name {
             "read_file" | "read_file_range" if is_secret_file_read => {
                 ToolActionClass::ExternalPaidOrRelease
@@ -4859,6 +4901,8 @@ impl RunManager {
             "free_api_request" if is_read_only_api => ToolActionClass::WorkspaceRead,
             "browser_run" | "browser_step" if is_read_only_browser => ToolActionClass::WorkspaceRead,
             "computer_use" if is_read_only_computer => ToolActionClass::WorkspaceRead,
+            "manage_connections" if is_read_only_manage_conn => ToolActionClass::WorkspaceRead,
+            "manage_connections" | "create_skill" => ToolActionClass::WorkspacePatch,
             "phone_sms"
                 if args
                     .get("action")
@@ -5667,6 +5711,7 @@ impl RunManager {
         spec: WorkerTaskSpec,
         cancel_rx: watch::Receiver<bool>,
         cursor_emit: Option<(String, tokio::sync::broadcast::Sender<RunEvent>)>,
+        desktop: Option<Arc<BotDesktopManager>>,
     ) -> Value {
         let allow_write = spec.evidence.iter().any(|e| e == "__allow_write__");
         let is_review = spec.evidence.iter().any(|e| e == "__mode_review__");
@@ -5767,6 +5812,7 @@ impl RunManager {
                             },
                         ],
                         mailbox_notify: None,
+                        desktop,
                     },
                     cancel_rx,
                 )
@@ -8410,6 +8456,222 @@ impl RunManager {
                     );
                     (serde_json::to_string_pretty(&detail)?, None, None)
                 }
+                "create_skill" => {
+                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let description = args.get("description").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let instructions = args.get("instructions").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let scope = if args.get("scope").and_then(|v| v.as_str()).unwrap_or("global").eq_ignore_ascii_case("workspace") {
+                        "workspace"
+                    } else {
+                        "global"
+                    };
+                    if name.is_empty() || description.is_empty() || instructions.is_empty() {
+                        return Err(anyhow!("create_skill requires non-empty name, description, and instructions"));
+                    }
+                    let created = install_skill_markdown(
+                        &self.global_skills_dir,
+                        Some(workspace_root),
+                        scope,
+                        name,
+                        description,
+                        instructions,
+                    )?;
+                    let _ = scan_skills(&self.db, Some(workspace_root), &self.global_skills_dir)?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "skills_updated",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Created skill: {} ({scope})", created.name),
+                        None,
+                        json!({
+                            "action": "created",
+                            "skill": created,
+                        }),
+                    );
+                    (serde_json::to_string_pretty(&json!({ "ok": true, "skill": created }))?, None, None)
+                }
+                "manage_connections" => {
+                    let action = args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("list_presets")
+                        .trim()
+                        .to_ascii_lowercase();
+                    match action.as_str() {
+                        "list_presets" => {
+                            let presets = list_connector_presets();
+                            (serde_json::to_string_pretty(&json!({ "ok": true, "presets": presets }))?, None, None)
+                        }
+                        "list_mcp_servers" => {
+                            let records = load_mcp_records(&self.db, false)?;
+                            let items: Vec<Value> = records
+                                .into_iter()
+                                .map(|r| {
+                                    json!({
+                                        "id": r.id,
+                                        "name": r.name,
+                                        "transport": r.transport,
+                                        "command_or_url": r.command_or_url,
+                                        "args": r.args,
+                                        "enabled": r.enabled,
+                                        "last_status": r.last_status,
+                                        "env_keys": r.env.keys().cloned().collect::<Vec<_>>(),
+                                        "has_secret": r.secret_id.is_some(),
+                                    })
+                                })
+                                .collect();
+                            (serde_json::to_string_pretty(&json!({ "ok": true, "servers": items }))?, None, None)
+                        }
+                        "list_connectors" => {
+                            let items: Vec<Value> = self
+                                .db
+                                .conn
+                                .lock()
+                                .map_err(|_| anyhow!("DB lock"))?
+                                .prepare("SELECT provider, label, status, updated_at FROM service_connectors ORDER BY provider ASC")
+                                .and_then(|mut stmt| {
+                                    let rows = stmt.query_map([], |r| {
+                                        Ok(json!({
+                                            "provider": r.get::<_, String>(0)?,
+                                            "label": r.get::<_, String>(1)?,
+                                            "status": r.get::<_, String>(2)?,
+                                            "updated_at": r.get::<_, String>(3)?,
+                                        }))
+                                    })?;
+                                    Ok(rows.flatten().collect::<Vec<_>>())
+                                })
+                                .unwrap_or_default();
+                            (serde_json::to_string_pretty(&json!({ "ok": true, "connectors": items }))?, None, None)
+                        }
+                        "add_mcp_server" => {
+                            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                            let transport = args
+                                .get("transport")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(if args.get("url").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()) { "http" } else { "stdio" })
+                                .trim()
+                                .to_ascii_lowercase();
+                            let cmd_or_url = if transport == "stdio" {
+                                args.get("command").and_then(|v| v.as_str()).unwrap_or("").trim()
+                            } else {
+                                args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim()
+                            };
+                            if name.is_empty() || cmd_or_url.is_empty() {
+                                return Err(anyhow!("add_mcp_server requires `name` and `command` (stdio) or `url` (http/sse)"));
+                            }
+                            let args_vec: Vec<String> = args
+                                .get("args")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                                .unwrap_or_default();
+                            let mut env_map = std::collections::BTreeMap::new();
+                            if let Some(obj) = args.get("env").and_then(|v| v.as_object()) {
+                                for (k, v) in obj {
+                                    if let Some(sv) = v.as_str() {
+                                        if !k.trim().is_empty() {
+                                            env_map.insert(k.trim().to_string(), sv.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            let rec = crate::server::upsert_mcp_record_db(
+                                &self.db,
+                                name,
+                                &transport,
+                                cmd_or_url,
+                                &args_vec,
+                                &env_map,
+                                true,
+                                None,
+                            )?;
+                            let _ = self.emit_event(
+                                run_id,
+                                "connections_updated",
+                                Some(bot_name),
+                                Some(tc_id),
+                                &format!("Added MCP server: {}", rec.name),
+                                None,
+                                json!({ "action": "added", "server_id": rec.id, "name": rec.name, "transport": rec.transport }),
+                            );
+                            (serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "id": rec.id,
+                                "name": rec.name,
+                                "transport": rec.transport,
+                                "command_or_url": rec.command_or_url,
+                                "status": rec.last_status,
+                            }))?, None, None)
+                        }
+                        "install_mcp_preset" => {
+                            let preset_id = args.get("preset_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                            if preset_id.is_empty() {
+                                return Err(anyhow!("install_mcp_preset requires `preset_id`"));
+                            }
+                            let (rec, snap) = install_mcp_preset(
+                                &self.db,
+                                &self.mcp,
+                                preset_id,
+                                None,
+                                args.get("name").and_then(|v| v.as_str()),
+                                args.get("url").and_then(|v| v.as_str()),
+                            )
+                            .await
+                            .map_err(|(_code, msg)| anyhow!(msg))?;
+                            let _ = self.emit_event(
+                                run_id,
+                                "connections_updated",
+                                Some(bot_name),
+                                Some(tc_id),
+                                &format!("Installed MCP preset: {}", rec.name),
+                                None,
+                                json!({ "action": "installed_preset", "server_id": rec.id, "name": rec.name, "connected": snap.connected }),
+                            );
+                            (serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "id": rec.id,
+                                "name": rec.name,
+                                "connected": snap.connected,
+                                "tools_count": snap.tools_count,
+                                "status": snap.status,
+                            }))?, None, None)
+                        }
+                        "probe_mcp" => {
+                            let target = args
+                                .get("name")
+                                .or_else(|| args.get("preset_id"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            let rec = find_mcp_record(&self.db, target)?
+                                .ok_or_else(|| anyhow!("MCP server not found: {target}"))?;
+                            let snap = self
+                                .mcp
+                                .ensure_connected(Some(&self.db), &rec, 15_000)
+                                .await
+                                .unwrap_or_else(|e| crate::extensions::McpServerSnapshot {
+                                    id: rec.id.clone(),
+                                    name: rec.name.clone(),
+                                    connected: false,
+                                    status: "Error".into(),
+                                    tools_count: 0,
+                                    tools: Vec::new(),
+                                    last_error: Some(e.to_string()),
+                                    updated_at: chrono::Utc::now().to_rfc3339(),
+                                });
+                            (serde_json::to_string_pretty(&json!({
+                                "ok": snap.connected,
+                                "id": rec.id,
+                                "name": rec.name,
+                                "connected": snap.connected,
+                                "tools_count": snap.tools_count,
+                                "status": snap.status,
+                                "last_error": snap.last_error,
+                            }))?, None, None)
+                        }
+                        other => return Err(anyhow!("Unknown manage_connections action: '{other}'")),
+                    }
+                }
                 "mcp_list_tools" => {
                     let target = args
                         .get("server_name")
@@ -9179,6 +9441,7 @@ impl RunManager {
                             let bot_id_c = w_bot_id.clone();
                             let name_c = w_name.clone();
                             let cursor_emit_c = Some((run_id.to_string(), self.event_bus.clone()));
+                            let desktop_c = Some(self.desktop.clone());
                             join_set.spawn(async move {
                                 let out = match tokio::time::timeout(
                                     std::time::Duration::from_secs(120),
@@ -9193,6 +9456,7 @@ impl RunManager {
                                         w,
                                         cancel_c,
                                         cursor_emit_c,
+                                        desktop_c,
                                     ),
                                 )
                                 .await
@@ -9471,6 +9735,7 @@ impl RunManager {
                             spec,
                             cancel_rx.clone(),
                             Some((run_id.to_string(), self.event_bus.clone())),
+                            Some(self.desktop.clone()),
                         ),
                     );
                     let worker_out = tokio::select! {
@@ -10023,6 +10288,7 @@ impl RunManager {
                         ctx,
                         &members,
                         cancel_rx,
+                        Some(self.desktop.clone()),
                     )?;
                     (serde_json::to_string_pretty(&res)?, None, None)
                 }
@@ -10077,6 +10343,7 @@ impl RunManager {
                         verdict,
                         resume,
                         cancel_rx,
+                        Some(self.desktop.clone()),
                     )?;
                     (serde_json::to_string_pretty(&res)?, None, None)
                 }
@@ -11901,7 +12168,7 @@ impl RunManager {
                 }
                 if total_active > 0 {
                     harness_context_parts.push(format!(
-                        "On-Demand Skill Catalog: {total_active} skills installed locally. Do NOT load skills unless specifically relevant; if specialized guidance is needed, call search_skills(query) first and load_skill(name) only for the 1-2 needed skills."
+                        "On-Demand Skill Catalog: {total_active} skills installed locally. Do NOT load skills unless specifically relevant; if specialized guidance is needed, call search_skills(query) first and load_skill(name) only for the 1-2 needed skills. To create a new reusable skill from chat, call create_skill(name, description, instructions, scope). To inspect or connect MCP servers/connectors from chat, call manage_connections. For desktop/browser UI tasks requested directly in chat (no voice needed), call computer_use."
                     ));
                 }
             }
@@ -18713,6 +18980,7 @@ process.stdout.write(JSON.stringify({{
             make_spec("t_empty"),
             rx.clone(),
             None,
+            None,
         )
         .await;
         assert_eq!(out_empty["status"], "failed");
@@ -18731,6 +18999,7 @@ process.stdout.write(JSON.stringify({{
             Some(bot.clone()),
             make_spec("t_cancel"),
             rx_c,
+            None,
             None,
         )
         .await;
@@ -18787,6 +19056,7 @@ process.stdout.write(JSON.stringify({{
             make_spec("t_fail"),
             rx.clone(),
             None,
+            None,
         )
         .await;
         assert_eq!(out_fail["status"], "failed");
@@ -18802,6 +19072,7 @@ process.stdout.write(JSON.stringify({{
             Some(bot),
             make_spec("t_fb"),
             rx,
+            None,
             None,
         )
         .await;
@@ -18861,6 +19132,129 @@ process.stdout.write(JSON.stringify({{
             )
             .unwrap();
         assert_eq!(started_count, 0);
+    }
+
+    #[tokio::test]
+    async fn chat_create_skill_and_manage_connections_work_with_redacted_secrets() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("skill_ws");
+        let skills_dir = dir.path().join("global_skills");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("skill.db")).unwrap());
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("INSERT INTO conversations(id,title,created_at,updated_at) VALUES ('c_sk','T',?1,?1)", params![now]).unwrap();
+            conn.execute(
+                "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at)
+                 VALUES ('bot_sk','spark-sk','Spark','assistant','sys','balanced','[]',1,?1,?1)",
+                params![now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES ('r_sk','c_sk',?1,'bot_sk',1,'execute','auto_approve','gemini_studio','m1','g','s',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+        }
+
+        let rm = RunManager::with_dirs(db.clone(), dir.path().to_path_buf(), skills_dir.clone());
+        let (_tx, rx) = watch::channel(false);
+
+        let (created_raw, _) = rm
+            .execute_tool_call_gated(
+                "r_sk",
+                "Spark",
+                "g",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "tc_create_sk",
+                "create_skill",
+                &json!({
+                    "name": "Deploy Helper",
+                    "description": "Checks healthz before tagging a release.",
+                    "instructions": "# Deploy Helper\n1. Run tests\n2. Check /healthz",
+                    "scope": "global"
+                }),
+                rx.clone(),
+            )
+            .await
+            .unwrap();
+        let created_json: Value = serde_json::from_str(&created_raw).unwrap();
+        assert_eq!(created_json["ok"], true);
+        assert_eq!(created_json["skill"]["name"], "deploy-helper");
+        assert!(skills_dir.join("deploy-helper").join("SKILL.md").exists());
+
+        let (search_raw, _) = rm
+            .execute_tool_call_gated(
+                "r_sk",
+                "Spark",
+                "g",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "tc_search_sk",
+                "search_skills",
+                &json!({ "query": "healthz" }),
+                rx.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(search_raw.contains("deploy-helper"));
+
+        let (added_raw, _) = rm
+            .execute_tool_call_gated(
+                "r_sk",
+                "Spark",
+                "g",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "tc_add_mcp",
+                "manage_connections",
+                &json!({
+                    "action": "add_mcp_server",
+                    "name": "custom-tools",
+                    "transport": "http",
+                    "url": "http://127.0.0.1:9999/mcp",
+                    "env": { "API_TOKEN": "top-secret-value-xyz" }
+                }),
+                rx.clone(),
+            )
+            .await
+            .unwrap();
+        let added_json: Value = serde_json::from_str(&added_raw).unwrap();
+        assert_eq!(added_json["ok"], true);
+        assert!(!added_raw.contains("top-secret-value-xyz"));
+
+        let (listed_raw, _) = rm
+            .execute_tool_call_gated(
+                "r_sk",
+                "Spark",
+                "g",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "tc_list_mcp",
+                "manage_connections",
+                &json!({ "action": "list_mcp_servers" }),
+                rx,
+            )
+            .await
+            .unwrap();
+        assert!(listed_raw.contains("custom-tools"));
+        assert!(!listed_raw.contains("top-secret-value-xyz"));
+        assert!(listed_raw.contains("API_TOKEN"));
+
+        // Deterministic distinct multi-agent cursor colors
+        assert_eq!(crate::computer_use::resolve_agent_cursor_color("Spark"), "#00E5A0");
+        assert_eq!(crate::computer_use::resolve_agent_cursor_color("Executor"), "#3B82F6");
+        assert_eq!(crate::computer_use::resolve_agent_cursor_color("Reviewer"), "#F59E0B");
+        assert_ne!(
+            crate::computer_use::resolve_agent_cursor_color("Spark"),
+            crate::computer_use::resolve_agent_cursor_color("Executor")
+        );
     }
 }
 

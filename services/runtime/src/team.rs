@@ -265,6 +265,7 @@ impl AgentTeamCoordinator {
         ctx: TeamContext,
         raw_members: &[Value],
         cancel_rx: watch::Receiver<bool>,
+        desktop: Option<Arc<crate::computer_use::BotDesktopManager>>,
     ) -> Result<Value> {
         if raw_members.is_empty() {
             return Err(anyhow!("`members` array is required with at least 1 teammate"));
@@ -500,6 +501,7 @@ impl AgentTeamCoordinator {
                 mid,
                 cancel_rx.clone(),
                 std::time::Duration::from_millis(200 * idx as u64),
+                desktop.clone(),
             );
         }
 
@@ -520,6 +522,7 @@ impl AgentTeamCoordinator {
         member_id: String,
         cancel_rx: watch::Receiver<bool>,
         initial_delay: std::time::Duration,
+        desktop: Option<Arc<crate::computer_use::BotDesktopManager>>,
     ) {
         let sess_c = session.clone();
         let mid_c = member_id.clone();
@@ -590,6 +593,7 @@ impl AgentTeamCoordinator {
                         max_steps: ctx.max_worker_steps.clamp(4, 16),
                         initial_messages: w_msgs_init,
                         mailbox_notify: Some((sess_c.clone(), display_name.clone())),
+                        desktop: desktop.clone(),
                     },
                     cancel_rx.clone(),
                 ),
@@ -832,6 +836,7 @@ impl AgentTeamCoordinator {
         review_verdict: Option<&str>,
         resume_worker: bool,
         cancel_rx: watch::Receiver<bool>,
+        desktop: Option<Arc<crate::computer_use::BotDesktopManager>>,
     ) -> Result<Value> {
         let session = self.get_or_create_session(&ctx.run_id);
         let clean_target = target.trim().trim_start_matches('@').to_ascii_lowercase();
@@ -943,6 +948,7 @@ impl AgentTeamCoordinator {
                 member_id.clone(),
                 cancel_rx,
                 std::time::Duration::ZERO,
+                desktop,
             );
         }
 
@@ -1194,6 +1200,7 @@ pub struct WorkerExecInput {
     pub max_steps: usize,
     pub initial_messages: Vec<ChatMessagePayload>,
     pub mailbox_notify: Option<(Arc<Mutex<TeamSession>>, String)>,
+    pub desktop: Option<Arc<crate::computer_use::BotDesktopManager>>,
 }
 
 pub struct WorkerExecOutput {
@@ -1527,6 +1534,26 @@ pub fn worker_tool_definitions(allow_write: bool, has_team_mailbox: bool) -> Vec
                         "timeout_ms": { "type": "integer", "default": 30000 }
                     },
                     "required": ["executable"]
+                }),
+            },
+            ToolDefinition {
+                name: "computer_use".into(),
+                description: "Silently control the live Windows desktop or visible browser for delegated UI tasks with this worker's own color-coded cursor badge.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["snapshot", "list_windows", "launch_app", "attach_window", "click", "double_click", "right_click", "move_cursor", "type_text", "press_key", "hotkey", "scroll", "close"] },
+                        "app": { "type": "string" },
+                        "url": { "type": "string" },
+                        "window_title": { "type": "string" },
+                        "ref_id": { "type": "string" },
+                        "screen_x": { "type": "integer" },
+                        "screen_y": { "type": "integer" },
+                        "text": { "type": "string" },
+                        "direction": { "type": "string", "enum": ["up", "down"] },
+                        "desktop": { "type": "boolean" },
+                        "actions": { "type": "array", "items": { "type": "object" } }
+                    }
                 }),
             },
         ]);
@@ -2112,6 +2139,44 @@ async fn execute_worker_tool_call(
                 Err(er) => format!("Error: {er}"),
             }
         }
+        "computer_use" => {
+            if !input.allow_write {
+                return format!("Permission denied: {} is read-only (reviewer/researcher).", input.display_name);
+            }
+            let Some(ref desktop) = input.desktop else {
+                return "Error: desktop controller is not attached to this worker.".to_string();
+            };
+            let _guard = desktop.desktop_action_lock.lock().await;
+            let action = a.get("action").and_then(|v| v.as_str()).unwrap_or("snapshot");
+            let label = format!("@{}: {action}", input.display_name);
+            desktop.set_phase("executing", "none", &label, Some(&input.display_name));
+            let res = if a.get("actions").and_then(|v| v.as_array()).is_some() {
+                desktop
+                    .execute_batch(a)
+                    .await
+                    .map(|b| serde_json::to_string_pretty(&b).unwrap_or_default())
+            } else {
+                desktop.execute_action(a).await.map(|st| {
+                    evidence.push(format!("computer_use {action}: {}", st.active_window_title));
+                    json!({
+                        "ok": st.last_error.is_none(),
+                        "active_window": st.active_window_title,
+                        "screen_cursor_x": st.screen_cursor_x,
+                        "screen_cursor_y": st.screen_cursor_y,
+                        "last_error": st.last_error,
+                        "agent_color": crate::computer_use::resolve_agent_cursor_color(&input.display_name),
+                    })
+                    .to_string()
+                })
+            };
+            if action.eq_ignore_ascii_case("close") {
+                desktop.clear_agent_cursors(Some(&input.display_name));
+            }
+            match res {
+                Ok(out) => out,
+                Err(er) => format!("Error: {er}"),
+            }
+        }
         "send_team_message" => {
             let body = a.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
             let kind = a.get("kind").and_then(|v| v.as_str()).unwrap_or("question");
@@ -2649,6 +2714,7 @@ mod tests {
                     "owned_paths": ["frontend/**"]
                 })],
                 cancel_rx.clone(),
+                None,
             )
             .unwrap();
         assert_eq!(spawned["ok"], true);
@@ -2671,6 +2737,7 @@ mod tests {
                 Some("changes_requested"),
                 true,
                 cancel_rx.clone(),
+                None,
             )
             .unwrap();
         assert_eq!(sent["resumed_worker"], true);
@@ -2806,6 +2873,7 @@ mod tests {
                 max_steps: 4,
                 initial_messages: vec![],
                 mailbox_notify: None,
+                desktop: None,
             },
             rx,
         )
@@ -2948,6 +3016,7 @@ mod tests {
                     tool_calls: None,
                 }],
                 mailbox_notify: None,
+                desktop: None,
             },
             rx.clone(),
         )
@@ -2980,6 +3049,7 @@ mod tests {
                     tool_calls: None,
                 }],
                 mailbox_notify: None,
+                desktop: None,
             },
             rx,
         )

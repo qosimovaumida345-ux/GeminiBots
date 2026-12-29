@@ -4192,6 +4192,20 @@ export function App() {
           bytes:
             Number.isFinite(skillBytes) && skillBytes > 0 ? prev.bytes + skillBytes : prev.bytes,
         }));
+      } else if (ev.kind === 'skills_updated') {
+        setRunStatusForConv(targetConvId, (cur) => ({ ...cur, text: ev.summary }));
+        if (clientRef.current) {
+          const ws = workspaceRootRef.current?.trim();
+          const q = ws ? `?workspace_root=${encodeURIComponent(ws)}` : '';
+          void clientRef.current
+            .req<{ skills: any[] }>(`/api/skills${q}`)
+            .then((skRes) => {
+              setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
+            })
+            .catch(() => {});
+        }
+      } else if (ev.kind === 'connections_updated') {
+        setRunStatusForConv(targetConvId, (cur) => ({ ...cur, text: ev.summary }));
       } else if (ev.kind === 'approval_required') {
         const appr = ev.payload as unknown as ApprovalRequestPayload;
         if (!appr?.status || appr.status === 'pending') {

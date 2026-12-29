@@ -3378,7 +3378,7 @@ struct AddMcpBody {
     auto_link_connector: Option<bool>,
 }
 
-fn upsert_mcp_record_db(
+pub(crate) fn upsert_mcp_record_db(
     db: &Database,
     name: &str,
     transport: &str,

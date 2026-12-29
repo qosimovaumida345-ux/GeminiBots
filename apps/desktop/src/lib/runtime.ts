@@ -1,7 +1,7 @@
 declare const __APP_VERSION__: string | undefined;
 
 export const APP_VERSION =
-  typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__ ? __APP_VERSION__ : '1.7.3';
+  typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__ ? __APP_VERSION__ : '1.7.4';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -718,7 +718,16 @@ export interface CloudAdminProviderHealthItem {
   last_latency_ms: number | null;
 }
 
-export type UpstreamProviderId = 'nvidia_nim' | 'opencode';
+export type UpstreamProviderId =
+  | 'nvidia_nim'
+  | 'gemini_free'
+  | 'cloudflare_ai'
+  | 'zai_free'
+  | 'groq_free'
+  | 'cerebras_free'
+  | 'sambanova_free'
+  | 'mistral_free'
+  | 'opencode';
 
 export interface CloudAdminRoutingConfig {
   mode: 'auto' | 'pinned';

@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.7.4] - 2026-12-30
+
+### Added
+- **Silent multi-agent Computer Use with color-coded cursors (`computer_use.rs`, `team.rs`, `engine.rs`, `ComputerOverlay.tsx`, `studio.css`):** Workers with `allow_write` can invoke `computer_use` silently under a shared `desktop_action_lock` without voice or orb activation, projecting simultaneous Skydive-style pointers with deterministic per-agent colors (`Spark` `#00E5A0`, `Planner` `#8B5CF6`, `Executor` `#3B82F6`, `Reviewer` `#F59E0B`, `Researcher` `#EC4899`, `Releaser` `#14B8A6`, `DeepDive` `#10B981`), high-contrast pill badges, right-edge auto-flip, 10s TTL eviction, and per-bot/close cleanup.
+- **Tactile click SFX & zooming target spotlight animations (`overlaySfx.ts`, `ComputerOverlay.tsx`, `DeepDiveOverlay.tsx`, `studio.css`, `deepDive.css`):** Zero-dependency Web Audio studio tap synthesizer (single, double, right-click tones; `65ms` debounce; `localStorage.gm_overlay_sfx = 'off'` mute and `prefers-reduced-motion` safe) paired with zooming radial spotlight lens rings, dual-ring click ripples, and cursor press-bounce animations across single-agent and multi-agent overlays.
+- **Chat-driven Skill creation & MCP/connector management (`engine.rs`, `server.rs`, `App.tsx`):** Added `create_skill` (installs `SKILL.md`, rescans skills, emits `skills_updated`) and `manage_connections` (`list_presets`, `list_mcp_servers`, `list_connectors`, `add_mcp_server`, `install_mcp_preset`, `probe_mcp` via `McpManager::ensure_connected`, emits `connections_updated`, redacts secrets to `env_keys` + `has_secret`).
+- **3 new free-tier OpenAI-compatible cloud providers (`keyPool.ts`, `upstreamRouter.ts`, `runtime.ts`, `AdminLiveRoutingPanel.tsx`):** Plug-and-play support for `cerebras_free` (`CEREBRAS_API_KEYS`, text+tools), `sambanova_free` (`SAMBANOVA_API_KEYS`, vision+text+tools), and `mistral_free` (`MISTRAL_API_KEYS`, vision+text+tools) with multi-key `inFlight` spreading, secret redaction (including `csk-*`), and full `FALLBACK_CATALOG` typing.
+- **GPU-composited micro-animations & AUTO B1 16-pose upgrades:** Smooth pointer glide, spotlight zoom, tag pop-in, and subagent lane entrance transitions with full `reduced-motion` compliance.
+
+### Fixed
+- **Roblox / game click hit-testing & fractional DPI tolerance (`computer_use.rs`):** Emits normalized virtual-desk `SendInput(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)` after `SetCursorPos` in the `!restore_cursor` game branch so Roblox (`WINDOWSCLIENT`), Unity/Unreal, and Chromium register hover before button-down; widens game pointer verification from exact `0px` to `<=2px` (`is_pointer_within_tolerance`), raises game hover settle (`22 -> 28ms`), and extends left/right hold (`34 -> 42ms`) with RAII `MouseReleaseGuard`.
+- **Strict mouse-click, keyboard-tap & broadband hiss rejection (`voiceRecorder.ts`, `DeepDiveWindow.tsx`, `deepDive.ts`, `deepdive.rs`):** Rejects high-crest (`>4.2`) impulsive clicks/taps and high-ZCR (`>0.36`) hiss in both frontend 10ms VAD frames and Rust PCM16 WAV gating (`is_impulsive_click_or_noise_wav`), raises default voice start threshold (`0.0065 -> 0.009`, floor `0.0055`) and `minSpeechMs` (`120 -> 220`), and filters ultra-short (`<360ms`) single-letter click hallucinations.
+- **Cloud test stability & version sync (`cloudPool.test.ts`, `AdminLiveRoutingPanel.tsx`, all version manifests):** Fixed 1ms wall-clock drift on `retry_after_ms` assertion, aligned 60-request soak test threshold under continuous fault churn, fixed `buildCatalogMap` typing for all 9 providers, and bumped Android `versionCode` (`10703 -> 10704`), Runtime/Cloud User-Agents (`1.7.4`), and web release defaults.
+
 ## [1.7.3] - 2026-12-29
 
 ### Added

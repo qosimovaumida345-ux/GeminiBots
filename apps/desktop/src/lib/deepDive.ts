@@ -198,6 +198,16 @@ export function isNoiseTranscript(text: string, durationMs?: number): boolean {
   ) {
     return true;
   }
+  if (
+    typeof durationMs === 'number' &&
+    Number.isFinite(durationMs) &&
+    durationMs > 0 &&
+    durationMs < 360 &&
+    Array.from(normalizedWord).length === 1 &&
+    !/^\d$/u.test(normalizedWord)
+  ) {
+    return true;
+  }
   return false;
 }
 

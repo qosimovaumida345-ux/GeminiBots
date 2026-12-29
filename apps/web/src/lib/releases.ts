@@ -207,6 +207,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'v1.7.4 Silent Multi-Agent Colored Cursors, Tactile Click SFX & Spotlight Animations, Roblox Click Hit-Test Fix, Strict Click-Noise VAD Rejection, Chat Skills/MCP Tools & 3 New Free Cloud Providers: Adds color-coded multi-agent Skydive cursors with distinct agent badges, subtle Web Audio tactile click SFX (`gm_overlay_sfx=off` mute + reduced-motion safe), zooming target spotlight lens & press-bounce animations, fixes Roblox/game `!restore_cursor` clicks to emit virtual-desktop `MOUSEEVENTF_MOVE` with `<=2px` DPI tolerance (`28ms` hover settle, `42ms` RAII hold), tightens mouse-click/keyboard-tap noise rejection in both frontend VAD and Rust WAV gate, adds chat-driven `create_skill` & `manage_connections` tools with secret redaction, integrates `cerebras_free`, `sambanova_free`, and `mistral_free` with multi-key failover & redaction, and ships AUTO B1 16-pose procedural animation upgrades.',
   'v1.7.3 DeepDive Reliability, WAF/429 Resilience, Teamwork Fixes, Chrome Visible Launch, Mint Text HUD, Opal Light Theme & Strict CI Gates: Structured 15-code Cloud->Runtime error contract with real Retry-After/reset headers, per-key 429 cooldown isolation, X-Studio-Trace-Id correlation, bounded checkpoint retries without duplicate side effects, HTML WAF 403 non-poisoning + clean User-Agent/Accept headers + non-sticky wafBlocked, teamwork/council status propagation + self-ping guard + 250ms stagger + bounded transient retries, visible Chrome launch/restore skipping tiny helper windows, isolated tempdir CI profile test, 7.3x faster 256-pt packed real FFT voice DSP (<25ms gate intact), spacious mint-emerald multiline DeepDive text mode with waiting countdown/Cancel/Retry and Light showcase fixes, Light-mode Model Selector fix, removed dashed orbital rings behind bots, synced Opal 3-pebble icons (Windows ICO, web logo, Android adaptive), and fail-fast CI/release workflows.',
   'v1.7.2 DeepDive Real-World Autonomy, Chrome Launch, Mint Overlay Drawing & Speed: Fixes minimized/background Chrome discovery & single-instance handoff (never kills user apps on exit), keeps active Last State Chrome profile, skips tiny PopupHost overlays, adds zero-probe passive CDP permission check in smart_connect, adds drag and window_action (minimize/maximize/restore/resize), deterministic local app fast paths (Uzbek/EN/RU) with strict fallthrough guards, mid-turn checkpoint retry, cloudflare_ai 2-model rapid vision failover (18s/6.5s budgets), and mint-emerald prism emblem with curved quadratic arrow and circle wash overlays.',
   'v1.7.1 DeepDive Autonomous Windows Control: Adds safe WM_CLOSE close_window action with dialog detection and self-kill protection on hotkeys, Z-order topmost allowed window fallback, unified 0..1000 normalized UIA/window coordinates, Explorer-shadowing immunity + website navigate redirect, 120-notch wheel scroll centered on the active window, Notepad/Calculator direct typing fixes, repeat-action anti-loop guards, and explicit-request reversible account-switch policy.',
@@ -240,8 +241,8 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.7.3',
-  releaseName: 'Gemini Minis v1.7.3',
+  tagName: 'v1.7.4',
+  releaseName: 'Gemini Minis v1.7.4',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

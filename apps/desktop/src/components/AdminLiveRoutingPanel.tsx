@@ -24,6 +24,13 @@ const ALL_PROVIDERS: UpstreamProviderId[] = ['nvidia_nim', 'opencode'];
 
 const PROVIDER_LABELS: Record<UpstreamProviderId, string> = {
   nvidia_nim: 'NVIDIA NIM (Core)',
+  gemini_free: 'Gemini Free (Relay)',
+  cloudflare_ai: 'Cloudflare AI (Relay)',
+  zai_free: 'Z.AI Free (Relay)',
+  groq_free: 'Groq Free (Relay)',
+  cerebras_free: 'Cerebras Free (Fast)',
+  sambanova_free: 'SambaNova Free (Relay)',
+  mistral_free: 'Mistral Free (Relay)',
   opencode: 'OpenCode (Relay)',
 };
 
@@ -44,6 +51,13 @@ const FALLBACK_CATALOG: Record<UpstreamProviderId, string[]> = {
     'moonshotai/kimi-k3.1-pro',
     'nvidia/nemotron-3.5-super-vl-120b-a12b',
   ],
+  gemini_free: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
+  cloudflare_ai: ['@cf/google/gemma-4-26b-a4b-it', '@cf/meta/llama-4-scout-17b-16e-instruct'],
+  zai_free: ['GLM-4.6V-Flash', 'GLM-4.7-Flash'],
+  groq_free: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
+  cerebras_free: ['qwen-3.8-27b', 'gpt-oss-120b'],
+  sambanova_free: ['gemma-4-31B-it', 'gpt-oss-120b', 'GLM-5.3', 'MiniMax-M3.1-Flash'],
+  mistral_free: ['mistral-small-latest', 'pixtral-12b-2409'],
   opencode: [
     'deepseek-v4.1-flash-free',
     'minimax-m3-free',
@@ -144,6 +158,15 @@ export interface AdminLiveRoutingPanelProps {
   compact?: boolean;
 }
 
+function buildCatalogMap(cat?: Record<string, string[]>): Record<UpstreamProviderId, string[]> {
+  const out = {} as Record<UpstreamProviderId, string[]>;
+  for (const key of Object.keys(FALLBACK_CATALOG) as UpstreamProviderId[]) {
+    const serverList = cat?.[key];
+    out[key] = Array.isArray(serverList) && serverList.length > 0 ? serverList : FALLBACK_CATALOG[key];
+  }
+  return out;
+}
+
 export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
   client,
   compact = false,
@@ -163,35 +186,17 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
   const [modelOverrides, setModelOverrides] = useState<Record<string, string>>({});
   const [showPerModelOverrides, setShowPerModelOverrides] = useState(!compact);
 
-  const catalogMap = useMemo<Record<UpstreamProviderId, string[]>>(() => {
-    const serverCatalog = health?.catalog || {};
-    return {
-      nvidia_nim:
-        Array.isArray(serverCatalog.nvidia_nim) && serverCatalog.nvidia_nim.length > 0
-          ? serverCatalog.nvidia_nim
-          : FALLBACK_CATALOG.nvidia_nim,
-      opencode:
-        Array.isArray(serverCatalog.opencode) && serverCatalog.opencode.length > 0
-          ? serverCatalog.opencode
-          : FALLBACK_CATALOG.opencode,
-    };
-  }, [health?.catalog]);
+  const catalogMap = useMemo<Record<UpstreamProviderId, string[]>>(
+    () => buildCatalogMap(health?.catalog),
+    [health?.catalog],
+  );
 
   const syncFromResponse = (
     routing?: CloudAdminProviderHealthResponse['routing'],
     cat?: Record<string, string[]>,
   ) => {
     if (!routing) return;
-    const effectiveCatalog: Record<UpstreamProviderId, string[]> = {
-      nvidia_nim:
-        Array.isArray(cat?.nvidia_nim) && cat.nvidia_nim.length > 0
-          ? cat.nvidia_nim
-          : FALLBACK_CATALOG.nvidia_nim,
-      opencode:
-        Array.isArray(cat?.opencode) && cat.opencode.length > 0
-          ? cat.opencode
-          : FALLBACK_CATALOG.opencode,
-    };
+    const effectiveCatalog = buildCatalogMap(cat);
     const nextDisabled = (routing.disabled_providers || []).filter((p): p is UpstreamProviderId =>
       isSupportedProvider(String(p)),
     );
