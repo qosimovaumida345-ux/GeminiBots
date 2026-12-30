@@ -2,6 +2,20 @@
 
 Windows uchun o'zbek tilidagi agentli dasturlash va Spark & Minis studiyasi.
 
+## DeepDive · Windows 1.7.7
+
+Mikrofon o‘chiq bo‘lsa, **Ask DeepDive** maydoniga buyruq yozib Enter bosing. Birinchi so‘rovda ruxsatni ko‘rib chiqing. Quyidagi amallar uchun butun ish stolini tanlang.
+
+| Sinash uchun buyruq | Tekshiriladigan natija |
+|---|---|
+| Blenderda yangi sahnada marmar teksturali halqa yarat | Yangi Blender oynasida UV xaritali torus, materialga ulangan tekstura, kamera va yorug‘lik |
+| Blenderda yangi yog‘och teksturali shar yasa | Yangi sahnada silliq shar va yog‘och teksturasi |
+| Paintda yangi rasmda doira, uchburchak, kvadrat va yulduz chiz | Yangi oq rasmda to‘rtta shakl so‘ralgan tartibda |
+
+Lokal buyruqda **yangi** yoki **new** so‘zini ishlating. Blender uchun kub, shar, halqa, silindr yoki konusni tanlang. Yog‘och, marmar va katakli teksturalar qurilmada hosil qilinadi. Faqat «teksturali» desangiz, DeepDive shaklga qarab tanlaydi. Blender 5.2 uchun ilovaga kiritilgan qat’iy skript yangi sahna yaratadi. Model yozgan kod bu yo‘lga berilmaydi.
+
+Paint oldindan ochiq bo‘lsa, mavjud rasmni himoya qilish uchun lokal chizish to‘xtaydi. Bo‘sh oq maydonda 1–4 ta shakl chiziladi. Oyna siljisa yoki boshqa oyna fokusni olsa, bajarilgan qadamlar saqlanadi. Yangi ishni saqlash uchun ochilgan dasturda Ctrl+Shift+S bosing.
+
 ## 4 ta Mustaqil Mahsulot Sirti va Tekshiruv Buyruqlari
 
 | Sirt | Joylashuv | Ishga tushirish | Sog'lomlik tekshiruvi |

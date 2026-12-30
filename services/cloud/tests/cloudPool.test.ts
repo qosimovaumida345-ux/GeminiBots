@@ -1954,7 +1954,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       // sendCompat sends User-Agent and Accept
       expect(seenHeaders.length).toBeGreaterThanOrEqual(2);
       for (const h of seenHeaders) {
-        expect(h.ua).toBe('GeminiMinisCloud/1.7.6');
+        expect(h.ua).toBe('GeminiMinisCloud/1.7.7');
         expect(h.accept).toBe('application/json, text/event-stream');
       }
 
@@ -2028,7 +2028,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       expect(res3.errorCode).toBe('upstream_waf_blocked');
       expect(res3.retryable).toBe(true);
 
-      // 4. sendNative sends User-Agent: GeminiMinisCloud/1.7.6 and Accept: application/json, text/event-stream
+      // 4. sendNative sends User-Agent: GeminiMinisCloud/1.7.7 and Accept: application/json, text/event-stream
       geminiKeyPool.reset();
       let nativeUa: string | null = null;
       let nativeAccept: string | null = null;
@@ -2050,7 +2050,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
         },
       });
       expect(resNative.upstreamResp?.status).toBe(200);
-      expect(nativeUa).toBe('GeminiMinisCloud/1.7.6');
+      expect(nativeUa).toBe('GeminiMinisCloud/1.7.7');
       expect(nativeAccept).toBe('application/json, text/event-stream');
     } finally {
       restoreEnv(snap);

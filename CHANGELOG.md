@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.7.7] - 2026-12-30
+
+- Added local Uzbek and English commands for new Blender scenes with five mesh types and three procedural finishes. A bundled Blender helper creates UV-mapped geometry, packs the generated texture and verifies the material connection in a new instance.
+- Added local Paint drawing for one to four ordered shapes. Each stroke requires the new Paint window, a clear canvas and visible pixel changes. Existing Paint windows stop the local workflow.
+- Fixed uppercase shortcut names adding an unintended Shift modifier. Ctrl+Z now performs Undo, and Ctrl+Shift+Z still includes Shift. Native key dispatch checks focus again before sending input.
+- Extended the isolated browser test with Unicode filtering, controls replaced by a re-render, quantity changes, and a total checked after navigation.
+- Added coverage for unsupported requests, negation, geometry bounds, scene verification, and an opt-in Windows test that draws a picture and checks Undo and Redo against captured canvas pixels.
+
 ## [1.7.6] - 2026-12-30
 
 ### Desktop

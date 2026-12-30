@@ -216,8 +216,38 @@ async fn isolated_browser_navigates_types_clicks_and_reads_back() {
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
             let mut buf = [0; 2048];
             if stream.read(&mut buf).is_ok() {
-                let body = r#"<!doctype html><title>DeepDive local test</title><input aria-label="Test field" id="draft"><button onclick="document.querySelector('output').innerText=document.querySelector('input').value">Check</button><output></output>"#;
-                let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",body.len(),body);
+                let body = r#"<!doctype html><meta charset="utf-8"><title>DeepDive local test</title>
+                    <input aria-label="Test field" id="draft">
+                    <button onclick="document.querySelector('output').innerText=draft.value">Check</button>
+                    <output></output><div id="results"></div><p id="total"></p>
+                    <script>
+                    const items = [['Ko‘k', 12], ['Oq', 7], ['Qora', 5]];
+                    const draft = document.getElementById('draft');
+                    const list = document.getElementById('results');
+                    const total = document.getElementById('total');
+                    const counts = JSON.parse(sessionStorage.getItem('counts') || '[0,0,0]');
+                    function refresh() {
+                      list.replaceChildren();
+                      items.forEach(([label, cost], i) => {
+                        if (!label.includes(draft.value)) return;
+                        for (const delta of [1, -1]) {
+                          const button = document.createElement('button');
+                          button.textContent = (delta > 0 ? 'Add ' : 'Remove ') + label;
+                          button.disabled = delta < 0 && counts[i] === 0;
+                          button.onclick = () => {
+                            counts[i] += delta;
+                            sessionStorage.setItem('counts', JSON.stringify(counts));
+                            refresh();
+                          };
+                          list.append(button);
+                        }
+                      });
+                      total.textContent = String(items.reduce((sum, item, i) => sum + item[1] * counts[i], 0));
+                    }
+                    draft.oninput = refresh;
+                    refresh();
+                    </script>"#;
+                let _ = write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",body.len(),body);
             }
         }
     });
@@ -274,5 +304,29 @@ async fn isolated_browser_navigates_types_clicks_and_reads_back() {
             click.elapsed().as_millis()
         );
     }
+    // The page replaces every result on input and on each click. Resolve
+    // fresh semantic references and read the resulting value after each edit.
+    for (query, button, expected) in [
+        ("Ko‘k", "Add Ko‘k", "12"),
+        ("Qor", "Add Qora", "17"),
+        ("Oq", "Add Oq", "24"),
+        ("Ko‘k", "Remove Ko‘k", "12"),
+    ] {
+        let refs = cdp::cdp_snapshot_refs(&mgr, false).await.unwrap();
+        let field = refs["refs"].as_array().unwrap().iter()
+            .find(|r| r["tag"] == "input").unwrap()["ref_id"].as_str().unwrap();
+        cdp::cdp_type_ref(&mgr, field, query, true).await.unwrap();
+        let results = cdp::cdp_snapshot_refs(&mgr, false).await.unwrap();
+        let control = results["refs"].as_array().unwrap().iter()
+            .find(|r| r["tag"] == "button" && r["name"] == button)
+            .expect("filtered result missing")["ref_id"].as_str().unwrap();
+        cdp::cdp_click_ref(&mgr, control).await.unwrap();
+        assert_eq!(cdp::cdp_eval_js(&mgr, "document.querySelector('#total').innerText")
+            .await.unwrap(), expected);
+    }
+    cdp::cdp_navigate(&mgr, &url, true).await.unwrap();
+    assert_eq!(cdp::cdp_eval_js(&mgr, "sessionStorage.getItem('counts')").await.unwrap(), "[0,1,1]");
+    assert_eq!(cdp::cdp_eval_js(&mgr, "document.querySelector('#total').innerText")
+        .await.unwrap(), "12");
     mgr.close_session().await.unwrap();
 }

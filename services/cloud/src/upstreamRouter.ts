@@ -2165,7 +2165,7 @@ export async function dispatchMultiProviderChat(params: {
                   headers: {
                     'x-goog-api-key': apiKey,
                     'Content-Type': 'application/json',
-                    'User-Agent': 'GeminiMinisCloud/1.7.6',
+                    'User-Agent': 'GeminiMinisCloud/1.7.7',
                     Accept: 'application/json, text/event-stream',
                   },
                   body: bodyText,
@@ -2199,7 +2199,7 @@ export async function dispatchMultiProviderChat(params: {
                 headers: {
                   Authorization: `Bearer ${apiKey}`,
                   'Content-Type': 'application/json',
-                  'User-Agent': 'GeminiMinisCloud/1.7.6',
+                  'User-Agent': 'GeminiMinisCloud/1.7.7',
                   Accept: 'application/json, text/event-stream',
                   ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
                 },

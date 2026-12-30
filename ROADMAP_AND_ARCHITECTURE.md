@@ -1,4 +1,11 @@
-# Gemini Minis — Arxitektura va yo‘l xaritasi (v1.7.6)
+# Gemini Minis — Arxitektura va yo‘l xaritasi (v1.7.7)
+
+## v1.7.7 · Yangi hujjat yaratish
+
+`deepdive_creative.rs` butun ish stoli uchun aniq yangi rasm yoki sahna so‘ralganda ishlaydi. U o‘zbek va ingliz tilidagi cheklangan fe’l, shakl va materiallarni ajratadi. Profil yoki mavjud oyna bilan cheklangan so‘rovlar odatiy oqimda qoladi.
+
+- Blender uchun `blender_scene.py` kompilyatsiya vaqtida runtime ichiga joylanadi. Alohida Blender jarayoni standart sozlamada boshlanadi. Tasdiq shu jarayonning oynasiga, poligonlar, UV, material tuguni va joylangan tekstura tekshiruvlariga bog‘liq. Umumiy model rejalashtiruvchisi Blender interfeysini avvalgi usulda boshqaradi.
+- Paint uchun chizish yangi jarayon va fokusdagi oynaga bog‘lanadi. Har bir shakl alohida kvadrat maydonda chiziladi. Chizishdan oldin oq fon va oyna holati, keyin piksellardagi o‘zgarish tekshiriladi. Tasdiqlanmagan bosqich avtomatik takrorlanmaydi.
 
 ## v1.7.6 da o‘zgargan oqim
 

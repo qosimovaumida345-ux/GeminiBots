@@ -15,6 +15,8 @@ use tokio::time::sleep;
 #[path="deepdive_latency.rs"]
 mod latency;
 use latency::{Timing, visible_prefix};
+#[path = "deepdive_creative.rs"]
+mod creative;
 
 pub(crate) const MAX_AUTONOMOUS_STEPS: usize = 14;
 const MAX_REQUEST_BUDGET: u16 = 240;
@@ -7121,14 +7123,20 @@ async fn execute_step_action_inner(
                 });
             let hold_ms = p.ms.unwrap_or(if is_game_target { 50 } else { 16 }).clamp(12, 1200);
             let turn_id = id.to_owned();
+            let (target, pid) = (scope.hwnd, scope.pid);
             desktop::spawn_foreground_worker(move || {
+                let still_focused = || {
+                    guard(&turn_id, seq, esc)?;
+                    ensure!(target == 0 || (native::is_foreground_hwnd(target)
+                        && (pid == 0 || window_pid_at_hwnd(target) == pid)), "key target changed");
+                    Ok(())
+                };
+                still_focused()?;
                 if let Some((hx, hy)) = hover_pt {
                     let _ = desktop::set_cursor_pos_physical(hx, hy);
                     std::thread::sleep(Duration::from_millis(14));
                 }
-                desktop::send_game_scancode_key_hold(vk, with_shift, hold_ms, || {
-                    guard(&turn_id, seq, esc)
-                })
+                desktop::send_game_scancode_key_hold(vk, with_shift, hold_ms, still_focused)
             })
             .await??;
             Ok(simple(true, 0))
@@ -7197,11 +7205,20 @@ async fn execute_step_action_inner(
             } else {
                 hover_override.or(if is_blender_fg { patch_pt } else { None })
             };
+            let turn_id = id.to_owned();
             desktop::spawn_foreground_worker(move || {
+                let still_focused = || -> Result<()> {
+                    guard(&turn_id, seq, esc)?;
+                    ensure!(fg_hwnd != 0 && native::is_foreground_hwnd(fg_hwnd)
+                        && window_pid_at_hwnd(fg_hwnd) == fg_pid, "hotkey target changed");
+                    Ok(())
+                };
+                still_focused()?;
                 if let Some((hx, hy)) = hover_pt {
                     let _ = desktop::set_cursor_pos_physical(hx, hy);
                     std::thread::sleep(Duration::from_millis(14));
                 }
+                still_focused()?;
                 desktop::send_hotkey_global(&keys)
             })
             .await??;
@@ -7924,6 +7941,10 @@ async fn execute_step_action_inner(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AppReflexIntent {
+    Create {
+        request: creative::Creation,
+        reply: &'static str,
+    },
     OpenApp {
         target: &'static str,
         reply: &'static str,
@@ -8473,6 +8494,14 @@ async fn run_local_app_reflex(
     .await?;
 
     let (p, subject, reply_text) = match intent {
+        AppReflexIntent::Create { request, reply } => {
+            let (action, target) = match request {
+                creative::Creation::Scene { .. } => ("create_scene", "Blender"),
+                creative::Creation::Drawing(_) => ("draw_strokes", "Paint"),
+            };
+            (Proposal { action: action.into(), target: target.into(), ..Default::default() },
+             format!("Create · {target}"), *reply)
+        }
         AppReflexIntent::OpenApp { target, reply } => (
             Proposal {
                 action: "launch".into(),
@@ -8520,12 +8549,17 @@ async fn run_local_app_reflex(
     }
 
     let exec_start = Instant::now();
-    let exec_out = execute_step_action(state, id, seq, &scope, &p, esc).await;
+    let (verified, detail) = if let AppReflexIntent::Create { request, .. } = intent {
+        let ok = creative::execute(request, state, id, seq, esc).await?;
+        (ok, "new document".to_owned())
+    } else {
+        let result = execute_step_action(state, id, seq, &scope, &p, esc).await?;
+        (result.verified, result.detail)
+    };
     let tool_elapsed = exec_start.elapsed().as_millis();
     // A local action may already have changed the desktop. Do not hand it
     // back to a planner that could replay it or upload unrelated frames.
-    let res = exec_out?;
-    if !res.verified {
+    if !verified {
         let mut t = turn();
         ensure!(t.id == id && t.action_seq == seq && t.phase == "executing", "stale");
         t.tool_ms = Some(tool_elapsed);
@@ -8536,7 +8570,7 @@ async fn run_local_app_reflex(
         return Ok(());
     }
 
-    let step_hist = vec![format!("Step 1: {} '{}' -> {}", p.action, p.target, res.detail)];
+    let step_hist = vec![format!("Step 1: {} '{}' -> {}", p.action, p.target, detail)];
     let mem_count = persist_completed_turn(state, input, reply_text, &step_hist, &scope);
     let mut t = turn();
     ensure!(t.id == id && t.action_seq == seq && t.phase == "executing", "stale");
@@ -11411,7 +11445,13 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
                 None
             };
             let app_reflex = if profile.is_empty() && scroll_reflex.is_none() {
-                parse_pure_launch_or_close_reflex(&input)
+                parse_pure_launch_or_close_reflex(&input).or_else(|| {
+                    if cfg!(windows) && hwnd == 0 {
+                        creative::parse(&input).map(|(request, reply)| AppReflexIntent::Create { request, reply })
+                    } else {
+                        None
+                    }
+                })
             } else {
                 None
             };

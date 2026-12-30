@@ -2827,6 +2827,244 @@ async fn live_two_team_cursors_receive_separate_clicks_without_deepdive() {
 
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live DeepDive Paint drawing and undo/redo on a newly owned scratch process"]
+async fn live_paint_deepdive_picture_and_undo_redo() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use image::RgbImage;
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    struct ScratchPaint(Child);
+    impl Drop for ScratchPaint {
+        fn drop(&mut self) {
+            // Close only the process created below. Terminating this scratch instance
+            // discards its unsaved document without interacting with any save prompt.
+            if self.0.try_wait().is_ok_and(|status| status.is_none()) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    const CROP_W: i32 = 360;
+    const CROP_H: i32 = 255;
+    fn read_canvas(hwnd: isize, x: i32, y: i32) -> (RgbImage, Vec<u8>) {
+        assert_eq!(native::get_foreground_window_meta().0, hwnd, "scratch Paint lost focus");
+        // Paint draws a live brush preview at the last pointer location. Park
+        // it outside the measured rectangle before *every* comparison.
+        let park = (x + CROP_W + 26, y + CROP_H / 2);
+        assert!(native::verify_point_belongs_to_hwnd(hwnd, park.0, park.1));
+        desktop::set_cursor_pos_physical(park.0, park.1).expect("park brush outside scratch crop");
+        // SetCursorPos alone can leave WinUI showing the last WM_POINTER
+        // preview. Issue a real move with no button down, outside the crop.
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT, MOUSEEVENTF_MOVE,
+        };
+        assert!(!native::is_user_mouse_button_down());
+        let movement = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 { mi: MOUSEINPUT {
+                dx: 2, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE, time: 0,
+                dwExtraInfo: native::SKYDIVE_INPUT_EVENT_TAG,
+            }},
+        };
+        assert_eq!(unsafe { SendInput(1, &movement, std::mem::size_of::<INPUT>() as i32) }, 1);
+        std::thread::sleep(Duration::from_millis(120));
+        for dx in [0, CROP_W / 4, CROP_W / 2, 3 * CROP_W / 4, CROP_W - 1] {
+            for dy in [0, CROP_H / 4, CROP_H / 2, 3 * CROP_H / 4, CROP_H - 1] {
+                assert!(native::verify_point_belongs_to_hwnd(hwnd, x + dx, y + dy),
+                    "another window covered the scratch canvas");
+            }
+        }
+        let region = desktop::capture_desktop_region(desktop::CaptureRegion {
+            x, y, width: CROP_W, height: CROP_H,
+        }).expect("could not read the guarded scratch canvas region");
+        assert_eq!(native::get_foreground_window_meta().0, hwnd, "scratch Paint lost focus during capture");
+        let data = region.data_url.strip_prefix("data:image/png;base64,")
+            .expect("unexpected scratch capture format");
+        let png = STANDARD.decode(data).expect("invalid scratch PNG");
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .expect("could not decode scratch PNG").to_rgb8();
+        assert_eq!(image.dimensions(), (CROP_W as u32, CROP_H as u32));
+        (image, png)
+    }
+
+    fn different_pixels(before: &RgbImage, after: &RgbImage) -> usize {
+        before.pixels().zip(after.pixels()).filter(|(a, b)| {
+            a.0.iter().zip(b.0).any(|(left, right)| left.abs_diff(right) > 24)
+        }).count()
+    }
+
+    fn assert_ink_near(image: &RgbImage, point: (u32, u32), label: &str) {
+        let (x, y) = point;
+        assert!((x - 5..=x + 5).any(|px| (y - 5..=y + 5).any(|py| {
+            image.get_pixel(px, py).0.iter().all(|channel| *channel < 180)
+        })), "expected ink at {label}");
+    }
+
+    async fn run_step(
+        state: &AppState, id: &str, seq: u64, scope: &Scope, esc: u64, proposal: Proposal,
+    ) -> StepExecResult {
+        assert_eq!(native::get_foreground_window_meta().0, scope.hwnd, "refusing input outside scratch Paint");
+        let action = tokio::time::timeout(
+            Duration::from_secs(8),
+            Box::pin(execute_step_action(state, id, seq, scope, &proposal, esc)),
+        ).await.expect("scratch Paint action exceeded its deadline");
+        action.unwrap_or_else(|err| panic!("scratch Paint action failed: {}", reason(&err)))
+    }
+
+    let _turn_guard = super::tests::TEST_TURN_LOCK.lock().await;
+    desktop::ensure_dpi_aware();
+    let tasklist = Command::new("tasklist.exe").args([
+        "/FI", "IMAGENAME eq mspaint.exe", "/FO", "CSV", "/NH",
+    ]).creation_flags(CREATE_NO_WINDOW).output().expect("could not check Paint process isolation");
+    assert!(tasklist.status.success(), "could not verify Paint process isolation");
+    assert!(!String::from_utf8_lossy(&tasklist.stdout).to_ascii_lowercase().contains("\"mspaint.exe\""),
+        "Paint is already open. Refusing to reuse any existing instance.");
+
+    let paint_exe = desktop::discover_installed_apps(Some("paint")).into_iter()
+        .find(|app| app.launch_target.to_ascii_lowercase().ends_with("mspaint.exe"))
+        .expect("Paint executable is unavailable").launch_target;
+    let mut paint = ScratchPaint(Command::new(paint_exe)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().expect("could not start scratch Paint"));
+    let pid = paint.0.id();
+    let _paint_job = crate::tools::attach_to_kill_on_close_job_unlimited(pid)
+        .expect("could not isolate scratch Paint in a kill-on-close job");
+    let window_deadline = Instant::now() + Duration::from_secs(10);
+    let hwnd = loop {
+        if let Some(window) = desktop::get_visible_windows().into_iter().find(|w| {
+            w.pid == pid && w.process_name.eq_ignore_ascii_case("mspaint.exe")
+                && w.width >= 520 && w.height >= 420
+        }) {
+            break window.hwnd;
+        }
+        assert!(Instant::now() < window_deadline, "no Paint window owned by the launched process");
+        assert!(paint.0.try_wait().expect("could not check scratch Paint status").is_none(),
+            "Paint launcher exited without an owned scratch window");
+        sleep(Duration::from_millis(100)).await;
+    };
+    desktop::set_window_state_by_hwnd(hwnd, "maximize").expect("scratch Paint could not be maximized");
+    assert!(desktop::restore_and_activate_window(hwnd), "scratch Paint could not be activated");
+    sleep(Duration::from_millis(700)).await;
+    let window = desktop::get_visible_windows().into_iter()
+        .find(|w| w.hwnd == hwnd && w.pid == pid)
+        .expect("scratch Paint window disappeared after activation");
+    let scope = Scope {
+        hwnd, pid, title: window.title, process_name: window.process_name,
+        mon_x: window.mon_x, mon_y: window.mon_y,
+        mon_w: window.mon_width, mon_h: window.mon_height,
+        is_foreground: true, ..Default::default()
+    };
+
+    // Read only candidate crops in the known, newly opened Paint work area.
+    // Select one blank canvas region, then use precisely those bounds for all five captures.
+    let (x, y, blank) = [(0.36, 0.54), (0.29, 0.50), (0.45, 0.55)].into_iter()
+        .find_map(|(fx, fy)| {
+            let x = window.left + (window.width as f64 * fx) as i32 - CROP_W / 2;
+            let y = window.top + (window.height as f64 * fy) as i32 - CROP_H / 2;
+            if x < window.left || y < window.top
+                || x + CROP_W > window.right || y + CROP_H > window.bottom
+            {
+                return None;
+            }
+            let (image, _) = read_canvas(hwnd, x, y);
+            image.pixels().all(|p| p.0.iter().all(|channel| *channel >= 250))
+                .then_some((x, y, image))
+        })
+        .expect("no unobstructed white scratch canvas crop");
+    let norm = |(px, py): (u32, u32)| [
+        (x + px as i32 - scope.mon_x) as f64 * 1000.0 / f64::from(scope.mon_w),
+        (y + py as i32 - scope.mon_y) as f64 * 1000.0 / f64::from(scope.mon_h),
+    ];
+    let stroke = |points: &[(u32, u32)]| points.iter().copied().map(norm).collect::<Vec<_>>();
+    let dir = tempfile::tempdir().expect("could not create scratch runtime directory");
+    let state = super::super::tests::test_app_state(dir.path());
+    let (id, seq) = reset_turn_for_loop();
+    turn().set_phase("executing");
+    let esc = native::escape_press_count();
+    let house = run_step(&state, &id, seq, &scope, esc, Proposal {
+        action: "draw_strokes".into(),
+        smooth: Some(false),
+        strokes: Some(vec![
+            stroke(&[(49, 107), (201, 107), (201, 211), (49, 211), (49, 107)]),
+            stroke(&[(33, 107), (125, 36), (218, 107)]),
+            stroke(&[(109, 211), (109, 153), (143, 153), (143, 211)]),
+            stroke(&[(66, 127), (91, 127), (91, 153), (66, 153), (66, 127)]),
+            stroke(&[(154, 127), (180, 127), (180, 153), (154, 153), (154, 127)]),
+            stroke(&[(23, 211), (322, 211)]),
+        ]),
+        ..Default::default()
+    }).await;
+    assert!(house.verified, "DeepDive did not verify the house strokes");
+    let (base, _) = read_canvas(hwnd, x, y);
+    let base_pixels = different_pixels(&blank, &base);
+    assert!(base_pixels >= 350, "house did not materially change the scratch canvas");
+    for (point, label) in [
+        ((125, 36), "roof"), ((49, 167), "wall"), ((125, 153), "door"),
+        ((77, 127), "left window"), ((170, 127), "right window"), ((273, 211), "ground"),
+    ] {
+        assert_ink_near(&base, point, label);
+    }
+
+    // Draw the sun as one continuous stroke so a single undo must remove it.
+    let sun: Vec<_> = (0..=36).map(|i| {
+        let a = f64::from(i) * std::f64::consts::TAU / 36.0;
+        ((281.0 + 38.0 * a.cos()).round() as u32, (66.0 + 38.0 * a.sin()).round() as u32)
+    }).collect();
+    let detail = run_step(&state, &id, seq, &scope, esc, Proposal {
+        action: "draw_strokes".into(), smooth: Some(false),
+        strokes: Some(vec![stroke(&sun)]), ..Default::default()
+    }).await;
+    assert!(detail.verified, "DeepDive did not verify the added sun");
+    let (with_sun, _) = read_canvas(hwnd, x, y);
+    let detail_pixels = different_pixels(&base, &with_sun);
+    assert!(detail_pixels >= 100, "sun stroke did not materially change the canvas");
+    for point in [(281, 28), (319, 66), (281, 104), (243, 66)] {
+        assert_ink_near(&with_sun, point, "sun ring");
+    }
+    let undo = run_step(&state, &id, seq, &scope, esc, Proposal {
+        action: "hotkey".into(), keys: Some(vec!["Ctrl".into(), "Z".into()]), ..Default::default()
+    }).await;
+    let (undone, _) = read_canvas(hwnd, x, y);
+    let undo_pixels = different_pixels(&with_sun, &undone);
+    let undo_residual = different_pixels(&base, &undone);
+    assert_eq!(undo_residual, 0, "Undo did not restore the pre-detail canvas");
+    assert_eq!(undo_pixels, detail_pixels);
+    for (px, py) in [(281, 28), (319, 66), (281, 104), (243, 66)] {
+        assert!((px - 4..=px + 4).all(|x| (py - 4..=py + 4).all(|y| {
+            undone.get_pixel(x, y).0.iter().all(|channel| *channel >= 230)
+        })), "Undo left a visible arc");
+    }
+
+    let redo = run_step(&state, &id, seq, &scope, esc, Proposal {
+        action: "hotkey".into(), keys: Some(vec!["Ctrl".into(), "Y".into()]), ..Default::default()
+    }).await;
+    let (redone, png) = read_canvas(hwnd, x, y);
+    let redo_pixels = different_pixels(&undone, &redone);
+    let redo_residual = different_pixels(&with_sun, &redone);
+    assert_eq!(redo_residual, 0, "Redo did not restore the complete image");
+    assert_eq!(redo_pixels, detail_pixels);
+    for point in [(281, 28), (319, 66), (281, 104), (243, 66)] {
+        assert_ink_near(&redone, point, "redone sun ring");
+    }
+    for point in [(125, 36), (49, 167), (125, 153), (77, 127), (170, 127), (273, 211)] {
+        assert_ink_near(&undone, point, "base preserved after undo");
+        assert_ink_near(&redone, point, "base preserved after redo");
+    }
+    if let Some(out) = std::env::var_os("GEMINI_MINIS_PAINT_EVIDENCE_PATH") {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(out).expect("could not create new cropped Paint evidence PNG");
+        file.write_all(&png).expect("could not write cropped Paint evidence PNG");
+    }
+    println!(
+        "[paint-v177] crop={CROP_W}x{CROP_H} base_pixels={base_pixels} detail_pixels={detail_pixels} undo_pixels={undo_pixels} redo_pixels={redo_pixels} undo_residual={undo_residual} redo_residual={redo_residual} stroke_runtime_verified=2 undo_runtime_verified={} redo_runtime_verified={}",
+        undo.verified, redo.verified,
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "live MS Paint desktop E2E: spawns Paint, draws house strokes, verifies pixels + CF_DIB clipboard"]
 async fn live_paint_draw_house_and_clipboard_snippet_e2e() {
     use std::collections::HashSet;

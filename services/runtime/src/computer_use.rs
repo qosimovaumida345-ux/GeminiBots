@@ -5780,6 +5780,25 @@ pub fn map_press_key_vk(key_name: &str) -> Result<u16> {
     map_press_key_vk_with_shift(key_name).map(|(vk, _)| vk)
 }
 
+// In shortcut notation the letter names a physical key. Ctrl+Z and Ctrl+z
+// both mean Undo. Only a standalone uppercase character implies Shift.
+fn hotkey_virtual_keys(keys: &[String]) -> Result<Vec<u16>> {
+    anyhow::ensure!(!keys.is_empty(), "No keys specified for hotkey");
+    let mut vks = Vec::with_capacity(keys.len() + 1);
+    let mut needs_shift = false;
+    for key in keys {
+        let (vk, shifted) = map_press_key_vk_with_shift(key)?;
+        let named_letter = keys.len() > 1 && matches!(key.trim().as_bytes(), [b'A'..=b'Z']);
+        needs_shift |= shifted && !named_letter;
+        vks.push(vk);
+    }
+    const SHIFT: u16 = 0x10;
+    if needs_shift && !vks.contains(&SHIFT) {
+        vks.insert(0, SHIFT);
+    }
+    Ok(vks)
+}
+
 #[cfg(windows)]
 pub fn tile_browser_side_by_side(pid_hint: u32, title_hint: &str) -> Result<Option<isize>> {
     win32_desktop::tile_side_by_side_windows(pid_hint, title_hint)
@@ -11162,21 +11181,7 @@ mod win32_desktop {
     }
 
     pub(super) fn send_hotkey_combo(keys: &[String]) -> Result<()> {
-        if keys.is_empty() {
-            return Err(anyhow!("No keys specified for hotkey"));
-        }
-        let mut vks: Vec<u16> = Vec::with_capacity(keys.len() + 1);
-        let mut needs_shift = false;
-        for k in keys {
-            let (vk, with_shift) = map_press_key_vk_with_shift(k)?;
-            if with_shift {
-                needs_shift = true;
-            }
-            vks.push(vk);
-        }
-        if needs_shift && !vks.contains(&VK_SHIFT) {
-            vks.insert(0, VK_SHIFT);
-        }
+        let vks = hotkey_virtual_keys(keys)?;
         // Single key: press -> brief hold -> release. Multi-key combo (e.g. Shift+A in Blender GHOST):
         // press modifiers first, wait so GetKeyState/WM_KEYDOWN latches them, then tap target key,
         // and release modifiers via RAII guard so a failure can never leave Shift/Ctrl/Alt stuck.
@@ -14996,6 +15001,19 @@ mod tests {
                 assert_eq!((absolute * width) >> 16, x);
             }
         }
+    }
+
+    #[test]
+    fn shortcut_case_keeps_shift_explicit_and_preserves_text_entry() {
+        let resolve = |keys: &[&str]| {
+            hotkey_virtual_keys(&keys.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+        };
+        assert_eq!(resolve(&["Ctrl", "Z"]), vec![0x11, 0x5a]);
+        assert_eq!(resolve(&["Ctrl", "Y"]), resolve(&["ctrl", "y"]));
+        assert_eq!(resolve(&["Ctrl", "Shift", "Z"]), vec![0x11, 0x10, 0x5a]);
+        assert_eq!(resolve(&["Shift", "A"]), vec![0x10, 0x41]);
+        assert_eq!(resolve(&["A"]), vec![0x10, 0x41]);
+        assert!(hotkey_virtual_keys(&[]).is_err());
     }
 
     #[test]
