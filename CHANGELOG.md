@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.7.6] - 2026-12-30
+
+### Desktop
+- DeepDive opens as an editable glass capsule below its emerald cloud. Collapse to the mark, or use the controls menu for settings. The first send or microphone action opens session consent and preserves the draft for review.
+- Added a separate Windows shortcut, multi-resolution icon, tray icon and window AppID. A shortcut-only session shuts down its runtime when the last visible DeepDive window closes.
+- Improved multiline sizing, keyboard focus, IME handling and reduced motion. A muted session rejects audio before upload. Follow-ups expire from capture time and are discarded when the original target disappears.
+
+### Runtime and cloud
+- Serialize foreground input across agents, including native workers that outlive a cancelled async wait. Check focus, pointer ownership and interruptions during strokes and drags. Unrelated windows from one process no longer qualify as owned popups.
+- Added local launch intents for Paint, Blender and Roblox Studio. A startup panel or popup cannot verify an editor launch. Unverified local actions stop for inspection without replaying the same action through the planner.
+- Scope Chrome permissions by actor and profile. Keep a short first-step continuity hint while reducing repeated history on later steps.
+- Measure router duration with a monotonic clock, distinguish cancellation before provider dispatch and include the runtime version in new DeepDive traces.
+
+### Verification
+- Added voice, follow-up, permission, foreground cancellation and shell lifecycle regressions. Isolated E2E cleanup no longer terminates every Notepad instance.
+
 ## [1.7.5] - 2026-12-30
 
 ### Added

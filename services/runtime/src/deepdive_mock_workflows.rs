@@ -283,7 +283,7 @@ impl HeadlessCdpGuard {
                     side_by_side: false,
                 });
             }
-            BROWSER.allow_profile_for_session(&profile_id);
+            BROWSER.allow_profile_for_bot_session(DEEPDIVE_BROWSER_ACTOR, &profile_id);
             if let Err(e) = web::cdp_navigate(&BROWSER, initial_url, true).await {
                 let _ = BROWSER.close_session().await;
                 let _ = child.kill();
@@ -2309,7 +2309,7 @@ async fn live_chrome_60fps_canvas_game_e2e() {
             side_by_side: false,
         });
     }
-    BROWSER.allow_profile_for_session(&profile_id);
+    BROWSER.allow_profile_for_bot_session(DEEPDIVE_BROWSER_ACTOR, &profile_id);
 
     // Wait for page ready
     let mut ready = false;
@@ -2683,6 +2683,149 @@ async fn live_windows_apps_notepad_and_taskmgr_e2e() {
 }
 
 #[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "sends two real agent clicks to a disposable topmost button"]
+async fn live_two_team_cursors_receive_separate_clicks_without_deepdive() {
+    use std::ptr::null_mut;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+    use std::thread;
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    type MouseEvent = (u32, i32, i32);
+    const RECORDER_ID: usize = 1;
+    unsafe extern "system" fn record_button_messages(
+        hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM, _id: usize, recorder: usize,
+    ) -> LRESULT {
+        if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP)
+            && GetMessageExtraInfo() as usize == native::SKYDIVE_INPUT_EVENT_TAG
+        {
+            let events = &*(recorder as *const mpsc::SyncSender<MouseEvent>);
+            let mut point = POINT {
+                x: lp as u16 as i16 as i32,
+                y: (lp >> 16) as u16 as i16 as i32,
+            };
+            if ClientToScreen(hwnd, &mut point) != 0 {
+                let _ = events.try_send((message, point.x, point.y));
+            }
+        }
+        DefSubclassProc(hwnd, message, wp, lp)
+    }
+
+    struct WindowThread {
+        stop: Arc<AtomicBool>,
+        stopped: mpsc::Receiver<()>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for WindowThread {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if self.stopped.recv_timeout(Duration::from_secs(2)).is_ok() {
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+    }
+
+    desktop::ensure_dpi_aware();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_requested = stop.clone();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let (events_tx, events_rx) = mpsc::sync_channel::<MouseEvent>(16);
+    let (stopped_tx, stopped_rx) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || unsafe {
+        let class: Vec<u16> = "BUTTON\0".encode_utf16().collect();
+        let title: Vec<u16> = "Gemini Minis isolated team cursor fixture\0".encode_utf16().collect();
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW, class.as_ptr(), title.as_ptr(),
+            WS_VISIBLE | WS_POPUP, 100, 100, 440, 260, null_mut(), null_mut(), null_mut(), null_mut(),
+        );
+        if hwnd.is_null() {
+            let _ = ready_tx.try_send(None);
+            let _ = stopped_tx.try_send(());
+            return;
+        }
+        // The sender lives on this UI thread until the subclass has been removed.
+        let recorder = &events_tx as *const mpsc::SyncSender<MouseEvent> as usize;
+        if SetWindowSubclass(hwnd, Some(record_button_messages), RECORDER_ID, recorder) == 0 {
+            DestroyWindow(hwnd);
+            let _ = ready_tx.try_send(None);
+            let _ = stopped_tx.try_send(());
+            return;
+        }
+        if ready_tx.try_send(Some(hwnd as isize)).is_ok() {
+            let stop_at = Instant::now() + Duration::from_secs(18);
+            let mut msg: MSG = std::mem::zeroed();
+            while !stop_requested.load(Ordering::Acquire) && Instant::now() < stop_at {
+                // Keep synchronous Win32/UIA calls serviced while both agents run.
+                for _ in 0..64 {
+                    if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                        break;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        RemoveWindowSubclass(hwnd, Some(record_button_messages), RECORDER_ID);
+        DestroyWindow(hwnd);
+        let _ = stopped_tx.try_send(());
+    });
+    let _window = WindowThread { stop, stopped: stopped_rx, worker: Some(worker) };
+    let surface = ready_rx.recv_timeout(Duration::from_secs(4))
+        .expect("scratch window thread did not start")
+        .expect("scratch button could not be created or subclassed");
+    let dir = tempfile::tempdir().unwrap();
+    let manager = desktop::BotDesktopManager::new(dir.path().to_path_buf());
+    let action = |x: i32| json!({
+        "action": "click", "hwnd": surface, "desktop": true,
+        "screen_x": x, "screen_y": 220, "real_mouse": true, "skip_screenshot": true,
+        "restore_cursor": true,
+    });
+    let (left, right) = (action(195), action(410));
+    for x in [195, 410] {
+        assert_eq!(unsafe { WindowFromPoint(POINT { x, y: 220 }) } as isize, surface);
+    }
+    let clicks = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            manager.with_action_agent("Planner", manager.execute_action(&left)),
+            manager.with_action_agent("Builder", manager.execute_action(&right)),
+        )
+    }).await;
+    if clicks.is_err() {
+        manager.set_abort_requested(true);
+    }
+    let (a, b) = clicks.expect("agent clicks exceeded their deadline");
+    assert!(a.unwrap().last_error.is_none());
+    assert!(b.unwrap().last_error.is_none());
+    let mut events: Vec<_> = (0..4)
+        .map(|_| events_rx.recv_timeout(Duration::from_millis(500))
+            .expect("scratch button did not receive all four tagged input events"))
+        .collect();
+    events.extend(events_rx.try_iter());
+    assert_eq!(events.len(), 4);
+    let cursors = manager.overlay_state().agent_cursors;
+    for (name, x) in [("Planner", 195), ("Builder", 410)] {
+        assert!(events.chunks_exact(2).any(|pair| {
+            pair == [(WM_LBUTTONDOWN, x, 220), (WM_LBUTTONUP, x, 220)]
+        }));
+        let marker = cursors.iter().find(|c| c.agent_name == name).unwrap();
+        assert_eq!((marker.x, marker.y), (x, 220));
+        assert_eq!(marker.color, desktop::resolve_agent_cursor_color(name));
+    }
+    assert_eq!(cursors.len(), 2);
+    assert_ne!(cursors[0].color, cursors[1].color);
+}
+
+#[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "live MS Paint desktop E2E: spawns Paint, draws house strokes, verifies pixels + CF_DIB clipboard"]
 async fn live_paint_draw_house_and_clipboard_snippet_e2e() {
@@ -2700,24 +2843,21 @@ async fn live_paint_draw_house_and_clipboard_snippet_e2e() {
 
     let pre_hwnds: HashSet<isize> = desktop::get_visible_windows()
         .into_iter()
-        .filter(|w| {
-            w.process_name.eq_ignore_ascii_case("mspaint.exe")
-                || w.title.to_ascii_lowercase().contains("paint")
-        })
+        .filter(|w| w.process_name.eq_ignore_ascii_case("mspaint.exe"))
         .map(|w| w.hwnd)
         .collect();
 
     let mut spawned = Command::new(&paint_exe)
         .spawn()
         .expect("failed to launch MS Paint");
+    let _job = crate::tools::attach_to_kill_on_close_job_unlimited(spawned.id());
 
     let mut paint_hwnd = 0isize;
     for _ in 0..80 {
         let wins = desktop::get_visible_windows();
         if let Some(w) = wins.into_iter().find(|w| {
             !pre_hwnds.contains(&w.hwnd)
-                && (w.process_name.eq_ignore_ascii_case("mspaint.exe")
-                    || w.title.to_ascii_lowercase().contains("paint"))
+                && w.process_name.eq_ignore_ascii_case("mspaint.exe")
         }) {
             if native::dwm_window_bounds(w.hwnd)
                 .is_some_and(|(l, t, r, b)| r - l >= 400 && b - t >= 300)
@@ -2771,8 +2911,11 @@ async fn live_paint_draw_house_and_clipboard_snippet_e2e() {
         vec![to_px(0.42, 0.56), to_px(0.455, 0.56), to_px(0.455, 0.60), to_px(0.42, 0.60), to_px(0.42, 0.56)],
     ];
     let t0 = std::time::Instant::now();
+    let esc = native::escape_press_count();
     let pts_drawn = tokio::task::spawn_blocking(move || {
-        desktop::send_draw_strokes_paced(&strokes, false, 0, || false)
+        desktop::send_draw_strokes_paced(&strokes, false, 0, paint_hwnd, || {
+            native::escape_press_count() != esc
+        })
     })
     .await
     .unwrap()
@@ -2805,11 +2948,6 @@ async fn live_paint_draw_house_and_clipboard_snippet_e2e() {
     sleep(Duration::from_millis(200)).await;
     let _ = spawned.kill();
     let _ = spawned.wait();
-    if paint_pid != 0 && paint_pid != std::process::id() {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &paint_pid.to_string(), "/F"])
-            .output();
-    }
 
     assert!(diff > 0.003, "expected real drawn pixels on MS Paint canvas, got diff={diff:.4}");
     assert!(has_img, "expected CF_DIB clipboard image after snippet");
@@ -2843,14 +2981,16 @@ async fn live_blender_gui_orbit_and_hotkey_e2e() {
 
     // Launch Blender purely in GUI mode (ZERO --python, ZERO bpy scripts!)
     let mut spawned = Command::new(&blender_exe)
+        .arg("--factory-startup")
         .spawn()
         .expect("failed to launch Blender GUI");
+    let _job = crate::tools::attach_to_kill_on_close_job_unlimited(spawned.id());
 
     let mut blender_hwnd = 0isize;
     for _ in 0..120 {
         let wins = desktop::get_visible_windows();
         if let Some(w) = wins.into_iter().find(|w| {
-            !pre_hwnds.contains(&w.hwnd) && w.process_name.eq_ignore_ascii_case("blender.exe")
+            !pre_hwnds.contains(&w.hwnd) && w.pid == spawned.id() && w.process_name.eq_ignore_ascii_case("blender.exe")
         }) {
             if native::dwm_window_bounds(w.hwnd)
                 .is_some_and(|(l, t, r, b)| r - l >= 500 && b - t >= 350)
@@ -2890,10 +3030,11 @@ async fn live_blender_gui_orbit_and_hotkey_e2e() {
         }
     };
 
-    // Wait until Blender 5.2 actually finishes initializing OpenGL/Vulkan UI (non-uniform viewport patch, up to 12s).
-    let mut ready_ms = 0u128;
+    // The startup panel can disappear into a flat background while the GPU
+    // initializes. Require two consecutive rendered frames before sending keys.
+    let mut ready_frames = 0;
     let init_t0 = std::time::Instant::now();
-    for _ in 0..48 {
+    for _ in 0..120 {
         if let Some(sig) = tokio::task::spawn_blocking(move || {
             desktop::capture_point_patch_signature(cx, cy, patch_r)
         })
@@ -2903,21 +3044,20 @@ async fn live_blender_gui_orbit_and_hotkey_e2e() {
         {
             let min_v = sig.iter().copied().min().unwrap_or(0);
             let max_v = sig.iter().copied().max().unwrap_or(0);
-            if max_v.saturating_sub(min_v) >= 24 {
-                ready_ms = init_t0.elapsed().as_millis();
-                break;
-            }
+            ready_frames = if max_v.saturating_sub(min_v) >= 24 { ready_frames + 1 } else { 0 };
+            if ready_frames == 2 { break; }
+        } else {
+            ready_frames = 0;
         }
         sleep(Duration::from_millis(250)).await;
     }
+    assert_eq!(ready_frames, 2, "Blender did not render before the input deadline");
+    let ready_ms = init_t0.elapsed().as_millis();
     sleep(Duration::from_millis(800)).await;
     let _ = desktop::restore_and_activate_window(blender_hwnd);
     sleep(Duration::from_millis(300)).await;
-    let fg_before = native::get_foreground_window_meta();
-    println!(
-        "[live-blender-e2e] ready_ms={ready_ms} fg_before={fg_before:?}"
-    );
-    save_diag("blender_0_splash.png", blender_hwnd);
+    assert!(native::is_foreground_hwnd(blender_hwnd), "Blender lost focus before Escape");
+    println!("[live-blender-e2e] ready_ms={ready_ms}");
 
     // Dismiss splash screen via Escape, then neutral empty viewport click if splash still open
     tokio::task::spawn_blocking(move || {
@@ -2950,6 +3090,7 @@ async fn live_blender_gui_orbit_and_hotkey_e2e() {
     .expect("pre-orbit patch failed");
     let pre_min = pre_orbit.iter().copied().min().unwrap_or(0);
     let pre_max = pre_orbit.iter().copied().max().unwrap_or(0);
+    assert!(pre_max.saturating_sub(pre_min) >= 12, "Blender viewport is not ready");
     let t_orbit = std::time::Instant::now();
     tokio::task::spawn_blocking(move || {
         desktop::send_drag_extended(cx, cy, cx + 220, cy - 90, "middle", &[], true, blender_hwnd, || false)
@@ -2998,6 +3139,7 @@ async fn live_blender_gui_orbit_and_hotkey_e2e() {
     let pan_diff = desktop::patch_diff_ratio(&post_orbit, &post_pan);
 
     // 3. Shift+A Add menu hotkey (hovered over viewport center)
+    assert!(native::is_foreground_hwnd(blender_hwnd), "Blender lost focus before Add");
     tokio::task::spawn_blocking(move || {
         let _ = desktop::set_cursor_pos_physical(cx, cy);
         std::thread::sleep(Duration::from_millis(60));

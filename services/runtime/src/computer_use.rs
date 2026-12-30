@@ -8,6 +8,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+tokio::task_local! {
+    static FOREGROUND_INPUT_LEASE: Arc<tokio::sync::OwnedMutexGuard<()>>;
+    static DESKTOP_ACTION_AGENT: String;
+}
+
+pub(crate) fn spawn_foreground_worker<F, T>(work: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let lease = FOREGROUND_INPUT_LEASE.try_with(Arc::clone).ok();
+    tokio::task::spawn_blocking(move || {
+        // A dropped caller can cancel its async wait while the worker still releases keys/buttons.
+        let _lease = lease;
+        work()
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnnotationShape {
     pub kind: String, // "spotlight" | "circle" | "box" | "arrow" | "callout" | "step_badge" | "caption"
@@ -1593,6 +1611,7 @@ struct PreActionNotifier {
     abort_flag: Arc<AtomicBool>,
     steer_pending: Arc<AtomicBool>,
     last_agent_cursor: Arc<Mutex<Option<(i32, i32, std::time::Instant)>>>,
+    agent: Option<String>,
 }
 
 impl PreActionNotifier {
@@ -1651,6 +1670,17 @@ impl PreActionNotifier {
                 s.click_at_ms = now_epoch_ms();
             }
             s.cursor_action = cursor_action.to_string();
+            if let Some(agent) = &self.agent {
+                upsert_agent_cursor_vec(
+                    &mut s.agent_cursors,
+                    agent,
+                    screen_cursor_x,
+                    screen_cursor_y,
+                    cursor_action,
+                    cursor_action,
+                    now_epoch_ms(),
+                );
+            }
             s.updated_at = Utc::now().to_rfc3339();
             Some(BotComputerOverlayState::from(&*s))
         } else {
@@ -1900,7 +1930,7 @@ pub struct BotDesktopManager {
     pub steer_pending: Arc<AtomicBool>,
     steer_queue: Arc<Mutex<VecDeque<SteerInstruction>>>,
     pub(crate) controlling_run: Arc<Mutex<Option<String>>>,
-    pub desktop_action_lock: Arc<tokio::sync::Mutex<()>>,
+    desktop_action_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl BotDesktopManager {
@@ -3089,6 +3119,7 @@ impl BotDesktopManager {
             abort_flag: Arc::clone(&self.skydive.abort_requested),
             steer_pending: Arc::clone(&self.steer_pending),
             last_agent_cursor: Arc::clone(&self.last_agent_cursor),
+            agent: DESKTOP_ACTION_AGENT.try_with(String::clone).ok(),
         }
     }
 
@@ -3269,7 +3300,25 @@ impl BotDesktopManager {
         }
     }
 
+    pub(crate) async fn with_foreground_input<F: std::future::Future>(&self, future: F) -> F::Output {
+        if FOREGROUND_INPUT_LEASE.try_with(|_| ()).is_ok() {
+            return future.await;
+        }
+        let lease = self.desktop_action_lock.clone().lock_owned().await;
+        FOREGROUND_INPUT_LEASE.scope(Arc::new(lease), future).await
+    }
+
+    pub(crate) async fn with_action_agent<F: std::future::Future>(&self, agent: &str, future: F) -> F::Output {
+        DESKTOP_ACTION_AGENT.scope(agent.to_owned(), future).await
+    }
+
     pub async fn execute_action(&self, args: &Value) -> Result<BotComputerState> {
+        // The planner and team runner each embed this future in several
+        // branches. Keep native capture/dispatch state off their task stacks.
+        Box::pin(self.dispatch_action(args)).await
+    }
+
+    async fn dispatch_action(&self, args: &Value) -> Result<BotComputerState> {
         self.touch_skydive_activity();
         let action = args
             .get("action")
@@ -3363,6 +3412,7 @@ impl BotDesktopManager {
             let skydive = Arc::clone(&self.skydive);
             let state_arc = Arc::clone(&self.state);
             let last_cursor = Arc::clone(&self.last_agent_cursor);
+            let input_lock = Arc::clone(&self.desktop_action_lock);
 
             tokio::spawn(async move {
                 let started = std::time::Instant::now();
@@ -3391,7 +3441,17 @@ impl BotDesktopManager {
                     if !st_active {
                         break;
                     }
+                    let Ok(lease) = input_lock.clone().try_lock_owned() else {
+                        continue;
+                    };
+                    let skydive_for_tick = skydive.clone();
                     let _ = tokio::task::spawn_blocking(move || {
+                        let _lease = lease;
+                        if skydive_for_tick.glide_cancel.load(Ordering::Relaxed)
+                            || skydive_for_tick.abort_requested.load(Ordering::Relaxed)
+                        {
+                            return Ok(());
+                        }
                         send_wheel_delta_cross_platform(sx, sy, signed_delta)
                     })
                     .await;
@@ -3518,7 +3578,12 @@ impl BotDesktopManager {
         }
 
         if action == "open_url" || action == "search_web" {
-            return self.execute_native_visible_browser(&action, args).await;
+            return self.with_foreground_input(async {
+                if self.is_abort_requested() {
+                    return Err(anyhow!("Aborted: active desktop automation was cancelled"));
+                }
+                self.execute_native_visible_browser(&action, args).await
+            }).await;
         }
 
         // If user passes CSS selector (or active window is Chrome with native Remote Debugging / CDP), resolve via CDP first!
@@ -3542,7 +3607,7 @@ impl BotDesktopManager {
                         has_cdp = self.ensure_native_chrome_devtools_attached().await;
                     }
                     if has_cdp {
-                        if let Ok(Some(st)) = self.try_cdp_selector_action(&action, sel, args).await {
+                        if let Some(st) = self.try_cdp_selector_action(&action, sel, args).await? {
                             return Ok(st);
                         }
                     }
@@ -3551,13 +3616,24 @@ impl BotDesktopManager {
                 action.as_str(),
                 "click" | "double_click" | "right_click" | "type_text" | "set_text" | "press_key" | "scroll"
             ) {
-                if let Ok(Some(st)) = self.try_cdp_window_action(&action, args).await {
+                if let Some(st) = self.try_cdp_window_action(&action, args).await? {
                     return Ok(st);
                 }
             }
         }
 
-        self.execute_win32_action(&action, args).await
+        if is_mutating_desktop_action(&action)
+            || matches!(action.as_str(), "move_cursor" | "focus_window" | "window_action")
+        {
+            self.with_foreground_input(async {
+                if self.is_abort_requested() {
+                    return Err(anyhow!("Aborted: active desktop automation was cancelled"));
+                }
+                self.execute_win32_action(&action, args).await
+            }).await
+        } else {
+            self.execute_win32_action(&action, args).await
+        }
     }
 
     pub async fn execute_batch(&self, args: &Value) -> Result<ComputerBatchOutcome> {
@@ -4488,18 +4564,21 @@ impl BotDesktopManager {
             .unwrap_or("")
             .to_string();
         let notifier = self.pre_action_notifier();
-        let outcome = tokio::task::spawn_blocking(move || {
-            win32_desktop::perform_real_window_rect_action(
+        let outcome = self.with_foreground_input(async {
+            if self.is_abort_requested() {
+                return Err(anyhow!("Aborted: active desktop automation was cancelled"));
+            }
+            spawn_foreground_worker(move || win32_desktop::perform_real_window_rect_action(
                 hwnd_val,
                 &action_owned,
                 &loc,
                 &text_owned,
                 skip_screenshot,
                 Some(&notifier),
-            )
-        })
-        .await
-        .map_err(|e| anyhow!("Browser Win32 click join error: {e}"))??;
+            ))
+            .await
+            .map_err(|e| anyhow!("Browser Win32 click join error: {e}"))?
+        }).await?;
 
         self.push_action_log(outcome.log_summary.clone());
         let next_st = self.update_state(|st| {
@@ -5078,7 +5157,7 @@ impl BotDesktopManager {
                 });
                 return Ok(st);
             }
-            let win32_res = tokio::task::spawn_blocking(move || {
+            let win32_res = spawn_foreground_worker(move || {
                 win32_desktop::perform_hybrid_win32_action(
                     &action_for_worker,
                     &win32_args,
@@ -5347,6 +5426,38 @@ impl BotDesktopManager {
         });
         Ok(reset)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn foreground_lease_survives_canceled_waiter_until_native_work_releases_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = std::sync::Arc::new(BotDesktopManager::new(dir.path().to_path_buf()));
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, wait_for_release) = std::sync::mpsc::channel();
+    let job_desktop = desktop.clone();
+    let request = tokio::spawn(async move {
+        job_desktop.with_foreground_input(async {
+            job_desktop.with_foreground_input(async {
+                spawn_foreground_worker(move || {
+                    started.send(()).unwrap();
+                    wait_for_release.recv().unwrap();
+                })
+                .await
+                .unwrap();
+            }).await
+        }).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await.unwrap().unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(desktop.desktop_action_lock.try_lock().is_err());
+    release.send(()).unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        desktop.with_foreground_input(async {}),
+    ).await.unwrap();
 }
 
 pub fn score_app_match(app_name: &str, query: &str) -> i32 {
@@ -7097,15 +7208,16 @@ pub fn send_draw_strokes_paced(
     strokes: &[Vec<(i32, i32)>],
     smooth: bool,
     pace_ms: u64,
+    target_hwnd: isize,
     cancelled: impl Fn() -> bool,
 ) -> Result<usize> {
     #[cfg(windows)]
     {
-        return win32_desktop::send_draw_strokes_paced_impl(strokes, smooth, pace_ms, cancelled);
+        return win32_desktop::send_draw_strokes_paced_impl(strokes, smooth, pace_ms, target_hwnd, cancelled);
     }
     #[cfg(not(windows))]
     {
-        let _ = (strokes, smooth, pace_ms, cancelled);
+        let _ = (strokes, smooth, pace_ms, target_hwnd, cancelled);
         Err(anyhow!("Native stroke drawing requires Windows"))
     }
 }
@@ -7438,7 +7550,7 @@ mod win32_desktop {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+        GetAsyncKeyState, MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
         KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
         MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
         MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
@@ -10494,21 +10606,60 @@ mod win32_desktop {
     const VK_MENU_ID: u16 = 0x12;
 
     struct SafeCursorRestoreGuard {
-        orig_x: i32,
-        orig_y: i32,
-        active: bool,
+        original: Option<(i32, i32)>,
+        expected: Option<(i32, i32)>,
+    }
+    impl SafeCursorRestoreGuard {
+        fn new() -> Self {
+            let original = crate::skydive_native::physical_cursor();
+            Self { original, expected: original }
+        }
+
+        fn check_cursor(&self, tolerance: u32) -> Result<()> {
+            if self.expected.zip(crate::skydive_native::physical_cursor())
+                .is_some_and(|(expected, actual)| {
+                    actual.0.abs_diff(expected.0) <= tolerance
+                        && actual.1.abs_diff(expected.1) <= tolerance
+                })
+            {
+                Ok(())
+            } else {
+                Err(anyhow!("Cancelled: cursor moved during foreground input"))
+            }
+        }
+
+        fn check_after_absolute_move(&mut self, point: (i32, i32)) -> Result<()> {
+            self.expected = Some(point);
+            // An injected absolute move can be queued briefly before GetCursorPos sees it.
+            for _ in 0..4 {
+                if self.check_cursor(4).is_ok() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.check_cursor(4)
+        }
     }
     impl Drop for SafeCursorRestoreGuard {
         fn drop(&mut self) {
-            if self.active {
+            if let Some((x, y)) = self.original.filter(|_| self.check_cursor(3).is_ok()) {
                 unsafe {
-                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
-                        self.orig_x,
-                        self.orig_y,
-                    );
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y);
                 }
             }
         }
+    }
+
+    fn check_pointer_target(target_hwnd: isize, point: Option<(i32, i32)>) -> Result<()> {
+        if target_hwnd == 0
+            || !crate::skydive_native::is_foreground_hwnd(target_hwnd)
+            || point.is_some_and(|(x, y)| {
+                !crate::skydive_native::verify_point_belongs_to_hwnd(target_hwnd, x, y)
+            })
+        {
+            return Err(anyhow!("target changed: focus or occlusion changed"));
+        }
+        Ok(())
     }
 
     struct ModifierReleaseGuard {
@@ -10594,8 +10745,10 @@ mod win32_desktop {
         strokes: &[Vec<(i32, i32)>],
         smooth: bool,
         pace_ms: u64,
+        target_hwnd: isize,
         cancelled: impl Fn() -> bool,
     ) -> Result<usize> {
+        use crate::skydive_native::{is_user_mouse_button_down_except, PointerButton};
         if strokes.is_empty() {
             return Err(anyhow!("No strokes provided for draw_strokes"));
         }
@@ -10626,12 +10779,14 @@ mod win32_desktop {
                 }
             };
 
-            let mut orig_pt = POINT { x: 0, y: 0 };
-            let got_orig = GetCursorPos(&mut orig_pt) != 0;
-            let _cursor_guard = SafeCursorRestoreGuard {
-                orig_x: orig_pt.x,
-                orig_y: orig_pt.y,
-                active: got_orig,
+            let mut cursor_guard = SafeCursorRestoreGuard::new();
+            let check_interruption = |injected| -> Result<()> {
+                if cancelled() || crate::skydive_native::escape_press_count() != esc_start
+                    || is_user_mouse_button_down_except(injected)
+                {
+                    return Err(anyhow!("Cancelled: draw_strokes interrupted"));
+                }
+                check_pointer_target(target_hwnd, None)
             };
 
             let mut total_pts = 0usize;
@@ -10639,9 +10794,8 @@ mod win32_desktop {
                 if raw_stroke.len() < 2 {
                     continue;
                 }
-                if cancelled() || crate::skydive_native::escape_press_count() != esc_start {
-                    return Err(anyhow!("Cancelled: draw_strokes aborted"));
-                }
+                check_interruption(None)?;
+                cursor_guard.check_cursor(4)?;
                 let step_px = if pace_ms == 0 { 4.0 } else { 6.0 };
                 let pts = if smooth {
                     catmull_rom_resample(raw_stroke, step_px)
@@ -10652,8 +10806,15 @@ mod win32_desktop {
                     continue;
                 }
                 // Position cursor directly onto stroke start so WinUI 3 / Paint canvas captures pointerdown cleanly.
-                let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(pts[0].0, pts[0].1);
+                check_pointer_target(target_hwnd, Some(pts[0]))?;
+                if windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(pts[0].0, pts[0].1) == 0 {
+                    return Err(format_win32_input_error("draw_strokes SetCursorPos"));
+                }
+                cursor_guard.expected = Some(pts[0]);
                 std::thread::sleep(Duration::from_millis(8));
+                check_interruption(None)?;
+                cursor_guard.check_cursor(3)?;
+                check_pointer_target(target_hwnd, Some(pts[0]))?;
                 let down = [
                     make_abs(pts[0].0, pts[0].1, MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE_ID),
                     INPUT {
@@ -10684,9 +10845,11 @@ mod win32_desktop {
                 };
                 if pace_ms == 0 {
                     // Chunked NOCOALESCE packets keep strokes crisp/watertight while staying Esc-cancellable.
-                    for chunk in pts[1..].chunks(128) {
-                        if cancelled() || crate::skydive_native::escape_press_count() != esc_start {
-                            return Err(anyhow!("Cancelled: draw_strokes aborted mid-stroke"));
+                    for chunk in pts[1..].chunks(32) {
+                        check_interruption(Some(PointerButton::Left))?;
+                        cursor_guard.check_cursor(4)?;
+                        for &point in chunk {
+                            check_pointer_target(target_hwnd, Some(point))?;
                         }
                         let batch: Vec<INPUT> = chunk
                             .iter()
@@ -10699,22 +10862,30 @@ mod win32_desktop {
                             batch.as_ptr(),
                             std::mem::size_of::<INPUT>() as i32,
                         );
-                        if sent == 0 {
+                        if sent != batch.len() as u32 {
                             return Err(format_win32_input_error("draw_strokes NOCOALESCE SendInput"));
+                        }
+                        if let Some(&end) = chunk.last() {
+                            cursor_guard.check_after_absolute_move(end)?;
                         }
                     }
                     std::thread::sleep(Duration::from_millis(6));
                 } else {
                     let wait = Duration::from_millis(pace_ms.clamp(1, 20));
                     for &(px, py) in &pts[1..] {
-                        if cancelled() || crate::skydive_native::escape_press_count() != esc_start {
-                            return Err(anyhow!("Cancelled: draw_strokes aborted mid-stroke"));
-                        }
+                        check_interruption(Some(PointerButton::Left))?;
+                        cursor_guard.check_cursor(4)?;
+                        check_pointer_target(target_hwnd, Some((px, py)))?;
                         let mv = make_abs(px, py, MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE_ID);
-                        let _ = SendInput(1, &mv, std::mem::size_of::<INPUT>() as i32);
+                        if SendInput(1, &mv, std::mem::size_of::<INPUT>() as i32) == 0 {
+                            return Err(format_win32_input_error("draw_strokes NOCOALESCE SendInput"));
+                        }
+                        cursor_guard.check_after_absolute_move((px, py))?;
                         std::thread::sleep(wait);
                     }
                 }
+                check_interruption(Some(PointerButton::Left))?;
+                cursor_guard.check_cursor(4)?;
                 up_guard.release_now()?;
                 total_pts += pts.len();
                 std::thread::sleep(Duration::from_millis(8));
@@ -10737,13 +10908,15 @@ mod win32_desktop {
         target_hwnd: isize,
         cancelled: impl Fn() -> bool,
     ) -> Result<()> {
+        use crate::skydive_native::{is_user_mouse_button_down_except, PointerButton};
         let btn_low = button.trim().to_ascii_lowercase();
-        let (down_flag, up_flag) = match btn_low.as_str() {
-            "middle" | "mid" | "wheel" => (MOUSEEVENTF_MIDDLEDOWN_ID, MOUSEEVENTF_MIDDLEUP_ID),
-            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        let (pressed_button, down_flag, up_flag) = match btn_low.as_str() {
+            "middle" | "mid" | "wheel" => (PointerButton::Middle, MOUSEEVENTF_MIDDLEDOWN_ID, MOUSEEVENTF_MIDDLEUP_ID),
+            "right" => (PointerButton::Right, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            "left" => (PointerButton::Left, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            _ => return Err(anyhow!("Unsupported drag mouse button")),
         };
-        let do_relative = use_relative || matches!(btn_low.as_str(), "middle" | "mid" | "wheel");
+        let do_relative = use_relative || pressed_button == PointerButton::Middle;
 
         let mut mod_vks: Vec<u16> = Vec::new();
         for m in modifiers {
@@ -10761,30 +10934,37 @@ mod win32_desktop {
         unsafe {
             ensure_per_monitor_dpi_aware();
             let esc_start = crate::skydive_native::escape_press_count();
-            if crate::skydive_native::is_user_mouse_button_down() {
-                return Err(anyhow!("Cancelled: user is dragging (before extended drag)"));
-            }
-            if target_hwnd != 0 && GetForegroundWindow() as isize != target_hwnd {
-                return Err(anyhow!("Target window lost focus before drag"));
-            }
-
-            let mut orig_pt = POINT { x: 0, y: 0 };
-            let got_orig = GetCursorPos(&mut orig_pt) != 0;
-            // Drop order (LIFO): button UP -> modifier UP -> cursor restore.
-            let _cursor_guard = SafeCursorRestoreGuard {
-                orig_x: orig_pt.x,
-                orig_y: orig_pt.y,
-                active: got_orig,
+            let check_interruption = |injected, point| -> Result<()> {
+                if cancelled() || crate::skydive_native::escape_press_count() != esc_start
+                    || is_user_mouse_button_down_except(injected)
+                {
+                    return Err(anyhow!("Cancelled: drag interrupted"));
+                }
+                check_pointer_target(target_hwnd, point)
             };
+            check_interruption(None, Some((x1, y1)))?;
+            if !do_relative {
+                check_pointer_target(target_hwnd, Some((x2, y2)))?;
+            }
+            // Drop order (LIFO): button UP -> modifier UP -> cursor restore.
+            let mut cursor_guard = SafeCursorRestoreGuard::new();
 
-            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x1, y1);
+            if windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x1, y1) == 0 {
+                return Err(format_win32_input_error("Drag SetCursorPos"));
+            }
+            cursor_guard.expected = Some((x1, y1));
             std::thread::sleep(Duration::from_millis(16));
+            check_interruption(None, Some((x1, y1)))?;
+            cursor_guard.check_cursor(3)?;
 
             let mut mod_guard = ModifierReleaseGuard {
                 vks: Vec::new(),
                 released: false,
             };
             for &vk in &mod_vks {
+                if GetAsyncKeyState(vk as i32) < 0 {
+                    return Err(anyhow!("Cancelled: a drag modifier is already held"));
+                }
                 let down = INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {
@@ -10806,6 +10986,8 @@ mod win32_desktop {
                 std::thread::sleep(Duration::from_millis(16));
             }
 
+            check_interruption(None, Some((x1, y1)))?;
+            cursor_guard.check_cursor(3)?;
             let btn_down = INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
@@ -10827,6 +11009,7 @@ mod win32_desktop {
                 released: false,
             };
             std::thread::sleep(Duration::from_millis(18));
+            cursor_guard.check_cursor(4)?;
 
             if do_relative {
                 let total_dx = x2 - x1;
@@ -10834,13 +11017,11 @@ mod win32_desktop {
                 let steps = 16i32;
                 let mut prev_cx = 0i32;
                 let mut prev_cy = 0i32;
+                let mut previous_step_tolerance = 4;
                 for i in 1..=steps {
-                    if cancelled() || crate::skydive_native::escape_press_count() != esc_start {
-                        return Err(anyhow!("Cancelled: extended relative drag aborted"));
-                    }
-                    if target_hwnd != 0 && GetForegroundWindow() as isize != target_hwnd {
-                        return Err(anyhow!("Target window lost focus during relative drag"));
-                    }
+                    check_interruption(Some(pressed_button), None)?;
+                    cursor_guard.check_cursor(previous_step_tolerance)?;
+                    cursor_guard.expected = crate::skydive_native::physical_cursor();
                     let next_cx = ((total_dx as i64 * i as i64) / steps as i64) as i32;
                     let next_cy = ((total_dy as i64 * i as i64) / steps as i64) as i32;
                     let step_dx = next_cx - prev_cx;
@@ -10864,26 +11045,32 @@ mod win32_desktop {
                         if SendInput(1, &mv, std::mem::size_of::<INPUT>() as i32) == 0 {
                             return Err(format_win32_input_error("Relative drag move SendInput"));
                         }
+                        // Relative mouse input can be accelerated by Windows or captured by an app.
+                        previous_step_tolerance = step_dx.unsigned_abs().max(step_dy.unsigned_abs())
+                            .saturating_mul(4).saturating_add(4);
+                    } else {
+                        previous_step_tolerance = 4;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
+                cursor_guard.check_cursor(previous_step_tolerance)?;
+                cursor_guard.expected = crate::skydive_native::physical_cursor();
             } else {
                 let path = compute_cubic_bezier_cursor_path((x1, y1), (x2, y2), 14);
                 for (ix, iy) in path {
-                    if cancelled() || crate::skydive_native::escape_press_count() != esc_start {
-                        return Err(anyhow!("Cancelled: extended drag aborted"));
-                    }
-                    if target_hwnd != 0 && GetForegroundWindow() as isize != target_hwnd {
-                        return Err(anyhow!("Target window lost focus during drag"));
-                    }
+                    check_interruption(Some(pressed_button), Some((ix, iy)))?;
+                    cursor_guard.check_cursor(4)?;
                     if windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(ix, iy) == 0 {
                         return Err(format_win32_input_error("Extended drag SetCursorPos"));
                     }
+                    cursor_guard.expected = Some((ix, iy));
                     std::thread::sleep(Duration::from_millis(8));
                 }
             }
 
             std::thread::sleep(Duration::from_millis(12));
+            check_interruption(Some(pressed_button), None)?;
+            cursor_guard.check_cursor(4)?;
             up_guard.release_now()?;
             std::thread::sleep(Duration::from_millis(10));
             mod_guard.release_now();

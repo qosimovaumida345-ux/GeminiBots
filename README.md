@@ -15,8 +15,17 @@ Windows uchun o'zbek tilidagi agentli dasturlash va Spark & Minis studiyasi.
 ```powershell
 npm run build:installer
 ```
-Chiqish fayli: `apps/desktop/src-tauri/target/release/bundle/nsis/Gemini Minis_1.4.4_x64-setup.exe`
-Android Companion APK: `apps/android/app/build/outputs/apk/release/app-release.apk` (`Gemini.Minis.Companion_1.4.4.apk`)
+Windows paketi `apps/desktop/src-tauri/target/release/bundle/nsis/` ichida `Gemini Minis_<version>_x64-setup.exe` nomi bilan yaratiladi. Android release paketi `apps/android/app/build/outputs/apk/release/app-release.apk` manziliga yoziladi.
+
+## DeepDive oynasi
+
+Gemini Minis ichida **DeepDive** tugmasini bosing yoki lokal Windows build tayyor bo‘lgach quyidagi buyruqni ishga tushiring.
+
+```powershell
+& ".\apps\desktop\src-tauri\target\release\gemini-bots-desktop.exe" --deepdive
+```
+
+Bulutni bosish yozish maydonini yig‘adi yoki ochadi. **Shift + Enter** yangi satr qo‘shadi. Birinchi yuborishda ekran ruxsatini ko‘rib chiqing. Matn saqlanadi va tasdiqdan keyingi **Enter** bilan jo‘natiladi. Mikrofon alohida yoqiladi. **…** menyusi boshqaruv tugmalarini ko‘rsatadi. Mustaqil oynani yopish uchun bulut ustida o‘ng tugmani bosing. Faol vazifa bo‘lsa, birinchi bosish uni to‘xtatadi.
 
 ## Tezkor Testlar
 ```powershell

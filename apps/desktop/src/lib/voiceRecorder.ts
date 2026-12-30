@@ -55,7 +55,7 @@ export function analyzeVadFrame(samples: Float32Array, _sampleRate = 16000): Vad
 /**
  * Rejects trimmed 16 kHz PCM clips that consist only of mouse clicks,
  * double-clicks, isolated keyboard clacks, or broadband high-frequency hiss.
- * Evaluated BEFORE high-pass filtering so low-frequency / steady test signals pass cleanly.
+ * Also reject long, near-sinusoidal hum before high-pass and gain normalization.
  */
 export function isImpulsiveNoiseClip(samples16k: Float32Array, sampleRate = 16000): boolean {
   if (samples16k.length === 0) return true;
@@ -87,11 +87,13 @@ export function isImpulsiveNoiseClip(samples16k: Float32Array, sampleRate = 1600
 
   const gate = Math.max(0.002, peak * 0.10);
   let activeFrames = 0;
+  let activeSum = 0;
   let activeSqSum = 0;
   let activeZcrSum = 0;
   for (let f = 0; f < numFrames; f += 1) {
     if (frameRms[f] >= gate) {
       activeFrames += 1;
+      activeSum += frameRms[f];
       activeSqSum += frameRms[f] * frameRms[f];
       activeZcrSum += frameZcr[f];
     }
@@ -105,6 +107,28 @@ export function isImpulsiveNoiseClip(samples16k: Float32Array, sampleRate = 1600
   if (activeFrames <= 11 && (crest > 3.8 || activeZcr > 0.28)) return true;
   if (activeFrames <= 16 && crest > 5.8) return true;
   if (activeZcr > 0.38) return true;
+  // Resampling can move broadband hiss just below the ZCR threshold.
+  // Unlike short fricatives, it stays uniformly loud for many frames.
+  if (activeFrames >= 55 && activeZcr > 0.36 && crest < 3) {
+    const mean = activeSum / activeFrames;
+    const variance = Math.max(0, activeSqSum / activeFrames - mean * mean);
+    if (variance < (mean * 0.07) ** 2) return true;
+  }
+  // A steady tone has a peak/RMS ratio near sqrt(2). Require both a very
+  // stable envelope and continuous energy. Keep short words and speech with
+  // pauses or multiple formants, even when spoken softly over a running fan.
+  if (activeFrames >= 55 && crest < 1.68 && activeZcr < 0.08) {
+    let first = -1;
+    let last = 0;
+    let stable = 0;
+    for (let f = 0; f < numFrames; f++) {
+      if (frameRms[f] < gate) continue;
+      if (first < 0) first = f;
+      last = f;
+      if (Math.abs(frameRms[f] - activeRms) <= activeRms * 0.12) stable++;
+    }
+    if (stable >= 0.95 * (last - first + 1)) return true;
+  }
   return false;
 }
 

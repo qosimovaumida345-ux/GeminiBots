@@ -246,7 +246,7 @@ describe('v1.7.0 Opal Design System, Performance, Updater, Chrome Permissions & 
       deepDive: async (op: string, payload: Record<string, unknown> = {}) => {
         calls.push({ op, id: payload.id as string | undefined });
         if (op === 'voice_turn' && payload.id === 'old-pkt') {
-          return { reason: 'stale', phase: 'ready' };
+          return { reason: 'stale_before_upload', phase: 'error' };
         }
         if (op === 'status') {
           return { id: 'fresh-pkt', phase: 'ready' };
@@ -262,6 +262,7 @@ describe('v1.7.0 Opal Design System, Performance, Updater, Chrome Permissions & 
     const outcome = await runDeepDiveVoiceTurn({
       client: mockClient,
       id: 'old-pkt',
+      consent: { microphone: true, languages: ['uz'] },
       lang: 'uz',
       wavBase64: 'AA==',
       hwnd: 0,
@@ -332,7 +333,13 @@ describe('v1.7.0 Opal Design System, Performance, Updater, Chrome Permissions & 
       inputBuffer: {
         getChannelData: () => {
           const b = new Float32Array(2048);
-          b.fill(amp);
+          // A DC offset is stationary noise. Simulate a sustained voiced
+          // syllable with a fundamental, harmonics and a moving envelope.
+          for (let i = 0; i < b.length; i++) {
+            const t = i / 16000;
+            b[i] = amp * (0.8 + 0.2 * Math.sin(45 * t))
+              * (Math.sin(960 * t) + 0.44 * Math.sin(2850 * t));
+          }
           return b;
         },
       },

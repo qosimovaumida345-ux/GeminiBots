@@ -1954,7 +1954,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       // sendCompat sends User-Agent and Accept
       expect(seenHeaders.length).toBeGreaterThanOrEqual(2);
       for (const h of seenHeaders) {
-        expect(h.ua).toBe('GeminiMinisCloud/1.7.5');
+        expect(h.ua).toBe('GeminiMinisCloud/1.7.6');
         expect(h.accept).toBe('application/json, text/event-stream');
       }
 
@@ -2028,7 +2028,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       expect(res3.errorCode).toBe('upstream_waf_blocked');
       expect(res3.retryable).toBe(true);
 
-      // 4. sendNative sends User-Agent: GeminiMinisCloud/1.7.5 and Accept: application/json, text/event-stream
+      // 4. sendNative sends User-Agent: GeminiMinisCloud/1.7.6 and Accept: application/json, text/event-stream
       geminiKeyPool.reset();
       let nativeUa: string | null = null;
       let nativeAccept: string | null = null;
@@ -2050,7 +2050,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
         },
       });
       expect(resNative.upstreamResp?.status).toBe(200);
-      expect(nativeUa).toBe('GeminiMinisCloud/1.7.5');
+      expect(nativeUa).toBe('GeminiMinisCloud/1.7.6');
       expect(nativeAccept).toBe('application/json, text/event-stream');
     } finally {
       restoreEnv(snap);
@@ -3144,8 +3144,44 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
     const elapsed = Date.now() - start;
     expect(res.upstreamResp?.status).toBe(200);
     expect(elapsed).toBeGreaterThanOrEqual(100);
+    expect(res.routeMs).toBeGreaterThanOrEqual(100);
     expect(breaker.getInFlight('gemini_free')).toBe(0);
     expect(geminiKeyPool.getInFlight('AIzaShortCooldown123456')).toBe(0);
+  });
+
+  it('reports cancellation during a brief DeepDive cooldown without calling upstream', async () => {
+    geminiKeyPool.reset();
+    const breaker = new ProviderCircuitBreaker();
+    const now = Date.now();
+    breaker.recordPoolCooldown('gemini_free', 429, 'rate limit fixture', now + 1_000, now);
+    const controller = new AbortController();
+    const fetchFn = vi.fn<typeof fetch>().mockRejectedValue(new Error('Unexpected provider call'));
+    const abortTimer = setTimeout(() => controller.abort(), 25);
+    try {
+      const res = await dispatchMultiProviderChat({
+        fetchFn,
+        body: { model: 'skydive-auto', deepdive: true, messages: [] },
+        requestedModel: 'skydive-auto',
+        effectiveEffort: 'off',
+        hasImages: false,
+        breaker,
+        env: { GEMINI_API_KEY: 'AIzaMockDeepDiveCooldownOnly' },
+        signal: controller.signal,
+      });
+      expect(res).toMatchObject({
+        canceled: true,
+        errorCode: 'client_canceled',
+        attempts: 0,
+        providerStatus: null,
+        upstreamResp: null,
+        retryable: false,
+        retryAfterMs: null,
+      });
+      expect(res.routeMs).toBeGreaterThanOrEqual(1);
+      expect(fetchFn).not.toHaveBeenCalled();
+    } finally {
+      clearTimeout(abortTimer);
+    }
   });
 
   it('survives a 60-request sustained DeepDive + 3-way parallel Teamwork soak with realistic 429/504 faults and zero leaked leases', async () => {

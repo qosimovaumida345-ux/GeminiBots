@@ -27,13 +27,14 @@ export function followUpContextMatches(
   current?: FollowUpContext,
 ): boolean {
   if (!captured || (captured.hwnd <= 0 && !captured.title.trim())) return true;
-  if (!current || (current.hwnd <= 0 && !current.title.trim())) return true;
+  if (!current || (current.hwnd <= 0 && !current.title.trim())) return false;
+  if (captured.hwnd > 0 && current.hwnd <= 0) return false;
   if (captured.hwnd > 0 && current.hwnd > 0 && captured.hwnd !== current.hwnd) {
     return false;
   }
   const a = normalizeFollowUpTitle(captured.title);
   const b = normalizeFollowUpTitle(current.title);
-  if (a && b && a !== b) {
+  if (a && a !== b) {
     return false;
   }
   return true;
@@ -70,12 +71,14 @@ export class DeepDiveFollowUps {
     this.commands = this.commands.filter(item => item.expires > Date.now());
     if (this.pending + this.commands.length >= 3) return;
     const { signal } = this.controller;
+    // Bound lifetime from capture, including any queue and recognition delay.
+    const expires = Date.now() + FOLLOW_UP_TTL_MS;
     const capturedContext = context ? { hwnd: context.hwnd, title: context.title } : undefined;
     this.pending++;
     this.tail = this.tail.then(async () => {
-      if (signal.aborted) return;
+      if (signal.aborted || Date.now() >= expires) return;
       const r: DiveState = await client.deepDive('audio', { ...payload, listen_only: true }, signal);
-      if (signal.aborted) return;
+      if (signal.aborted || Date.now() >= expires) return;
       if (r.reason && ['login_401', 'limit_429', 'deepdive_limit', 'budget', 'stt_unavailable'].includes(r.reason)) {
         onFailure(r.reason);
         return;
@@ -83,7 +86,7 @@ export class DeepDiveFollowUps {
       const text = r.text?.trim();
       this.commands = this.commands.filter(item => item.expires > Date.now());
       if (!text || this.commands.length >= 3) return;
-      this.commands.push({ text, expires: Date.now() + FOLLOW_UP_TTL_MS, context: capturedContext });
+      this.commands.push({ text, expires, context: capturedContext });
       onReady();
     }).catch(() => {
       if (!signal.aborted) onFailure('unverified');

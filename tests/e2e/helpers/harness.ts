@@ -153,11 +153,13 @@ export interface StartIsolatedStackOptions {
   needVite?: boolean;
   runtimeToken?: string;
   initialCloudEmail?: string;
+  isolateBrowserProfiles?: boolean;
 }
 
 export interface IsolatedStack {
   rootDir: string;
   runtimeExe: string;
+  runtimePid?: number;
   runtimePort: number;
   runtimeUrl: string;
   runtimeToken: string;
@@ -400,6 +402,9 @@ export async function startIsolatedStack(
       GEMINI_BOTS_RUNTIME_DIR: path.join(rootDir, 'services', 'runtime'),
       GEMINI_BOTS_CLOUD_URL: cloudUrl,
       GEMINI_BOTS_PARENT_PID: String(process.pid),
+      ...(options.isolateBrowserProfiles
+        ? { GEMINI_BOTS_CHROME_USER_DATA_DIRS: `chrome=${path.join(dataDir, 'isolated-browser-profile')}` }
+        : {}),
     },
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -952,6 +957,7 @@ export async function startIsolatedStack(
   return {
     rootDir,
     runtimeExe,
+    runtimePid: runtimeProc.pid,
     runtimePort,
     runtimeUrl,
     runtimeToken,

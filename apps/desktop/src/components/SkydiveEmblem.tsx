@@ -12,31 +12,27 @@ export type SkydiveEmblemProps = DeepDiveEmblemProps;
 
 /**
  * Approved DeepDive identity — luminous mint-emerald scalloped glass cloud with
- * a crisp bold rounded play-triangle/pointer prism facing right-down. Built with
- * an original symmetric scalloped cloud path, soft volumetric radial sheen,
+ * a rounded, inset directional pointer. Built with
+ * an original asymmetric cloud path, soft volumetric radial sheen,
  * frosted emerald rim, and distinct state palettes.
  */
 const MINT_CLOUD_PATH =
-  'M 60 18 ' +
-  'C 72.5 18 81.8 25.2 84.8 35.6 ' +
-  'C 95.8 38.2 103.5 47.4 103.5 58.6 ' +
-  'C 103.5 70.6 94.8 80.2 83.2 82.0 ' +
-  'C 79.4 93.0 70.6 100.5 60 100.5 ' +
-  'C 49.4 100.5 40.6 93.0 36.8 82.0 ' +
-  'C 25.2 80.2 16.5 70.6 16.5 58.6 ' +
-  'C 16.5 47.4 24.2 38.2 35.2 35.6 ' +
-  'C 38.2 25.2 47.5 18 60 18 Z';
+  'M 29 29 C 31 8 56 0 70 16 ' +
+  'C 89 7 109 23 103 43 C 121 54 115 80 96 84 ' +
+  'C 94 107 68 117 53 102 C 33 115 11 97 18 77 ' +
+  'C -2 64 6 34 29 29 Z';
 
 const CLOUD_SPECULAR_HIGHLIGHT =
   'M 31 44 C 34.5 29.5 46 22.5 60 22.5 C 72 22.5 82 28.2 86.5 39 C 76.5 33.8 66 32.8 54 35.2 C 44 37.2 36.5 40.2 31 44 Z';
 
-// Bold rounded play-triangle / pointer prism rotated +20° clockwise (facing right-down).
+// Rounded pointer with a concave heel, distinct even at taskbar scale.
 const PRISM_POINTER_PATH =
-  'M 62.0 46.0 L 74.1 60.5 Q 79.7 67.2 71.1 68.7 L 52.5 72.0 Q 43.9 73.5 46.9 65.3 L 53.4 47.5 Q 56.4 39.3 62.0 46.0 Z';
+  'M 40 47 Q 37 37 48 40 L 78 49 Q 87 53 80 61 L 68 67 ' +
+  'L 62 79 Q 55 87 50 77 Z';
 
 // Subtle inner top facet sheen to give the dark prism tactile glass depth.
 const PRISM_INNER_BEVEL_PATH =
-  'M 57.6 46.2 Q 59.2 44.6 61.1 46.8 L 71.5 59.2 Q 72.4 60.4 70.8 60.5 L 55.2 58.8 Q 53.3 58.6 54.0 56.8 Z';
+  'M 43 48 Q 41 40 49 43 L 75 51 Q 79 53 75 54 L 53 53 Z';
 
 const STATE_PALETTES = {
   idle: {
@@ -110,7 +106,7 @@ export const DeepDiveEmblem: React.FC<DeepDiveEmblemProps> = ({
   const cloudTop = active ? pal.cloudTop : '#E1FBF2';
   const cloudMid = active ? pal.cloudMid : '#9BEAD5';
   const cloudBottom = active ? pal.cloudBottom : '#57CFAF';
-  const haloOpacity = active ? pal.haloOpacity : 0.24;
+  const haloOpacity = active ? pal.haloOpacity * 0.16 : 0.04;
   const rimOpacity = active ? 0.92 : 0.68;
 
   return (
@@ -142,10 +138,12 @@ export const DeepDiveEmblem: React.FC<DeepDiveEmblemProps> = ({
           <stop offset="100%" stopColor={cloudBottom} />
         </linearGradient>
 
-        <radialGradient id={depthGradId} cx="50%" cy="58%" r="50%">
-          <stop offset="0%" stopColor="#D1FAE5" stopOpacity={active ? '0.46' : '0.32'} />
-          <stop offset="56%" stopColor="#34D399" stopOpacity={active ? '0.26' : '0.14'} />
-          <stop offset="100%" stopColor="#059669" stopOpacity="0.28" />
+        <radialGradient id={depthGradId} cx="52%" cy="61%" r="46%">
+          <stop offset="0%" stopColor="#008745" />
+          <stop offset="52%" stopColor="#00B965" stopOpacity="0.98" />
+          <stop offset="66%" stopColor="#34D399" stopOpacity="0.92" />
+          <stop offset="78%" stopColor="#59E69B" stopOpacity="0.84" />
+          <stop offset="100%" stopColor="#B8FFD4" stopOpacity="0.45" />
         </radialGradient>
 
         <linearGradient id={specGradId} x1="36" y1="20" x2="72" y2="48" gradientUnits="userSpaceOnUse">
@@ -155,15 +153,15 @@ export const DeepDiveEmblem: React.FC<DeepDiveEmblemProps> = ({
         </linearGradient>
 
         <radialGradient id={coreSheenId} cx="50%" cy="58%" r="50%">
-          <stop offset="0%" stopColor={pal.coreGlow} stopOpacity={active ? '0.52' : '0.28'} />
+          <stop offset="0%" stopColor={pal.coreGlow} stopOpacity="0.05" />
           <stop offset="60%" stopColor="#6EE7B7" stopOpacity={active ? '0.22' : '0.12'} />
           <stop offset="100%" stopColor={pal.cloudBottom} stopOpacity="0" />
         </radialGradient>
 
         <linearGradient id={glyphGradId} x1="46" y1="40" x2="76" y2="74" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#1B433E" />
-          <stop offset="48%" stopColor={pal.chevron} />
-          <stop offset="100%" stopColor="#061412" />
+          <stop offset="0%" stopColor="#00532C" />
+          <stop offset="48%" stopColor="#003D1E" />
+          <stop offset="100%" stopColor="#002712" />
         </linearGradient>
 
         <filter id={glyphShadowId} x="-30%" y="-30%" width="160%" height="160%">
@@ -218,7 +216,7 @@ export const DeepDiveEmblem: React.FC<DeepDiveEmblemProps> = ({
         style={{ transformOrigin: '60px 59px' }}
       />
 
-      {/* Crisp bold rounded play-triangle/pointer prism facing right-down */}
+      {/* Inset pointer */}
       <g
         className="deepdive-core-glyph skydive-cursor-glyph"
         data-glyph="prism"
@@ -236,7 +234,7 @@ export const DeepDiveEmblem: React.FC<DeepDiveEmblemProps> = ({
         <path
           d={PRISM_INNER_BEVEL_PATH}
           fill="#FFFFFF"
-          fillOpacity="0.14"
+          fillOpacity="0.04"
         />
       </g>
     </svg>

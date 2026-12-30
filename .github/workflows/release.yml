@@ -173,7 +173,8 @@ jobs:
           $overrideObj = [ordered]@{
             bundle = [ordered]@{
               createUpdaterArtifacts = $useUpdater
-              resources = @("resources/gemini-minis-companion.apk")
+              # Tauri replaces the base resources array when merging this override.
+              resources = @("icons/deepdive.ico", "resources/gemini-minis-companion.apk")
             }
           }
           $overridePath = Join-Path $env:TEMP "tauri-release-override.json"

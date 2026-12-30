@@ -111,17 +111,17 @@ describe('DeepDiveWindow v1.5.9 voice resilience, waveform & error visibility', 
     expect(grantedHtml).not.toMatch(/data-testid="dd-setup-accept"[^>]*disabled=""/);
   });
 
-  it('renders DeepDiveSetup by default when DeepDiveWindow opens without initialState', () => {
+  it('opens a muted editable capsule and requests consent only on deliberate use', () => {
     const html = renderToStaticMarkup(
       <I18nProvider>
         <DeepDiveWindow />
       </I18nProvider>,
     );
-    expect(html).toContain('data-testid="deepdive-setup"');
-    expect(html).not.toContain('<select');
-    expect(html).toContain('data-testid="dd-consent-screen"');
-    expect(html).toContain('data-testid="dd-consent-mic"');
-    expect(html).toMatch(/data-testid="dd-setup-accept"[^>]*disabled=""/);
+    expect(html).not.toContain('data-testid="deepdive-setup"');
+    expect(html).toContain('dd-compact');
+    expect(html).toContain('data-testid="deepdive-input"');
+    expect(html).toMatch(/data-testid="deepdive-mic"[^>]*data-muted="true"/);
+    expect(html).toMatch(/<button[^>]*hidden=""[^>]*data-testid="deepdive-send"/);
   });
 
   it('clears secondary languages when switching primary language in DeepDiveSetup', () => {
