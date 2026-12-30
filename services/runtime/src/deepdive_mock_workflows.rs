@@ -2681,3 +2681,364 @@ async fn live_windows_apps_notepad_and_taskmgr_e2e() {
         }
     }
 }
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live MS Paint desktop E2E: spawns Paint, draws house strokes, verifies pixels + CF_DIB clipboard"]
+async fn live_paint_draw_house_and_clipboard_snippet_e2e() {
+    use std::collections::HashSet;
+    use std::process::Command;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    let apps = desktop::discover_installed_apps(Some("paint"));
+    let paint_app = apps
+        .iter()
+        .find(|a| a.launch_target.to_ascii_lowercase().contains("mspaint"))
+        .expect("MS Paint executable must be discoverable on Windows");
+    let paint_exe = paint_app.launch_target.clone();
+    println!("[live-paint-e2e] discovered: {} -> {}", paint_app.name, paint_exe);
+
+    let pre_hwnds: HashSet<isize> = desktop::get_visible_windows()
+        .into_iter()
+        .filter(|w| {
+            w.process_name.eq_ignore_ascii_case("mspaint.exe")
+                || w.title.to_ascii_lowercase().contains("paint")
+        })
+        .map(|w| w.hwnd)
+        .collect();
+
+    let mut spawned = Command::new(&paint_exe)
+        .spawn()
+        .expect("failed to launch MS Paint");
+
+    let mut paint_hwnd = 0isize;
+    for _ in 0..80 {
+        let wins = desktop::get_visible_windows();
+        if let Some(w) = wins.into_iter().find(|w| {
+            !pre_hwnds.contains(&w.hwnd)
+                && (w.process_name.eq_ignore_ascii_case("mspaint.exe")
+                    || w.title.to_ascii_lowercase().contains("paint"))
+        }) {
+            if native::dwm_window_bounds(w.hwnd)
+                .is_some_and(|(l, t, r, b)| r - l >= 400 && b - t >= 300)
+            {
+                paint_hwnd = w.hwnd;
+                break;
+            }
+        }
+        sleep(Duration::from_millis(125)).await;
+    }
+    if paint_hwnd == 0 {
+        let _ = spawned.kill();
+        let _ = spawned.wait();
+        panic!("MS Paint window did not appear within 10s");
+    }
+
+    let paint_pid = window_pid_at_hwnd(paint_hwnd);
+    let _ = desktop::set_window_state_by_hwnd(paint_hwnd, "maximize");
+    let _ = desktop::restore_and_activate_window(paint_hwnd);
+    sleep(Duration::from_millis(900)).await;
+
+    let (wl, wt, wr, wb) = native::dwm_window_bounds(paint_hwnd).expect("Paint bounds");
+    let ww = (wr - wl).max(1) as f64;
+    let wh = (wb - wt).max(1) as f64;
+    // Draw near the center of the Paint canvas (safe margin below ribbon, well above status bar).
+    let to_px = |fx: f64, fy: f64| -> (i32, i32) {
+        (
+            wl + (ww * fx).round() as i32,
+            wt + (wh * fy).round() as i32,
+        )
+    };
+    let (cx, cy) = to_px(0.50, 0.56);
+    let patch_r = ((ww.min(wh) * 0.24).round() as i32).clamp(160, 320);
+
+    // Ensure Paint is foreground and brush tool is active (click inside canvas once to latch focus? No, first stroke focuses!).
+    let _ = desktop::restore_and_activate_window(paint_hwnd);
+    sleep(Duration::from_millis(300)).await;
+    let pre_patch = tokio::task::spawn_blocking(move || {
+        desktop::capture_point_patch_signature(cx, cy, patch_r)
+    })
+    .await
+    .ok()
+    .flatten()
+    .expect("pre-draw patch capture failed");
+
+    // House geometry: walls rect + pitched roof triangle + door + window (watertight polylines)
+    let strokes = vec![
+        vec![to_px(0.40, 0.52), to_px(0.60, 0.52), to_px(0.60, 0.72), to_px(0.40, 0.72), to_px(0.40, 0.52)],
+        vec![to_px(0.38, 0.52), to_px(0.50, 0.38), to_px(0.62, 0.52)],
+        vec![to_px(0.47, 0.72), to_px(0.47, 0.61), to_px(0.53, 0.61), to_px(0.53, 0.72)],
+        vec![to_px(0.42, 0.56), to_px(0.455, 0.56), to_px(0.455, 0.60), to_px(0.42, 0.60), to_px(0.42, 0.56)],
+    ];
+    let t0 = std::time::Instant::now();
+    let pts_drawn = tokio::task::spawn_blocking(move || {
+        desktop::send_draw_strokes_paced(&strokes, false, 0, || false)
+    })
+    .await
+    .unwrap()
+    .expect("draw_strokes on Paint failed");
+    let draw_ms = t0.elapsed().as_millis();
+
+    sleep(Duration::from_millis(350)).await;
+    let post_patch = tokio::task::spawn_blocking(move || {
+        desktop::capture_point_patch_signature(cx, cy, patch_r)
+    })
+    .await
+    .ok()
+    .flatten()
+    .expect("post-draw patch capture failed");
+    let diff = desktop::patch_diff_ratio(&pre_patch, &post_patch);
+
+    let (clip_w, clip_h) = tokio::task::spawn_blocking(move || {
+        desktop::capture_window_or_rect_to_clipboard(paint_hwnd, None, 1600)
+    })
+    .await
+    .unwrap()
+    .expect("CF_DIB clipboard snippet failed");
+    let has_img = desktop::has_clipboard_image();
+    println!(
+        "[live-paint-e2e] hwnd={paint_hwnd} pid={paint_pid} bounds=({wl},{wt},{wr},{wb}) pts_drawn={pts_drawn} draw_ms={draw_ms} patch_diff={diff:.4} clip={clip_w}x{clip_h} has_img={has_img}"
+    );
+
+    // Cleanly terminate ONLY the Paint window/process we launched (skip Save prompt safely).
+    let _ = unsafe { PostMessageW(paint_hwnd as _, WM_CLOSE, 0, 0) };
+    sleep(Duration::from_millis(200)).await;
+    let _ = spawned.kill();
+    let _ = spawned.wait();
+    if paint_pid != 0 && paint_pid != std::process::id() {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &paint_pid.to_string(), "/F"])
+            .output();
+    }
+
+    assert!(diff > 0.003, "expected real drawn pixels on MS Paint canvas, got diff={diff:.4}");
+    assert!(has_img, "expected CF_DIB clipboard image after snippet");
+    assert!(clip_w >= 200 && clip_h >= 200, "unexpected clipboard snippet dims: {clip_w}x{clip_h}");
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live Blender 5.2 GUI-only E2E: NO Python/bpy — real Escape, middle-drag Orbit, Shift+middle Pan, Shift+A hotkey"]
+async fn live_blender_gui_orbit_and_hotkey_e2e() {
+    use std::collections::HashSet;
+    use std::process::Command;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    let apps = desktop::discover_installed_apps(Some("blender"));
+    let blender_app = apps
+        .iter()
+        .find(|a| a.launch_target.to_ascii_lowercase().contains("blender.exe"))
+        .expect("Blender executable must be discoverable on Windows");
+    let blender_exe = blender_app.launch_target.clone();
+    println!(
+        "[live-blender-e2e] discovered: {} -> {}",
+        blender_app.name, blender_exe
+    );
+
+    let pre_hwnds: HashSet<isize> = desktop::get_visible_windows()
+        .into_iter()
+        .filter(|w| w.process_name.eq_ignore_ascii_case("blender.exe"))
+        .map(|w| w.hwnd)
+        .collect();
+
+    // Launch Blender purely in GUI mode (ZERO --python, ZERO bpy scripts!)
+    let mut spawned = Command::new(&blender_exe)
+        .spawn()
+        .expect("failed to launch Blender GUI");
+
+    let mut blender_hwnd = 0isize;
+    for _ in 0..120 {
+        let wins = desktop::get_visible_windows();
+        if let Some(w) = wins.into_iter().find(|w| {
+            !pre_hwnds.contains(&w.hwnd) && w.process_name.eq_ignore_ascii_case("blender.exe")
+        }) {
+            if native::dwm_window_bounds(w.hwnd)
+                .is_some_and(|(l, t, r, b)| r - l >= 500 && b - t >= 350)
+            {
+                blender_hwnd = w.hwnd;
+                break;
+            }
+        }
+        sleep(Duration::from_millis(125)).await;
+    }
+    if blender_hwnd == 0 {
+        let _ = spawned.kill();
+        let _ = spawned.wait();
+        panic!("Blender GUI window did not appear within 15s");
+    }
+
+    let blender_pid = window_pid_at_hwnd(blender_hwnd);
+    let _ = desktop::set_window_state_by_hwnd(blender_hwnd, "maximize");
+    let _ = desktop::restore_and_activate_window(blender_hwnd);
+
+    let (wl, wt, wr, wb) = native::dwm_window_bounds(blender_hwnd).expect("Blender bounds");
+    let cx = (wl + wr) / 2;
+    let cy = (wt + wb) / 2;
+    let patch_r = ((wr - wl).min(wb - wt) / 4).clamp(160, 320);
+
+    let save_diag = |name: &str, h: isize| {
+        if let Ok(dir) = std::env::var("GEMINI_MINIS_DIAG_DIR") {
+            if let Ok((rgba, w, hh, _, _)) = desktop::capture_fast_raw_rgba_cross_platform(Some(h), None) {
+                if let Some(img) = image::RgbaImage::from_raw(w, hh, rgba) {
+                    let p = std::path::PathBuf::from(dir).join(name);
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = img.save(&p);
+                }
+            }
+        }
+    };
+
+    // Wait until Blender 5.2 actually finishes initializing OpenGL/Vulkan UI (non-uniform viewport patch, up to 12s).
+    let mut ready_ms = 0u128;
+    let init_t0 = std::time::Instant::now();
+    for _ in 0..48 {
+        if let Some(sig) = tokio::task::spawn_blocking(move || {
+            desktop::capture_point_patch_signature(cx, cy, patch_r)
+        })
+        .await
+        .ok()
+        .flatten()
+        {
+            let min_v = sig.iter().copied().min().unwrap_or(0);
+            let max_v = sig.iter().copied().max().unwrap_or(0);
+            if max_v.saturating_sub(min_v) >= 24 {
+                ready_ms = init_t0.elapsed().as_millis();
+                break;
+            }
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    sleep(Duration::from_millis(800)).await;
+    let _ = desktop::restore_and_activate_window(blender_hwnd);
+    sleep(Duration::from_millis(300)).await;
+    let fg_before = native::get_foreground_window_meta();
+    println!(
+        "[live-blender-e2e] ready_ms={ready_ms} fg_before={fg_before:?}"
+    );
+    save_diag("blender_0_splash.png", blender_hwnd);
+
+    // Dismiss splash screen via Escape, then neutral empty viewport click if splash still open
+    tokio::task::spawn_blocking(move || {
+        let _ = desktop::set_cursor_pos_physical(cx, cy);
+        std::thread::sleep(Duration::from_millis(60));
+        desktop::send_hotkey_global(&["escape".into()])
+    })
+    .await
+    .unwrap()
+    .expect("Escape splash dismiss failed");
+    sleep(Duration::from_millis(600)).await;
+    let (vx, vy) = (wl + ((wr - wl) / 4), wt + ((wb - wt) / 3));
+    tokio::task::spawn_blocking(move || {
+        let _ = desktop::set_cursor_pos_physical(vx, vy);
+        std::thread::sleep(Duration::from_millis(40));
+        desktop::send_drag_extended(vx, vy, vx, vy, "left", &[], false, blender_hwnd, || false)
+    })
+    .await
+    .ok();
+    sleep(Duration::from_millis(450)).await;
+    save_diag("blender_1_viewport.png", blender_hwnd);
+
+    // 1. Middle-mouse relative Orbit drag
+    let pre_orbit = tokio::task::spawn_blocking(move || {
+        desktop::capture_point_patch_signature(cx, cy, patch_r)
+    })
+    .await
+    .ok()
+    .flatten()
+    .expect("pre-orbit patch failed");
+    let pre_min = pre_orbit.iter().copied().min().unwrap_or(0);
+    let pre_max = pre_orbit.iter().copied().max().unwrap_or(0);
+    let t_orbit = std::time::Instant::now();
+    tokio::task::spawn_blocking(move || {
+        desktop::send_drag_extended(cx, cy, cx + 220, cy - 90, "middle", &[], true, blender_hwnd, || false)
+    })
+    .await
+    .unwrap()
+    .expect("Blender middle-drag orbit failed");
+    let orbit_ms = t_orbit.elapsed().as_millis();
+    sleep(Duration::from_millis(450)).await;
+    save_diag("blender_2_orbit.png", blender_hwnd);
+    let post_orbit = tokio::task::spawn_blocking(move || {
+        desktop::capture_point_patch_signature(cx, cy, patch_r)
+    })
+    .await
+    .ok()
+    .flatten()
+    .expect("post-orbit patch failed");
+    let orbit_diff = desktop::patch_diff_ratio(&pre_orbit, &post_orbit);
+
+    // 2. Shift + middle-mouse relative Pan drag
+    tokio::task::spawn_blocking(move || {
+        desktop::send_drag_extended(
+            cx,
+            cy,
+            cx + 150,
+            cy + 60,
+            "middle",
+            &["shift".into()],
+            true,
+            blender_hwnd,
+            || false,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("Blender Shift+middle pan failed");
+    sleep(Duration::from_millis(450)).await;
+    save_diag("blender_3_pan.png", blender_hwnd);
+    let post_pan = tokio::task::spawn_blocking(move || {
+        desktop::capture_point_patch_signature(cx, cy, patch_r)
+    })
+    .await
+    .ok()
+    .flatten()
+    .expect("post-pan patch failed");
+    let pan_diff = desktop::patch_diff_ratio(&post_orbit, &post_pan);
+
+    // 3. Shift+A Add menu hotkey (hovered over viewport center)
+    tokio::task::spawn_blocking(move || {
+        let _ = desktop::set_cursor_pos_physical(cx, cy);
+        std::thread::sleep(Duration::from_millis(60));
+        desktop::send_hotkey_global(&["shift".into(), "a".into()])
+    })
+    .await
+    .unwrap()
+    .expect("Blender Shift+A hotkey failed");
+    sleep(Duration::from_millis(450)).await;
+    save_diag("blender_4_shift_a.png", blender_hwnd);
+    let post_add = tokio::task::spawn_blocking(move || {
+        desktop::capture_point_patch_signature(cx, cy, patch_r)
+    })
+    .await
+    .ok()
+    .flatten()
+    .expect("post-add patch failed");
+    let hotkey_diff = desktop::patch_diff_ratio(&post_pan, &post_add);
+    let _ = tokio::task::spawn_blocking(move || desktop::send_hotkey_global(&["escape".into()])).await;
+
+    // 4. Snippet Blender viewport to clipboard CF_DIB
+    let (cw, ch) = tokio::task::spawn_blocking(move || {
+        desktop::capture_window_or_rect_to_clipboard(blender_hwnd, None, 1600)
+    })
+    .await
+    .unwrap()
+    .expect("Blender CF_DIB snippet failed");
+    let has_img = desktop::has_clipboard_image();
+    println!(
+        "[live-blender-e2e] hwnd={blender_hwnd} pid={blender_pid} bounds=({wl},{wt},{wr},{wb}) pre_range=({pre_min},{pre_max}) orbit_ms={orbit_ms} orbit_diff={orbit_diff:.4} pan_diff={pan_diff:.4} shift_a_diff={hotkey_diff:.4} clip={cw}x{ch} has_img={has_img}"
+    );
+
+    // Cleanly close ONLY our spawned Blender instance
+    let _ = unsafe { PostMessageW(blender_hwnd as _, WM_CLOSE, 0, 0) };
+    sleep(Duration::from_millis(250)).await;
+    let _ = spawned.kill();
+    let _ = spawned.wait();
+
+    assert!(
+        orbit_diff > 0.003 || pan_diff > 0.003,
+        "expected visible 3D viewport move from GUI middle-drag, got orbit={orbit_diff:.4}, pan={pan_diff:.4}"
+    );
+    assert!(has_img, "expected CF_DIB clipboard image from Blender snippet");
+}

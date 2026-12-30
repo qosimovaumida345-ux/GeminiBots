@@ -161,7 +161,10 @@ export const GROQ_FREE_MODELS = [
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
 ] as const;
-export const GROQ_FREE_VISION_MODELS = ['qwen/qwen3.8-27b'] as const;
+export const GROQ_FREE_VISION_MODELS = [
+  'qwen/qwen3.8-27b',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+] as const;
 
 export const CEREBRAS_FREE_MODELS = ['qwen-3.8-27b', 'gpt-oss-120b'] as const;
 
@@ -615,6 +618,7 @@ export type CloudChatErrorCode =
 export class ProviderCircuitBreaker {
   private readonly records = new Map<UpstreamProviderId, BreakerRecord>();
   private readonly rapidSamples = new Map<string,{ ms:number; at:number }>();
+  private readonly generalSamples = new Map<string, { ms: number; at: number }>();
   private readonly limitedUntil = new Map<UpstreamProviderId,number>();
   private readonly inFlight = new Map<UpstreamProviderId, number>();
 
@@ -703,6 +707,24 @@ export class ProviderCircuitBreaker {
   rapidLatency(provider: UpstreamProviderId, vision: boolean, now:number) {
     const rec = this.rapidSamples.get(provider + (vision ? '/vision' : '/text'));
     return rec && now >= rec.at && now-rec.at < 300000 ? rec.ms : undefined;
+  }
+  generalLatency(provider: UpstreamProviderId, vision: boolean, now: number): number | undefined {
+    const rec = this.generalSamples.get(provider + (vision ? '/vision' : '/text'));
+    return rec && now >= rec.at && now - rec.at < 300_000 ? rec.ms : undefined;
+  }
+  recordGeneralLatency(
+    provider: UpstreamProviderId,
+    vision: boolean,
+    ms: number,
+    now: number,
+    penalize = false,
+  ): void {
+    if (!Number.isFinite(ms) || ms < 0) return;
+    const key = provider + (vision ? '/vision' : '/text');
+    const prior = this.generalLatency(provider, vision, now);
+    const effectiveMs = penalize ? Math.max(ms, 12_000) : ms;
+    const next = prior === undefined ? effectiveMs : prior * 0.65 + effectiveMs * 0.35;
+    this.generalSamples.set(key, { ms: next, at: now });
   }
   readonly rateLimiter: ProviderRateLimiter;
 
@@ -1814,6 +1836,27 @@ export async function dispatchMultiProviderChat(params: {
     } else {
       candidateProviders.sort((a, b) => Number(b === 'gemini_free') - Number(a === 'gemini_free'));
     }
+  } else if (
+    !rapid &&
+    !isPinned &&
+    !overrideModel &&
+    !routing?.provider_order?.length &&
+    candidateProviders.length > 1
+  ) {
+    // Reorder only measured slots for normal chat so untried default order stays untouched.
+    const samples = candidateProviders
+      .map((p, i) => ({
+        p,
+        i,
+        ms: params.breaker.generalLatency(p, !!params.hasImages, effectiveNowMs),
+      }))
+      .filter((x) => x.ms !== undefined);
+    if (samples.length >= 2) {
+      const sorted = [...samples].sort((a, b) => a.ms! - b.ms!);
+      samples.forEach(({ i }, j) => {
+        candidateProviders[i] = sorted[j].p;
+      });
+    }
   }
   if (!isPinned && !overrideModel && candidateProviders.length > 1) {
     const hasActiveLoad = candidateProviders.some((p) => params.breaker.getInFlight(p) > 0);
@@ -2009,7 +2052,7 @@ export async function dispatchMultiProviderChat(params: {
         const attemptTimeoutMs = Math.min(
           remaining,
           params.firstOutputTimeoutMs ?? Infinity,
-          rapid ? rapidAttemptCapMs : deep ? 12_000 : 8_000,
+          rapid ? rapidAttemptCapMs : deep ? 12_000 : hasMoreProviders ? 5_500 : 8_000,
         );
         const attemptTimer = setTimeout(() => {
           attemptController.abort(new Error(`Upstream attempt timed out after ${attemptTimeoutMs}ms`));
@@ -2098,7 +2141,7 @@ export async function dispatchMultiProviderChat(params: {
                   headers: {
                     'x-goog-api-key': apiKey,
                     'Content-Type': 'application/json',
-                    'User-Agent': 'GeminiMinisCloud/1.7.4',
+                    'User-Agent': 'GeminiMinisCloud/1.7.5',
                     Accept: 'application/json, text/event-stream',
                   },
                   body: bodyText,
@@ -2132,7 +2175,7 @@ export async function dispatchMultiProviderChat(params: {
                 headers: {
                   Authorization: `Bearer ${apiKey}`,
                   'Content-Type': 'application/json',
-                  'User-Agent': 'GeminiMinisCloud/1.7.4',
+                  'User-Agent': 'GeminiMinisCloud/1.7.5',
                   Accept: 'application/json, text/event-stream',
                   ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
                 },
@@ -2209,6 +2252,9 @@ export async function dispatchMultiProviderChat(params: {
             keepAbortWired = checked.response.headers.get('content-type')?.startsWith('text/event-stream') === true;
             pool?.recordSuccess(apiKey);
             params.breaker.recordSuccess(provider, latencyMs);
+            if (!rapid) {
+              params.breaker.recordGeneralLatency(provider, !!params.hasImages, latencyMs, effectiveNow(), false);
+            }
             if (deepdive) {
               const attemptTs = effectiveNow();
               const hasOtherHealthyKeys =
@@ -2358,7 +2404,7 @@ export async function dispatchMultiProviderChat(params: {
           }
           if (resp.status >= 500) {
             pool?.recordFailure(apiKey, resp.status, null, attemptTs);
-            if (resp.status === 504 && rapid) {
+            if (resp.status === 504 && (rapid || hasMoreProviders)) {
               breakModelLoop = true;
               break;
             }
@@ -2461,8 +2507,14 @@ export async function dispatchMultiProviderChat(params: {
     const afterProviderTs = effectiveNow();
     if (!params.signal?.aborted) {
       if (providerHitWaf) {
+        if (!rapid) {
+          params.breaker.recordGeneralLatency(provider, !!params.hasImages, 12_000, afterProviderTs, true);
+        }
         params.breaker.recordWafBlock(provider, providerErrSummary, afterProviderTs);
       } else if (providerErroredStatus === 429) {
+        if (!rapid) {
+          params.breaker.recordGeneralLatency(provider, !!params.hasImages, 12_000, afterProviderTs, true);
+        }
         if (pool && allKeys.length > 0) {
           const soonestUntil = pool.getSoonestCooldownUntilMs(allKeys, afterProviderTs);
           if (soonestUntil !== null) {
@@ -2510,6 +2562,9 @@ export async function dispatchMultiProviderChat(params: {
         providerErroredStatus >= 500 ||
         (providerErroredStatus === 0 && providerErrSummary)
       ) {
+        if (!rapid) {
+          params.breaker.recordGeneralLatency(provider, !!params.hasImages, 12_000, afterProviderTs, true);
+        }
         params.breaker.recordFailure(
           provider,
           providerErroredStatus,

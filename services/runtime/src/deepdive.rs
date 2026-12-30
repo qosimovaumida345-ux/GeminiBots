@@ -89,6 +89,24 @@ pub(crate) struct Proposal {
     pub ms: Option<u64>,
     #[serde(default)]
     pub finish: Option<bool>,
+    #[serde(default)]
+    pub button: Option<String>,
+    #[serde(default)]
+    pub modifiers: Option<Vec<String>>,
+    #[serde(default)]
+    pub dx: Option<f64>,
+    #[serde(default)]
+    pub dy: Option<f64>,
+    #[serde(default)]
+    pub strokes: Option<Vec<Vec<[f64; 2]>>>,
+    #[serde(default)]
+    pub shapes: Option<Vec<desktop::DrawShape>>,
+    #[serde(default)]
+    pub smooth: Option<bool>,
+    #[serde(default)]
+    pub paste: Option<bool>,
+    #[serde(default)]
+    pub steps: Option<Vec<Proposal>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1610,6 +1628,9 @@ const VALID_ACTIONS: &[&str] = &[
     "double_click",
     "right_click",
     "drag",
+    "draw_strokes",
+    "snippet_clipboard",
+    "clipboard_write",
     "type",
     "scroll",
     "press_key",
@@ -1749,12 +1770,12 @@ fn normalize_proposal_value(val: &Value) -> Option<Proposal> {
         return None;
     }
     map.insert("action".to_string(), Value::String(act.clone()));
-    for k in ["x", "y", "x2", "y2", "w", "h"] {
+    for k in ["x", "y", "x2", "y2", "w", "h", "dx", "dy"] {
         coerce_f64_field(map, k);
     }
     coerce_int_field(map, "delta_y", false);
     coerce_int_field(map, "ms", true);
-    for k in ["press_enter", "finish"] {
+    for k in ["press_enter", "finish", "smooth", "paste"] {
         coerce_bool_field(map, k);
     }
     let has_text = map
@@ -2470,6 +2491,7 @@ fn is_high_risk_action_for_input(
                 | "robloxstudiobeta.exe"
                 | "explorer.exe"
                 | "mspaint.exe"
+                | "blender.exe"
                 | "cmd.exe"
                 | "powershell.exe"
                 | "windowsterminal.exe"
@@ -2477,6 +2499,12 @@ fn is_high_risk_action_for_input(
                 | "excel.exe"
         );
     if act == "send" {
+        return Some("message_send");
+    }
+    if act == "clipboard_write"
+        && p.paste == Some(true)
+        && (is_comm_app || (!p.recipient.trim().is_empty() && !is_non_comm_local_app))
+    {
         return Some("message_send");
     }
     if act == "type" && p.press_enter == Some(true) {
@@ -2746,6 +2774,39 @@ fn validate(p: &Proposal, s: &Scope) -> Result<String> {
             Ok(format!("Window {kind} · {}", compact(label, 48)))
         }
         "drag" => {
+            if let Some(ref btn) = p.button {
+                let b = btn.trim().to_ascii_lowercase();
+                ensure!(
+                    matches!(b.as_str(), "left" | "right" | "middle" | "mid" | "wheel"),
+                    "unclear drag button"
+                );
+            }
+            if let Some(ref mods) = p.modifiers {
+                for m in mods {
+                    let ml = m.trim().to_ascii_lowercase();
+                    ensure!(
+                        matches!(ml.as_str(), "shift" | "ctrl" | "control" | "alt" | "menu"),
+                        "unclear drag modifier"
+                    );
+                }
+            }
+            if let (Some(dx), Some(dy)) = (p.dx, p.dy) {
+                ensure!(
+                    dx.is_finite()
+                        && dy.is_finite()
+                        && dx.abs() <= 1500.0
+                        && dy.abs() <= 1500.0
+                        && (dx.abs() >= 1.0 || dy.abs() >= 1.0),
+                    "unclear relative drag delta"
+                );
+                if p.x.is_some() || p.y.is_some() {
+                    ensure!(parse_norm_xy(p).is_some(), "unclear drag anchor");
+                }
+                return Ok(format!(
+                    "Drag {} ({dx:+.0},{dy:+.0})",
+                    p.button.as_deref().unwrap_or("left")
+                ));
+            }
             let (Some(x), Some(y), Some(x2), Some(y2)) = (p.x, p.y, p.x2, p.y2) else {
                 bail!("unclear drag coordinates");
             };
@@ -2758,6 +2819,66 @@ fn validate(p: &Proposal, s: &Scope) -> Result<String> {
                 "unclear drag coordinates"
             );
             Ok(format!("Drag ({x:.0},{y:.0})->({x2:.0},{y2:.0})"))
+        }
+        "draw_strokes" => {
+            let stroke_count = p.strokes.as_ref().map_or(0, |v| v.len());
+            let shape_count = p.shapes.as_ref().map_or(0, |v| v.len());
+            let total = stroke_count + shape_count;
+            ensure!(total > 0 && total <= 64, "unclear draw_strokes count");
+            let mut total_pts = 0usize;
+            if let Some(ref strokes) = p.strokes {
+                for st in strokes {
+                    ensure!(st.len() >= 2 && st.len() <= 500, "unclear stroke polyline");
+                    for &[nx, ny] in st {
+                        ensure!(valid_norm_1000(nx) && valid_norm_1000(ny), "unclear stroke coord");
+                    }
+                    total_pts += st.len();
+                }
+            }
+            if let Some(ref shapes) = p.shapes {
+                for sh in shapes {
+                    let expanded = desktop::expand_shape_to_stroke(sh)
+                        .ok_or_else(|| anyhow!("unclear draw shape '{}'", sh.kind))?;
+                    for &(nx, ny) in &expanded {
+                        ensure!(valid_norm_1000(nx) && valid_norm_1000(ny), "unclear shape coord");
+                    }
+                    total_pts += expanded.len();
+                }
+            }
+            ensure!(total_pts <= 2500, "draw_strokes exceeds vertex cap");
+            Ok(format!("Draw {total} stroke(s)"))
+        }
+        "snippet_clipboard" => {
+            if let (Some(x), Some(y), Some(w), Some(h)) = (p.x, p.y, p.w, p.h) {
+                ensure!(
+                    valid_norm_1000(x)
+                        && valid_norm_1000(y)
+                        && w.is_finite()
+                        && h.is_finite()
+                        && w >= 2.0
+                        && h >= 2.0
+                        && x + w <= 1001.0
+                        && y + h <= 1001.0,
+                    "unclear snippet region"
+                );
+            }
+            let lbl = if p.target.trim().is_empty() {
+                "active window"
+            } else {
+                p.target.trim()
+            };
+            Ok(format!("Snippet · {}", compact(lbl, 40)))
+        }
+        "clipboard_write" => {
+            ensure!(!p.text.trim().is_empty() && p.text.len() <= 32_768, "unclear clipboard text");
+            if p.x.is_some() || p.y.is_some() {
+                ensure!(parse_norm_xy(p).is_some(), "unclear paste position");
+            }
+            Ok(if p.paste == Some(true) {
+                "Clipboard write + paste".into()
+            } else {
+                "Clipboard write".into()
+            })
         }
         "launch" => {
             let q = if !p.target.trim().is_empty() {
@@ -2793,6 +2914,9 @@ fn validate(p: &Proposal, s: &Scope) -> Result<String> {
             Ok(format!("Scroll {d}"))
         }
         "press_key" => {
+            if p.x.is_some() || p.y.is_some() {
+                ensure!(parse_norm_xy(p).is_some(), "unclear key hover position");
+            }
             let key = if !p.target.trim().is_empty() {
                 p.target.trim()
             } else {
@@ -2802,6 +2926,9 @@ fn validate(p: &Proposal, s: &Scope) -> Result<String> {
             Ok(format!("Key · {key}"))
         }
         "hotkey" => {
+            if p.x.is_some() || p.y.is_some() {
+                ensure!(parse_norm_xy(p).is_some(), "unclear hotkey hover position");
+            }
             let keys = resolve_hotkey_list(p);
             ensure!(!keys.is_empty() && keys.len() <= 4, "unclear hotkey");
             for k in &keys {
@@ -3486,6 +3613,9 @@ fn tool_definitions() -> [ToolDefinition; 1] {
                         "double_click",
                         "right_click",
                         "drag",
+                        "draw_strokes",
+                        "snippet_clipboard",
+                        "clipboard_write",
                         "type",
                         "scroll",
                         "press_key",
@@ -3515,6 +3645,75 @@ fn tool_definitions() -> [ToolDefinition; 1] {
                 "marks": { "type": "array", "items": mark_schema },
                 "delta_y": { "type": "integer", "minimum": -2400, "maximum": 2400 },
                 "keys": { "type": "array", "items": { "type": "string" } },
+                "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                "modifiers": { "type": "array", "items": { "type": "string", "enum": ["shift", "ctrl", "alt"] } },
+                "dx": { "type": "number", "minimum": -1500, "maximum": 1500 },
+                "dy": { "type": "number", "minimum": -1500, "maximum": 1500 },
+                "strokes": {
+                    "type": "array",
+                    "items": {
+                        "type": "array",
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                    }
+                },
+                "shapes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "type": { "type": "string", "enum": ["circle", "ellipse", "arc", "rect", "line", "polygon", "star"] },
+                            "cx": { "type": "number" },
+                            "cy": { "type": "number" },
+                            "r": { "type": "number" },
+                            "rx": { "type": "number" },
+                            "ry": { "type": "number" },
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "w": { "type": "number" },
+                            "h": { "type": "number" },
+                            "x2": { "type": "number" },
+                            "y2": { "type": "number" },
+                            "start_deg": { "type": "number" },
+                            "end_deg": { "type": "number" },
+                            "sides": { "type": "integer" },
+                            "points": { "type": "integer" },
+                            "inner_ratio": { "type": "number" },
+                            "segments": { "type": "integer" }
+                        }
+                    }
+                },
+                "smooth": { "type": "boolean" },
+                "paste": { "type": "boolean" },
+                "steps": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "description": "Optional sequential sub-steps executed AFTER this action (each safety-gated; stops on error/cancel/approval).",
+                    "items": {
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": { "type": "string" },
+                            "target": { "type": "string" },
+                            "text": { "type": "string" },
+                            "kind": { "type": "string" },
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "x2": { "type": "number" },
+                            "y2": { "type": "number" },
+                            "w": { "type": "number" },
+                            "h": { "type": "number" },
+                            "dx": { "type": "number" },
+                            "dy": { "type": "number" },
+                            "delta_y": { "type": "integer" },
+                            "button": { "type": "string" },
+                            "modifiers": { "type": "array", "items": { "type": "string" } },
+                            "keys": { "type": "array", "items": { "type": "string" } },
+                            "press_enter": { "type": "boolean" },
+                            "paste": { "type": "boolean" },
+                            "ms": { "type": "integer" }
+                        }
+                    }
+                },
                 "press_enter": { "type": "boolean" },
                 "ms": { "type": "integer", "minimum": 200, "maximum": 1500 },
                 "finish": { "type": "boolean" }
@@ -3913,6 +4112,8 @@ fn launch_alias_for(raw: &str) -> Option<&'static str> {
         "roblox studio" => Some("Roblox Studio"),
         "notepad" | "bloknot" => Some("Notepad"),
         "calculator" | "calc" | "kalkulyator" => Some("Calculator"),
+        "paint" | "mspaint" | "ms paint" => Some("Paint"),
+        "blender" | "blender 3d" | "blender 5.2" => Some("Blender"),
         "vscode" | "code" => Some("Visual Studio Code"),
         "settings" | "sozlamalar" | "windows settings" | "system settings" => Some("Settings"),
         "explorer" | "file explorer" | "fayl menejeri" => Some("File Explorer"),
@@ -4051,6 +4252,8 @@ fn focus_window_aliases(raw: &str) -> (&'static [&'static str], &'static [&'stat
         "roblox" | "roblox player" => (&["robloxplayerbeta.exe", "roblox.exe"], &["roblox"]),
         "roblox studio" => (&["robloxstudiobeta.exe"], &["roblox studio"]),
         "notepad" | "bloknot" => (&["notepad.exe"], &["notepad"]),
+        "paint" | "mspaint" | "ms paint" => (&["mspaint.exe"], &["paint"]),
+        "blender" | "blender 3d" | "blender 5.2" => (&["blender.exe"], &["blender"]),
         "calculator" | "calc" | "kalkulyator" => {
             (&["calculatorapp.exe", "calc.exe"], &["calculator"])
         }
@@ -6520,17 +6723,30 @@ async fn execute_step_action(
             })
         }
         "drag" => {
-            let (Some(x1), Some(y1), Some(x2), Some(y2)) = (p.x, p.y, p.x2, p.y2) else {
-                bail!("unclear drag coordinates");
+            let has_rel = p.dx.is_some() && p.dy.is_some();
+            let btn = p.button.as_deref().unwrap_or("left").trim().to_ascii_lowercase();
+            let mods = p.modifiers.clone().unwrap_or_default();
+            let use_extended = has_rel || btn != "left" || !mods.is_empty();
+            let (px1, py1, px2, py2, loc_label) = if has_rel {
+                let (ax, ay) = parse_norm_xy(p).unwrap_or((500.0, 500.0));
+                let (sx, sy) = norm1000_to_physical_px(ax, ay, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h);
+                let dx = p.dx.unwrap_or(0.0).round() as i32;
+                let dy = p.dy.unwrap_or(0.0).round() as i32;
+                (sx, sy, sx + dx, sy + dy, format!("{btn} ({dx:+},{dy:+})"))
+            } else {
+                let (Some(x1), Some(y1), Some(x2), Some(y2)) = (p.x, p.y, p.x2, p.y2) else {
+                    bail!("unclear drag coordinates");
+                };
+                let (sx1, sy1) = norm1000_to_physical_px(x1, y1, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h);
+                let (sx2, sy2) = norm1000_to_physical_px(x2, y2, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h);
+                (sx1, sy1, sx2, sy2, format!("({x1:.0},{y1:.0})->({x2:.0},{y2:.0})"))
             };
-            let (px1, py1) = norm1000_to_physical_px(x1, y1, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h);
-            let (px2, py2) = norm1000_to_physical_px(x2, y2, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h);
             let (hit_hwnd, hit_proc, hit_title, _hit_cls) = window_at_point_meta(px1, py1);
             if hit_hwnd != 0 && is_blocked_window_meta(&hit_proc, &hit_title) {
                 return Ok(StepExecResult {
                     verified: false,
                     click_ms: 0,
-                    loc_label: format!("({x1:.0},{y1:.0})->({x2:.0},{y2:.0})"),
+                    loc_label,
                     detail: "BLOCKED_SELF_OR_PROTECTED_DRAG".into(),
                     pre_fg_hwnd: hit_hwnd,
                     pre_frame_dhash: None,
@@ -6557,8 +6773,26 @@ async fn execute_step_action(
             })
             .await
             .unwrap_or((None, None));
-            tokio::task::spawn_blocking(move || desktop::send_drag_atomic_restore(px1, py1, px2, py2))
-                .await??;
+            let turn_id = id.to_owned();
+            let drag_target_hwnd = if pre_fg != 0 { pre_fg } else { scope.hwnd };
+            tokio::task::spawn_blocking(move || {
+                if use_extended {
+                    desktop::send_drag_extended(
+                        px1,
+                        py1,
+                        px2,
+                        py2,
+                        &btn,
+                        &mods,
+                        has_rel,
+                        drag_target_hwnd,
+                        || guard(&turn_id, seq, esc).is_err(),
+                    )
+                } else {
+                    desktop::send_drag_atomic_restore(px1, py1, px2, py2)
+                }
+            })
+            .await??;
             let verify_started = Instant::now();
             abortable_sleep(id, seq, esc, 180).await?;
             let post_patches = tokio::task::spawn_blocking(move || {
@@ -6592,7 +6826,7 @@ async fn execute_step_action(
             Ok(StepExecResult {
                 verified,
                 click_ms: 0,
-                loc_label: format!("({x1:.0},{y1:.0})->({x2:.0},{y2:.0})"),
+                loc_label,
                 detail: if verified {
                     format!("VERIFIED (drag_patch_diff={max_diff:.4})")
                 } else {
@@ -6604,6 +6838,174 @@ async fn execute_step_action(
                 post_frame_dhash: None,
                 post_frame: None,
             })
+        }
+        "draw_strokes" => {
+            let mut norm_strokes: Vec<Vec<(f64, f64)>> = Vec::new();
+            if let Some(ref raw_st) = p.strokes {
+                for st in raw_st {
+                    if st.len() >= 2 {
+                        norm_strokes.push(st.iter().map(|&[nx, ny]| (nx, ny)).collect());
+                    }
+                }
+            }
+            if let Some(ref shapes) = p.shapes {
+                for sh in shapes {
+                    if let Some(poly) = desktop::expand_shape_to_stroke(sh) {
+                        if poly.len() >= 2 {
+                            norm_strokes.push(poly);
+                        }
+                    }
+                }
+            }
+            ensure!(!norm_strokes.is_empty(), "No drawable strokes");
+            let mut px_strokes: Vec<Vec<(i32, i32)>> = Vec::with_capacity(norm_strokes.len());
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for st in &norm_strokes {
+                let mut pts = Vec::with_capacity(st.len());
+                for &(nx, ny) in st {
+                    let (px, py) = norm1000_to_physical_px(nx, ny, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h);
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                    pts.push((px, py));
+                }
+                px_strokes.push(pts);
+            }
+            let cx = (min_x + max_x) / 2;
+            let cy = (min_y + max_y) / 2;
+            let patch_r = ((max_x - min_x).max(max_y - min_y) / 2 + 24).clamp(80, 420);
+            let (hit_hwnd, hit_proc, hit_title, _) = window_at_point_meta(cx, cy);
+            if hit_hwnd != 0 && is_blocked_window_meta(&hit_proc, &hit_title) {
+                return Ok(StepExecResult {
+                    verified: false,
+                    click_ms: 0,
+                    loc_label: format!("{} stroke(s)", px_strokes.len()),
+                    detail: "BLOCKED_SELF_OR_PROTECTED_DRAW".into(),
+                    pre_fg_hwnd: hit_hwnd,
+                    pre_frame_dhash: None,
+                    post_fg_hwnd: hit_hwnd,
+                    post_frame_dhash: None,
+                    post_frame: None,
+                });
+            }
+            if hit_hwnd != 0 && native::is_hwnd_uipi_blocked_for_input(hit_hwnd) {
+                bail!("Blocked by Windows UIPI: target window '{}' is elevated", hit_title);
+            }
+            let pre_fg = tokio::task::spawn_blocking(|| native::get_foreground_window_meta().0)
+                .await
+                .unwrap_or(0);
+            guard(id, seq, esc)?;
+            let pre_patch = tokio::task::spawn_blocking(move || {
+                desktop::capture_point_patch_signature(cx, cy, patch_r)
+            })
+            .await
+            .ok()
+            .flatten();
+            let smooth = p.smooth.unwrap_or(false);
+            let pace_ms = if is_canvas_web_app(&scope) { 3 } else { 0 };
+            let stroke_count = px_strokes.len();
+            let turn_id = id.to_owned();
+            let pts_drawn = tokio::task::spawn_blocking(move || {
+                desktop::send_draw_strokes_paced(&px_strokes, smooth, pace_ms, || {
+                    guard(&turn_id, seq, esc).is_err()
+                })
+            })
+            .await??;
+            abortable_sleep(id, seq, esc, 140).await?;
+            let post_patch = tokio::task::spawn_blocking(move || {
+                desktop::capture_point_patch_signature(cx, cy, patch_r)
+            })
+            .await
+            .ok()
+            .flatten();
+            let diff = match (pre_patch.as_deref(), post_patch.as_deref()) {
+                (Some(a), Some(b)) => desktop::patch_diff_ratio(a, b),
+                _ => 0.0,
+            };
+            let verified = diff >= 0.002;
+            Ok(StepExecResult {
+                verified,
+                click_ms: 0,
+                loc_label: format!("{stroke_count} stroke(s)/{pts_drawn}pts"),
+                detail: if verified {
+                    format!("VERIFIED (draw_patch_diff={diff:.4})")
+                } else {
+                    format!("DRAW_NO_VISIBLE_CHANGE (patch_diff={diff:.4})")
+                },
+                pre_fg_hwnd: pre_fg,
+                pre_frame_dhash: None,
+                post_fg_hwnd: pre_fg,
+                post_frame_dhash: None,
+                post_frame: None,
+            })
+        }
+        "snippet_clipboard" => {
+            let target_hwnd = if !p.target.trim().is_empty() {
+                match_window_for_focus(&desktop::get_visible_windows(), p.target.trim())
+                    .map(|(h, _)| h)
+                    .unwrap_or(scope.hwnd)
+            } else {
+                scope.hwnd
+            };
+            let crop_norm = if let (Some(x), Some(y), Some(w), Some(h)) = (p.x, p.y, p.w, p.h) {
+                Some([x, y, w, h])
+            } else {
+                None
+            };
+            guard(id, seq, esc)?;
+            let (ow, oh) = tokio::task::spawn_blocking(move || {
+                let crop_px = crop_norm.map(|[x, y, w, h]| {
+                    let b = (target_hwnd != 0).then(|| native::dwm_window_bounds(target_hwnd)).flatten();
+                    let (bw, bh) = b
+                        .map(|(l, t, r, bot)| ((r - l).max(1) as f64, (bot - t).max(1) as f64))
+                        .unwrap_or((1920.0, 1080.0));
+                    let cl = ((x / 1000.0) * bw).round() as i32;
+                    let ct = ((y / 1000.0) * bh).round() as i32;
+                    let cr = (((x + w) / 1000.0) * bw).round() as i32;
+                    let cb = (((y + h) / 1000.0) * bh).round() as i32;
+                    [cl, ct, cr, cb]
+                });
+                desktop::capture_window_or_rect_to_clipboard(target_hwnd, crop_px, 1600)
+            })
+            .await??;
+            let has_img = desktop::has_clipboard_image();
+            Ok(StepExecResult {
+                verified: has_img,
+                click_ms: 0,
+                loc_label: format!("{ow}x{oh}"),
+                detail: if has_img {
+                    format!("VERIFIED (clipboard_dib {ow}x{oh})")
+                } else {
+                    "CLIPBOARD_IMAGE_MISSING".into()
+                },
+                pre_fg_hwnd: target_hwnd,
+                pre_frame_dhash: None,
+                post_fg_hwnd: target_hwnd,
+                post_frame_dhash: None,
+                post_frame: None,
+            })
+        }
+        "clipboard_write" => {
+            let text_val = p.text.clone();
+            let do_paste = p.paste == Some(true);
+            let hover_xy = parse_norm_xy(p).map(|(nx, ny)| {
+                norm1000_to_physical_px(nx, ny, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h)
+            });
+            guard(id, seq, esc)?;
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                desktop::write_clipboard_unicode(&text_val)?;
+                if do_paste {
+                    if let Some((hx, hy)) = hover_xy {
+                        let _ = desktop::set_cursor_pos_physical(hx, hy);
+                        std::thread::sleep(Duration::from_millis(16));
+                    }
+                    desktop::send_hotkey_global(&["ctrl".into(), "v".into()])?;
+                }
+                Ok(())
+            })
+            .await??;
+            Ok(simple(true, 0))
         }
         "web_search" => {
             let query = if !p.target.trim().is_empty() {
@@ -6632,9 +7034,26 @@ async fn execute_step_action(
                 String::new()
             };
             let is_game_target = is_game_window(&scope.process_name, &scope.title, &fg_class);
+            let is_blender = scope.process_name.eq_ignore_ascii_case("blender.exe")
+                || scope.title.to_ascii_lowercase().contains("blender");
+            let hover_pt = parse_norm_xy(&p)
+                .map(|(nx, ny)| norm1000_to_physical_px(nx, ny, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h))
+                .or_else(|| {
+                    if is_blender && scope.hwnd != 0 {
+                        native::dwm_window_bounds(scope.hwnd).and_then(|(l, t, r, b)| {
+                            (r > l && b > t).then(|| ((l + r) / 2, (t + b) / 2))
+                        })
+                    } else {
+                        None
+                    }
+                });
             let hold_ms = p.ms.unwrap_or(if is_game_target { 50 } else { 16 }).clamp(12, 1200);
             let turn_id = id.to_owned();
             tokio::task::spawn_blocking(move || {
+                if let Some((hx, hy)) = hover_pt {
+                    let _ = desktop::set_cursor_pos_physical(hx, hy);
+                    std::thread::sleep(Duration::from_millis(14));
+                }
                 desktop::send_game_scancode_key_hold(vk, with_shift, hold_ms, || {
                     guard(&turn_id, seq, esc)
                 })
@@ -6645,6 +7064,9 @@ async fn execute_step_action(
         "hotkey" => {
             let keys = resolve_hotkey_list(p);
             let closing = is_window_closing_hotkey(&keys);
+            let hover_override = parse_norm_xy(p).map(|(nx, ny)| {
+                norm1000_to_physical_px(nx, ny, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h)
+            });
             let (fg_hwnd, fg_title, fg_class, fg_pid, fg_proc, patch_pt) =
                 tokio::task::spawn_blocking(|| {
                     let (fh, ft) = native::get_foreground_window_meta();
@@ -6696,7 +7118,21 @@ async fn execute_step_action(
             } else {
                 None
             };
-            tokio::task::spawn_blocking(move || desktop::send_hotkey_global(&keys)).await??;
+            let is_blender_fg = fg_proc.eq_ignore_ascii_case("blender.exe")
+                || fg_title.to_ascii_lowercase().contains("blender");
+            let hover_pt = if closing {
+                None
+            } else {
+                hover_override.or(if is_blender_fg { patch_pt } else { None })
+            };
+            tokio::task::spawn_blocking(move || {
+                if let Some((hx, hy)) = hover_pt {
+                    let _ = desktop::set_cursor_pos_physical(hx, hy);
+                    std::thread::sleep(Duration::from_millis(14));
+                }
+                desktop::send_hotkey_global(&keys)
+            })
+            .await??;
             abortable_sleep(id, seq, esc, 140).await?;
             let (post_fg, post_title) =
                 tokio::task::spawn_blocking(native::get_foreground_window_meta)
@@ -8201,6 +8637,46 @@ fn should_retry_checkpoint(
     compute_checkpoint_retry_wait_ms(step_idx, step_history, err, retries_used, 0).is_some()
 }
 
+fn is_canvas_web_app(scope: &Scope) -> bool {
+    let h = format!("{} {}", scope.url, scope.title).to_ascii_lowercase();
+    ["excalidraw", "tldraw", "miro", "figma", "canva", "whiteboard"]
+        .iter()
+        .any(|k| h.contains(k))
+}
+
+/// Returns a compact, task-scoped addendum for specialized apps (0 bytes on normal turns).
+fn lazy_app_addendum(process: &str, title: &str, input: &str) -> String {
+    let ctx = format!("{process} {title}").to_ascii_lowercase();
+    let req = input.to_ascii_lowercase();
+    let mut parts: Vec<&'static str> = Vec::new();
+    if ctx.contains("mspaint") || ctx.contains("paint") || req.contains("mspaint") || req.contains("paint") || req.contains("uy chiz") || req.contains("chiz") {
+        parts.push(
+            "PAINT MODE: Use draw_strokes(shapes/strokes in 0..1000 norm, smooth:false for crisp watertight walls/roof/doors/windows). Pick Fill (bucket) + color swatches from the Paint ribbon via click to color closed regions. Never set finish:true; re-observe after drawing.",
+        );
+    }
+    if ctx.contains("blender") || req.contains("blender") {
+        parts.push(
+            "BLENDER GUI-ONLY MODE: NEVER write Python/bpy scripts or open a Scripting tab. Drive Blender 100% via GUI clicks, hotkeys, and viewport drags: Escape dismisses splash; hotkey('shift+a') adds meshes; press_key/hotkey with G/S/R + axis X/Y/Z + number + Enter transforms; Shift+D duplicates; Tab toggles Edit Mode; X->Enter deletes; Z->Material Preview; drag(button='middle', dx, dy) orbits; drag(button='middle', modifiers=['shift'], dx, dy) pans; scroll zooms; Home frames all. Hotkeys automatically hover viewport center when Blender is foreground.",
+        );
+    }
+    if ctx.contains("excalidraw") || ctx.contains("tldraw") || ctx.contains("miro") || ctx.contains("figma") || req.contains("excalidraw") {
+        parts.push(
+            "CANVAS MODE: Use snippet_clipboard(target='Paint'|'Blender') then hotkey('ctrl+v') to paste real screenshots side-by-side. Use draw_strokes(smooth:true) for freehand marks, Escape between tools, and T/click for text labels.",
+        );
+    }
+    if ctx.contains("docs.google") || ctx.contains("google docs") || req.contains("google docs") {
+        parts.push(
+            "DOCS MODE: Click inside the document body before typing or pressing ctrl+v to paste images. Only use File -> Download -> PDF when explicitly asked.",
+        );
+    }
+    if ctx.contains("roblox") || ctx.contains("minecraft") || ctx.contains("cs2") || req.contains("roblox") {
+        parts.push(
+            "GAME MODE: Use virtual-desktop click/double_click on verified UI elements and press_key(ms=60..300) for scancode holds. Verify the actual game window launched before declaring done.",
+        );
+    }
+    parts.join(" ")
+}
+
 fn build_step_messages(
     input: &str,
     source: &str,
@@ -8227,7 +8703,15 @@ fn build_step_messages(
     }
     payload_obj.insert("context".into(), scope.public());
     let payload_text = Value::Object(payload_obj).to_string();
-    let payload_bytes = payload_text.len() + scope.frame.as_ref().map_or(0, |f| f.data_url.len());
+    let addendum = lazy_app_addendum(&scope.process_name, &scope.title, input);
+    let system_prompt = if addendum.is_empty() {
+        POLICY.to_string()
+    } else {
+        format!("{POLICY} {addendum}")
+    };
+    let payload_bytes = system_prompt.len()
+        + payload_text.len()
+        + scope.frame.as_ref().map_or(0, |f| f.data_url.len());
     let user_msg = if let Some(ref frame) = scope.frame {
         ChatMessagePayload {
             role: "user".into(),
@@ -8243,7 +8727,7 @@ fn build_step_messages(
     } else {
         msg("user", payload_text)
     };
-    (vec![msg("system", POLICY.into()), user_msg], payload_bytes)
+    (vec![msg("system", system_prompt), user_msg], payload_bytes)
 }
 
 fn parse_pure_scroll_reflex(input: &str) -> Option<(i32, &'static str)> {
@@ -9540,7 +10024,108 @@ async fn plan_and_run_loop(
             step_history.remove(0);
         }
 
-        let can_finish_now = can_single_step_finish(&p.action, p.finish, verified);
+        // Execute optional batched sub-steps (cap 16) with per-sub-step safety approval gates.
+        if verified
+            && !matches!(p.action.as_str(), "draw_strokes" | "snippet_clipboard")
+            && p.steps.as_ref().is_some_and(|s| !s.is_empty())
+        {
+            let batch = p.steps.clone().unwrap_or_default();
+            for (b_idx, raw_sub) in batch.into_iter().take(16).enumerate() {
+                ensure!(current_seq(&id, "executing", seq), "stale");
+                if native::escape_press_count() != esc || lease.is_abort_requested() {
+                    bail!("cancelled");
+                }
+                let mut sub = raw_sub;
+                sub.action = normalize_action_alias(&sub.action);
+                if sub.action == "done" {
+                    break;
+                }
+                let sub_subject = match validate(&sub, &scope) {
+                    Ok(s) => s,
+                    Err(ve) => {
+                        step_history.push(format!(
+                            "Step {}.{} INVALID_SUBSTEP ({ve}) -> halting batch to re-observe.",
+                            step_idx + 1,
+                            b_idx + 1
+                        ));
+                        break;
+                    }
+                };
+                if let Some(risk) = is_high_risk_action_for_input(&sub, &scope, &input) {
+                    let mut t = turn();
+                    ensure!(t.id == id && t.action_seq == seq && t.phase == "executing", "stale");
+                    t.suppress_overlay_pointer = false;
+                    t.answer.clear();
+                    t.subject = format!("{sub_subject} ({risk})");
+                    t.proposal = Some(sub);
+                    t.scope = scope;
+                    t.loop_steps_done = step_idx + 1;
+                    t.loop_history = step_history;
+                    #[cfg(test)]
+                    {
+                        t.loop_endpoint = Some(endpoint.clone());
+                    }
+                    t.set_phase("approval");
+                    return Ok(());
+                }
+                #[cfg(test)]
+                let sub_res: Result<StepExecResult> = if matches!(
+                    endpoint,
+                    PlanEndpoint::Loopback {
+                        simulate_exec: true,
+                        ..
+                    }
+                ) {
+                    Ok(StepExecResult {
+                        verified: true,
+                        click_ms: 0,
+                        loc_label: sub_subject.clone(),
+                        detail: "VERIFIED (simulated_substep)".into(),
+                        pre_fg_hwnd: scope.hwnd,
+                        pre_frame_dhash: None,
+                        post_fg_hwnd: scope.hwnd,
+                        post_frame_dhash: None,
+                        post_frame: None,
+                    })
+                } else {
+                    execute_step_action(&state, &id, seq, &scope, &sub, esc).await
+                };
+                #[cfg(not(test))]
+                let sub_res = execute_step_action(&state, &id, seq, &scope, &sub, esc).await;
+                match sub_res {
+                    Ok(sr) => {
+                        let sub_ok = sr.verified;
+                        step_history.push(format!(
+                            "Step {}.{} {} -> {}",
+                            step_idx + 1,
+                            b_idx + 1,
+                            sub.action,
+                            sr.detail
+                        ));
+                        if step_history.len() > MAX_AUTONOMOUS_STEPS {
+                            step_history.remove(0);
+                        }
+                        if !sub_ok
+                            || matches!(sub.action.as_str(), "draw_strokes" | "snippet_clipboard")
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        step_history.push(format!(
+                            "Step {}.{} ERROR ({}) -> halting batch to re-observe.",
+                            step_idx + 1,
+                            b_idx + 1,
+                            compact(&e.to_string(), 100)
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let had_steps = p.steps.as_ref().is_some_and(|s| !s.is_empty());
+        let can_finish_now = !had_steps && can_single_step_finish(&p.action, p.finish, verified);
         let hit_max_steps = step_idx + 1 >= MAX_AUTONOMOUS_STEPS;
         let finish_answer = if can_finish_now {
             sanitize_visible_answer(&p.text)
@@ -15972,6 +16557,110 @@ mod tests {
         assert_eq!(sent.len(), 2, "expected 1 initial 429 + 1 successful retry");
         let st = turn().status();
         assert_eq!(st["answer"], "Qayta urinish ishladi.");
+    }
+
+    #[test]
+    fn lazy_app_addendum_and_v175_proposal_schema() {
+        assert_eq!(lazy_app_addendum("Notepad.exe", "Untitled - Notepad", "salom"), "");
+        let paint = lazy_app_addendum("mspaint.exe", "Untitled - Paint", "uy chiz");
+        assert!(paint.contains("draw_strokes"));
+        assert!(paint.contains("watertight"));
+        let blender = lazy_app_addendum("blender.exe", "Blender 5.2", "house");
+        assert!(blender.contains("NEVER write Python/bpy scripts"));
+        assert!(blender.contains("button='middle'"));
+        let excal = lazy_app_addendum("chrome.exe", "Excalidraw", "paste");
+        assert!(excal.contains("snippet_clipboard"));
+        assert_eq!(launch_alias_for("paint"), Some("Paint"));
+        assert_eq!(launch_alias_for("blender"), Some("Blender"));
+
+        let parsed: Proposal = serde_json::from_value(json!({
+            "action": "draw_strokes",
+            "shapes": [{"type": "rect", "x": 100, "y": 200, "w": 300, "h": 200}],
+            "strokes": [[[100, 200], [250, 100], [400, 200]]],
+            "smooth": false
+        }))
+        .unwrap();
+        assert!(validate(&parsed, &Scope::default()).is_ok());
+        assert!(!can_single_step_finish("draw_strokes", Some(true), true));
+
+        let orbit: Proposal = serde_json::from_value(json!({
+            "action": "drag",
+            "button": "middle",
+            "modifiers": ["shift"],
+            "dx": 180,
+            "dy": -40
+        }))
+        .unwrap();
+        assert!(validate(&orbit, &Scope::default()).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn steps_batch_halts_on_high_risk_substep_for_approval() {
+        let _lock = TEST_TURN_LOCK.lock().await;
+        let (url, rx) = spawn_mock_loopback(200, json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_b1",
+                        "type": "function",
+                        "function": {
+                            "name": "deepdive_propose",
+                            "arguments": json!({
+                                "action": "wait",
+                                "ms": 200,
+                                "steps": [
+                                    {"action": "wait", "ms": 200},
+                                    {"action": "send", "target": "@e1", "text": "Salom", "recipient": "Ali"}
+                                ]
+                            }).to_string()
+                        }
+                    }]
+                }
+            }]
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::super::tests::test_app_state(dir.path());
+        let (id, seq) = {
+            let mut t = turn();
+            t.cancel("thinking", "");
+            (t.id.clone(), t.action_seq)
+        };
+        let test_scope = Scope {
+            title: "Telegram".into(),
+            process_name: "Telegram.exe".into(),
+            controls: json!([
+                {"ref": "@e1", "name": "Send", "role": "button"},
+                {"ref": "@e2", "name": "Ali", "role": "listitem"}
+            ]),
+            ..Scope::default()
+        };
+        plan_and_run_loop(
+            state,
+            id,
+            seq,
+            "test batch".into(),
+            0,
+            String::new(),
+            "typed".into(),
+            String::new(),
+            0,
+            Vec::new(),
+            Some(test_scope),
+            None,
+            PlanEndpoint::Loopback {
+                url,
+                auth_ok: true,
+                simulate_exec: true,
+            },
+        )
+        .await
+        .expect("batch should pause cleanly on approval");
+        let _ = rx.try_iter().count();
+        let t = turn();
+        assert_eq!(t.phase, "approval");
+        assert_eq!(t.proposal.as_ref().map(|p| p.action.as_str()), Some("send"));
     }
 }
 

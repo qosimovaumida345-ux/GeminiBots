@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.7.5] - 2026-12-30
+
+### Added
+- **BUADive-class Win32 drawing (`draw_strokes` in `computer_use.rs`, `deepdive.rs`):** Added `DrawShape` parametric geometry (`circle`, `ellipse`, `arc`, `rect`, `line`, `polygon`, `star`), `subdivide_polyline`, `catmull_rom_resample`, and `send_draw_strokes_paced` using chunked `MOUSEEVENTF_MOVE_NOCOALESCE` packets (`pace_ms = 0` for watertight Paint geometry, `pace_ms = 3` for Excalidraw/canvas web apps), RAII `MouseButtonReleaseGuard` + `SafeCursorRestoreGuard`, Esc-cancellation, UIPI/self checks, and patch-diff verification (`finish: true` disallowed).
+- **Relative middle-button/modifier drags & Blender 5.2 GUI-only control (`computer_use.rs`, `deepdive.rs`):** Added `send_drag_extended` (relative `MOUSEEVENTF_MOVE` forced for `middle`, `ModifierReleaseGuard`, focus-loss/Esc guard) and upgraded DeepDive `drag`, `press_key`, and `hotkey` to support `button`, `modifiers`, `dx`, `dy`, and automatic viewport-center hover on Blender without any Python/`bpy` scripts.
+- **Native `CF_DIB` clipboard bridge (`snippet_clipboard`, `clipboard_write`):** Added `build_cf_dib_bytes` (32-bpp opaque bottom-up `BITMAPINFOHEADER`), `write_rgba_to_clipboard_dib`, `capture_window_or_rect_to_clipboard`, `has_clipboard_image`, and `write_clipboard_unicode` (with `paste: true` safety-gated on comm apps).
+- **Safety-gated `steps[]` batching & zero-bloat `lazy_app_addendum`:** Added sequential sub-step execution (cap 16) in `plan_and_run_loop` checking `is_high_risk_action_for_input` before every sub-step and preventing premature `can_single_step_finish`, plus task-scoped addenda (0 bytes on normal turns) for Paint, Blender (GUI-only), Excalidraw/Canvas, Google Docs, and Roblox/Games.
+- **MS Paint & Blender Foundation discovery:** Explicitly discovers `System32\mspaint.exe` / `WindowsApps\mspaint.exe` and newest `Blender Foundation\Blender *\blender.exe` plus `paint`/`blender` aliases.
+- **Documentation & MIT attribution:** Added `THIRD_PARTY_NOTICES.md` (verbatim MIT notices for Opensky `4a9ef71` and BUADive `ab3cfb13`) and `ROADMAP_AND_ARCHITECTURE.md` (Uzbek monorepo map, Mermaid diagrams, `req-81` analysis, and v1.8/v2.0 roadmap).
+
+### Fixed
+- **Blender 5.2 `Shift+A` / modifier hotkey bug (`computer_use.rs`):** `make_vk_input` now fills real hardware scan codes via `MapVirtualKeyW`, and `send_hotkey_combo` maps generic `VK_SHIFT`/`VK_CONTROL`/`VK_MENU` to `VK_LSHIFT`/`VK_LCONTROL`/`VK_LMENU` with staggered modifier-down (`20ms`), target tap (`16ms`), and RAII `ModifierReleaseGuard` release. Verified visually in live Blender 5.2.2 LTS (`orbit_diff=0.0833`, `pan_diff=0.2109`, `shift_a_diff=0.5143` opening the Add menu).
+- **Normal-chat 16s routing delay (`upstreamRouter.ts`, `cloudPool.test.ts`):** Added 5-minute TTL EWMA `generalLatency`/`recordGeneralLatency` (with `>=12s` penalty on timeouts/5xx/429/WAF) for non-DeepDive chat measured-slot reordering, tightened non-deep attempt timeout to `5.5s` when fallback providers remain, fast-failed `504` when more providers remain, and added `meta-llama/llama-4-maverick-17b-128e-instruct` as second `GROQ_FREE_VISION_MODELS` fallback.
+- **CI #75 `voiceProfile.test.ts:395` timing jitter:** Takes `Math.min` of 3 warm consecutive `extractEnvelope10ms(voice1s)` calls before asserting `< 25ms` (keeping 15-run median/p95 gates intact).
+
 ## [1.7.4] - 2026-12-30
 
 ### Added

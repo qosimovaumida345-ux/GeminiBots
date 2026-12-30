@@ -295,7 +295,10 @@ describe('Cloud provider pool & Whisper STT', () => {
     ]);
     expect(catalog.zai_free).toEqual(['GLM-4.6V-Flash', 'GLM-4.7-Flash']);
     expect(resolveGroqFreeModels('gemini-4-kripton', false)[0]).toBe('openai/gpt-oss-120b');
-    expect(resolveGroqFreeModels('gemini-4-kripton', true)).toEqual(['qwen/qwen3.8-27b']);
+    expect(resolveGroqFreeModels('gemini-4-kripton', true)).toEqual([
+      'qwen/qwen3.8-27b',
+      'meta-llama/llama-4-maverick-17b-128e-instruct',
+    ]);
     expect(resolveZaiFreeModels('gemini-4-neon', false)).toEqual(['GLM-4.7-Flash', 'GLM-4.6V-Flash']);
     expect(resolveZaiFreeModels('gemini-4-neon', true)).toEqual(['GLM-4.6V-Flash']);
 
@@ -1951,7 +1954,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       // sendCompat sends User-Agent and Accept
       expect(seenHeaders.length).toBeGreaterThanOrEqual(2);
       for (const h of seenHeaders) {
-        expect(h.ua).toBe('GeminiMinisCloud/1.7.4');
+        expect(h.ua).toBe('GeminiMinisCloud/1.7.5');
         expect(h.accept).toBe('application/json, text/event-stream');
       }
 
@@ -2025,7 +2028,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       expect(res3.errorCode).toBe('upstream_waf_blocked');
       expect(res3.retryable).toBe(true);
 
-      // 4. sendNative sends User-Agent: GeminiMinisCloud/1.7.4 and Accept: application/json, text/event-stream
+      // 4. sendNative sends User-Agent: GeminiMinisCloud/1.7.5 and Accept: application/json, text/event-stream
       geminiKeyPool.reset();
       let nativeUa: string | null = null;
       let nativeAccept: string | null = null;
@@ -2047,7 +2050,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
         },
       });
       expect(resNative.upstreamResp?.status).toBe(200);
-      expect(nativeUa).toBe('GeminiMinisCloud/1.7.4');
+      expect(nativeUa).toBe('GeminiMinisCloud/1.7.5');
       expect(nativeAccept).toBe('application/json, text/event-stream');
     } finally {
       restoreEnv(snap);
@@ -3378,5 +3381,100 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
     ]) {
       expect(redacted).not.toContain(forbidden);
     }
+  });
+
+  it('reorders normal chat measured slots by adaptive latency while preserving unmeasured default order', async () => {
+    const breaker = new ProviderCircuitBreaker();
+    const t0 = 1_700_000_100_000;
+    const env: NodeJS.ProcessEnv = {
+      NVIDIA_NIM_API_KEY: 'nim_k',
+      GEMINI_API_KEY: 'gem_k',
+      CLOUDFLARE_ACCOUNT_ID: 'acc_1',
+      CLOUDFLARE_API_TOKEN: 'cf_k',
+    };
+    const seen: string[] = [];
+    let failNim = true;
+
+    const mockFetch: typeof fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('integrate.api.nvidia.com')) {
+        seen.push('nvidia_nim');
+        if (failNim) {
+          return new Response(JSON.stringify({ error: 'timeout' }), {
+            status: 504,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'nim ok' } }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (s.includes('generativelanguage.googleapis.com') || s.includes('aiplatform.googleapis.com')) {
+        seen.push('gemini_free');
+        return new Response(JSON.stringify({ error: 'unavailable' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      seen.push('cloudflare_ai');
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'cf fast ok' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    // Unmeasured default order tries nvidia_nim -> gemini_free -> cloudflare_ai
+    const first = await dispatchMultiProviderChat({
+      fetchFn: mockFetch,
+      body: { model: 'gemini-4-kripton', messages: [{ role: 'user', content: 'salom' }] },
+      requestedModel: 'gemini-4-kripton',
+      effectiveEffort: 'low',
+      hasImages: false,
+      breaker,
+      backoffOpts: { baseMs: 0, maxMs: 0 },
+      env,
+      nowMs: t0,
+    });
+    expect(first.provider).toBe('cloudflare_ai');
+    expect(Array.from(new Set(seen))).toEqual(['nvidia_nim', 'gemini_free', 'cloudflare_ai']);
+    expect(breaker.generalLatency('nvidia_nim', false, t0)).toBeGreaterThanOrEqual(12_000);
+    expect(breaker.generalLatency('cloudflare_ai', false, t0)).toBeLessThan(12_000);
+
+    // Next normal chat routes directly to cloudflare_ai (0 failovers!)
+    seen.length = 0;
+    failNim = false;
+    const second = await dispatchMultiProviderChat({
+      fetchFn: mockFetch,
+      body: { model: 'gemini-4-kripton', messages: [{ role: 'user', content: 'ikkinchi' }] },
+      requestedModel: 'gemini-4-kripton',
+      effectiveEffort: 'low',
+      hasImages: false,
+      breaker,
+      backoffOpts: { baseMs: 0, maxMs: 0 },
+      env,
+      nowMs: t0 + 1_000,
+    });
+    expect(second.provider).toBe('cloudflare_ai');
+    expect(second.failoverCount).toBe(0);
+    expect(seen).toEqual(['cloudflare_ai']);
+
+    // After 5-minute TTL expires (measured from second call at t0 + 1_000), samples clear and default order resumes
+    expect(breaker.generalLatency('nvidia_nim', false, t0 + 301_001)).toBeUndefined();
+    expect(breaker.generalLatency('cloudflare_ai', false, t0 + 301_001)).toBeUndefined();
+    seen.length = 0;
+    const third = await dispatchMultiProviderChat({
+      fetchFn: mockFetch,
+      body: { model: 'gemini-4-kripton', messages: [{ role: 'user', content: 'uchinchi' }] },
+      requestedModel: 'gemini-4-kripton',
+      effectiveEffort: 'low',
+      hasImages: false,
+      breaker,
+      backoffOpts: { baseMs: 0, maxMs: 0 },
+      env,
+      nowMs: t0 + 301_001,
+    });
+    expect(third.provider).toBe('nvidia_nim');
+    expect(seen).toEqual(['nvidia_nim']);
   });
 });

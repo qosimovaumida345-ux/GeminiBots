@@ -6824,6 +6824,393 @@ pub fn send_drag_atomic_restore(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct DrawShape {
+    #[serde(rename = "type", alias = "kind", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub cx: Option<f64>,
+    #[serde(default)]
+    pub cy: Option<f64>,
+    #[serde(default)]
+    pub r: Option<f64>,
+    #[serde(default)]
+    pub rx: Option<f64>,
+    #[serde(default)]
+    pub ry: Option<f64>,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub w: Option<f64>,
+    #[serde(default)]
+    pub h: Option<f64>,
+    #[serde(default)]
+    pub x2: Option<f64>,
+    #[serde(default)]
+    pub y2: Option<f64>,
+    #[serde(default)]
+    pub start_deg: Option<f64>,
+    #[serde(default)]
+    pub end_deg: Option<f64>,
+    #[serde(default)]
+    pub sides: Option<usize>,
+    #[serde(default)]
+    pub points: Option<usize>,
+    #[serde(default)]
+    pub inner_ratio: Option<f64>,
+    #[serde(default)]
+    pub segments: Option<usize>,
+}
+
+/// Linearly subdivides a polyline so consecutive points are at most `max_step_px` apart.
+pub(crate) fn subdivide_polyline(pts: &[(i32, i32)], max_step_px: f64) -> Vec<(i32, i32)> {
+    if pts.len() <= 1 {
+        return pts.to_vec();
+    }
+    let step = max_step_px.max(1.0);
+    let mut out = Vec::with_capacity(pts.len() * 2);
+    out.push(pts[0]);
+    for win in pts.windows(2) {
+        let (x0, y0) = win[0];
+        let (x1, y1) = win[1];
+        let dx = (x1 - x0) as f64;
+        let dy = (y1 - y0) as f64;
+        let dist = dx.hypot(dy);
+        if dist <= step {
+            if (x1, y1) != *out.last().unwrap() {
+                out.push((x1, y1));
+            }
+            continue;
+        }
+        let n = (dist / step).ceil().clamp(1.0, 256.0) as usize;
+        for i in 1..=n {
+            let t = i as f64 / n as f64;
+            let pt = ((x0 as f64 + dx * t).round() as i32, (y0 as f64 + dy * t).round() as i32);
+            if pt != *out.last().unwrap() {
+                out.push(pt);
+            }
+        }
+    }
+    out
+}
+
+/// Smoothly resamples a polyline via Catmull-Rom interpolation (falls back to linear for <3 points).
+pub(crate) fn catmull_rom_resample(pts: &[(i32, i32)], step_px: f64) -> Vec<(i32, i32)> {
+    if pts.len() < 3 {
+        return subdivide_polyline(pts, step_px);
+    }
+    let step = step_px.max(1.0);
+    let mut out = Vec::with_capacity(pts.len() * 4);
+    out.push(pts[0]);
+    let n = pts.len();
+    for i in 0..n - 1 {
+        let p1 = (pts[i].0 as f64, pts[i].1 as f64);
+        let p2 = (pts[i + 1].0 as f64, pts[i + 1].1 as f64);
+        let p0 = if i == 0 {
+            (2.0 * p1.0 - p2.0, 2.0 * p1.1 - p2.1)
+        } else {
+            (pts[i - 1].0 as f64, pts[i - 1].1 as f64)
+        };
+        let p3 = if i + 2 >= n {
+            (2.0 * p2.0 - p1.0, 2.0 * p2.1 - p1.1)
+        } else {
+            (pts[i + 2].0 as f64, pts[i + 2].1 as f64)
+        };
+        let dist = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+        let samples = (dist / step).ceil().clamp(2.0, 64.0) as usize;
+        for s in 1..=samples {
+            let t = s as f64 / samples as f64;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = 0.5
+                * ((2.0 * p1.0)
+                    + (-p0.0 + p2.0) * t
+                    + (2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0) * t2
+                    + (-p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0) * t3);
+            let y = 0.5
+                * ((2.0 * p1.1)
+                    + (-p0.1 + p2.1) * t
+                    + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * t2
+                    + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * t3);
+            let pt = (x.round() as i32, y.round() as i32);
+            if pt != *out.last().unwrap() {
+                out.push(pt);
+            }
+        }
+    }
+    out
+}
+
+/// Expands a parametric shape (circle, ellipse, arc, rect, line, polygon, star) into a stroke polyline.
+pub(crate) fn expand_shape_to_stroke(shape: &DrawShape) -> Option<Vec<(f64, f64)>> {
+    let kind = shape.kind.trim().to_ascii_lowercase();
+    let finite = |v: Option<f64>| v.filter(|f| f.is_finite());
+    match kind.as_str() {
+        "circle" | "ellipse" => {
+            let cx = finite(shape.cx)?;
+            let cy = finite(shape.cy)?;
+            let rx = finite(shape.rx).or_else(|| finite(shape.r))?;
+            let ry = finite(shape.ry).or_else(|| finite(shape.r))?;
+            if rx <= 0.0 || ry <= 0.0 {
+                return None;
+            }
+            let segs = shape.segments.unwrap_or(36).clamp(8, 128);
+            let mut pts = Vec::with_capacity(segs + 1);
+            for i in 0..=segs {
+                let a = std::f64::consts::TAU * (i as f64 / segs as f64);
+                pts.push((cx + rx * a.cos(), cy + ry * a.sin()));
+            }
+            Some(pts)
+        }
+        "arc" => {
+            let cx = finite(shape.cx)?;
+            let cy = finite(shape.cy)?;
+            let rx = finite(shape.rx).or_else(|| finite(shape.r))?;
+            let ry = finite(shape.ry).or_else(|| finite(shape.r))?;
+            if rx <= 0.0 || ry <= 0.0 {
+                return None;
+            }
+            let start = finite(shape.start_deg).unwrap_or(0.0);
+            let end = finite(shape.end_deg).unwrap_or(180.0);
+            let segs = shape.segments.unwrap_or(24).clamp(4, 128);
+            let mut pts = Vec::with_capacity(segs + 1);
+            for i in 0..=segs {
+                let deg = start + (end - start) * (i as f64 / segs as f64);
+                let a = deg.to_radians();
+                pts.push((cx + rx * a.cos(), cy + ry * a.sin()));
+            }
+            Some(pts)
+        }
+        "rect" | "rectangle" | "box" => {
+            let (x0, y0, x1, y1) = if let (Some(x), Some(y), Some(w), Some(h)) =
+                (finite(shape.x), finite(shape.y), finite(shape.w), finite(shape.h))
+            {
+                if w.abs() < 0.5 || h.abs() < 0.5 {
+                    return None;
+                }
+                (x, y, x + w, y + h)
+            } else if let (Some(x), Some(y), Some(x2), Some(y2)) =
+                (finite(shape.x), finite(shape.y), finite(shape.x2), finite(shape.y2))
+            {
+                (x, y, x2, y2)
+            } else if let (Some(cx), Some(cy), Some(rx), Some(ry)) = (
+                finite(shape.cx),
+                finite(shape.cy),
+                finite(shape.rx).or_else(|| finite(shape.r)),
+                finite(shape.ry).or_else(|| finite(shape.r)),
+            ) {
+                (cx - rx, cy - ry, cx + rx, cy + ry)
+            } else {
+                return None;
+            };
+            Some(vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)])
+        }
+        "line" => {
+            let x0 = finite(shape.x)?;
+            let y0 = finite(shape.y)?;
+            let x1 = finite(shape.x2)?;
+            let y1 = finite(shape.y2)?;
+            Some(vec![(x0, y0), (x1, y1)])
+        }
+        "polygon" => {
+            let cx = finite(shape.cx)?;
+            let cy = finite(shape.cy)?;
+            let rx = finite(shape.rx).or_else(|| finite(shape.r))?;
+            let ry = finite(shape.ry).or_else(|| finite(shape.r))?;
+            let sides = shape.sides.or(shape.points).unwrap_or(3).clamp(3, 64);
+            let start = finite(shape.start_deg).unwrap_or(-90.0);
+            let mut pts = Vec::with_capacity(sides + 1);
+            for i in 0..=sides {
+                let a = (start + 360.0 * (i as f64 / sides as f64)).to_radians();
+                pts.push((cx + rx * a.cos(), cy + ry * a.sin()));
+            }
+            Some(pts)
+        }
+        "star" => {
+            let cx = finite(shape.cx)?;
+            let cy = finite(shape.cy)?;
+            let r_out = finite(shape.r).or_else(|| finite(shape.rx))?;
+            let ratio = finite(shape.inner_ratio).unwrap_or(0.45).clamp(0.1, 0.9);
+            let r_in = r_out * ratio;
+            let count = shape.points.or(shape.sides).unwrap_or(5).clamp(3, 24);
+            let start = finite(shape.start_deg).unwrap_or(-90.0);
+            let total = count * 2;
+            let mut pts = Vec::with_capacity(total + 1);
+            for i in 0..=total {
+                let rad = if i % 2 == 0 { r_out } else { r_in };
+                let a = (start + 360.0 * (i as f64 / total as f64)).to_radians();
+                pts.push((cx + rad * a.cos(), cy + rad * a.sin()));
+            }
+            Some(pts)
+        }
+        _ => None,
+    }
+}
+
+/// Builds a bottom-up 32-bpp opaque BGRA `CF_DIB` buffer (40-byte `BITMAPINFOHEADER` + pixels).
+pub(crate) fn build_cf_dib_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err(anyhow!("Invalid CF_DIB image dimensions ({width}x{height})"));
+    }
+    let px_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("CF_DIB pixel count overflow"))?;
+    let img_bytes = px_count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("CF_DIB byte count overflow"))?;
+    if rgba.len() != img_bytes {
+        return Err(anyhow!(
+            "CF_DIB RGBA buffer length mismatch: got {}, expected {img_bytes}",
+            rgba.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(40 + img_bytes);
+    // BITMAPINFOHEADER (40 bytes, little-endian, bottom-up biHeight > 0, BI_RGB = 0)
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    out.extend_from_slice(&(img_bytes as u32).to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    let row_bytes = (width as usize) * 4;
+    for y in (0..height as usize).rev() {
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.chunks_exact(4) {
+            out.push(px[2]); // B
+            out.push(px[1]); // G
+            out.push(px[0]); // R
+            out.push(255); // A (opaque so Paint/Excalidraw never show transparent holes)
+        }
+    }
+    Ok(out)
+}
+
+pub fn send_draw_strokes_paced(
+    strokes: &[Vec<(i32, i32)>],
+    smooth: bool,
+    pace_ms: u64,
+    cancelled: impl Fn() -> bool,
+) -> Result<usize> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::send_draw_strokes_paced_impl(strokes, smooth, pace_ms, cancelled);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (strokes, smooth, pace_ms, cancelled);
+        Err(anyhow!("Native stroke drawing requires Windows"))
+    }
+}
+
+pub fn send_drag_extended(
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    button: &str,
+    modifiers: &[String],
+    use_relative: bool,
+    target_hwnd: isize,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::send_drag_extended_impl(
+            x1,
+            y1,
+            x2,
+            y2,
+            button,
+            modifiers,
+            use_relative,
+            target_hwnd,
+            cancelled,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x1, y1, x2, y2, button, modifiers, use_relative, target_hwnd, cancelled);
+        Err(anyhow!("Extended drag requires Windows"))
+    }
+}
+
+pub fn write_rgba_to_clipboard_dib(rgba: &[u8], width: u32, height: u32) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::write_rgba_to_clipboard_dib_impl(rgba, width, height);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (rgba, width, height);
+        Err(anyhow!("CF_DIB clipboard write requires Windows"))
+    }
+}
+
+pub fn capture_window_or_rect_to_clipboard(
+    hwnd: isize,
+    crop_px: Option<[i32; 4]>,
+    max_width: u32,
+) -> Result<(u32, u32)> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::capture_window_or_rect_to_clipboard_impl(hwnd, crop_px, max_width);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, crop_px, max_width);
+        Err(anyhow!("Clipboard window snippet requires Windows"))
+    }
+}
+
+pub fn has_clipboard_image() -> bool {
+    #[cfg(windows)]
+    {
+        return win32_desktop::has_clipboard_image_impl();
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn write_clipboard_unicode(text: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::write_clipboard_unicode_impl(text);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err(anyhow!("Clipboard write requires Windows"))
+    }
+}
+
+pub fn set_cursor_pos_physical(x: i32, y: i32) -> Result<()> {
+    #[cfg(windows)]
+    {
+        unsafe {
+            win32_desktop::ensure_per_monitor_dpi_aware();
+            if windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) == 0 {
+                return Err(anyhow!("SetCursorPos({x}, {y}) failed"));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        Err(anyhow!("SetCursorPos requires Windows"))
+    }
+}
+
 pub(crate) fn clamp_window_resize_dims(width: i32, height: i32) -> (i32, i32) {
     (width.clamp(320, 3840), height.clamp(240, 2160))
 }
@@ -7886,6 +8273,88 @@ mod win32_desktop {
                         }
                     }
                 }
+            }
+        }
+
+        // 4.5. Explicit MS Paint and Blender Foundation discovery (newest Blender version first)
+        let mut paint_candidates = Vec::new();
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            paint_candidates.push(PathBuf::from(sys_root).join("System32").join("mspaint.exe"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            paint_candidates.push(
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("WindowsApps")
+                    .join("mspaint.exe"),
+            );
+        }
+        for p in paint_candidates {
+            if p.is_file() {
+                push_item(
+                    &mut items,
+                    &mut seen,
+                    DiscoveredApp {
+                        name: "Paint".into(),
+                        kind: "executable".into(),
+                        launch_target: p.to_string_lossy().to_string(),
+                        args: None,
+                        source: "Windows Paint".into(),
+                    },
+                );
+                break;
+            }
+        }
+        let mut blender_found: Vec<(String, PathBuf)> = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Ok(root) = std::env::var(env_key) {
+                let bf = if env_key == "LOCALAPPDATA" {
+                    PathBuf::from(root).join("Programs").join("Blender Foundation")
+                } else {
+                    PathBuf::from(root).join("Blender Foundation")
+                };
+                if bf.is_dir() {
+                    if let Ok(rd) = std::fs::read_dir(&bf) {
+                        for e in rd.flatten() {
+                            let dir = e.path();
+                            let exe = dir.join("blender.exe");
+                            if exe.is_file() {
+                                let label = dir
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "Blender".into());
+                                blender_found.push((label, exe));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        blender_found.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((newest_label, newest_exe)) = blender_found.first() {
+            push_item(
+                &mut items,
+                &mut seen,
+                DiscoveredApp {
+                    name: "Blender".into(),
+                    kind: "executable".into(),
+                    launch_target: newest_exe.to_string_lossy().to_string(),
+                    args: None,
+                    source: "Blender Foundation".into(),
+                },
+            );
+            if newest_label != "Blender" {
+                push_item(
+                    &mut items,
+                    &mut seen,
+                    DiscoveredApp {
+                        name: newest_label.clone(),
+                        kind: "executable".into(),
+                        launch_target: newest_exe.to_string_lossy().to_string(),
+                        args: None,
+                        source: "Blender Foundation".into(),
+                    },
+                );
             }
         }
 
@@ -10015,6 +10484,496 @@ mod win32_desktop {
         }
     }
 
+    const MOUSEEVENTF_MOVE_NOCOALESCE_ID: u32 = 0x2000;
+    const MOUSEEVENTF_MIDDLEDOWN_ID: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP_ID: u32 = 0x0040;
+    const CF_DIB_ID: u32 = 8;
+    const CF_DIBV5_ID: u32 = 17;
+    const CF_BITMAP_ID: u32 = 2;
+    const GMEM_ZEROINIT_ID: u32 = 0x0040;
+    const VK_MENU_ID: u16 = 0x12;
+
+    struct SafeCursorRestoreGuard {
+        orig_x: i32,
+        orig_y: i32,
+        active: bool,
+    }
+    impl Drop for SafeCursorRestoreGuard {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe {
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
+                        self.orig_x,
+                        self.orig_y,
+                    );
+                }
+            }
+        }
+    }
+
+    struct ModifierReleaseGuard {
+        vks: Vec<u16>,
+        released: bool,
+    }
+    impl ModifierReleaseGuard {
+        fn release_now(&mut self) {
+            if self.released || self.vks.is_empty() {
+                self.released = true;
+                return;
+            }
+            let inputs: Vec<INPUT> = self
+                .vks
+                .iter()
+                .rev()
+                .map(|&vk| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 },
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                        },
+                    },
+                })
+                .collect();
+            unsafe {
+                let _ = SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            }
+            self.released = true;
+        }
+    }
+    impl Drop for ModifierReleaseGuard {
+        fn drop(&mut self) {
+            self.release_now();
+        }
+    }
+
+    struct MouseButtonReleaseGuard {
+        up_flag: u32,
+        released: bool,
+    }
+    impl MouseButtonReleaseGuard {
+        fn release_now(&mut self) -> Result<()> {
+            if self.released {
+                return Ok(());
+            }
+            let up = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: self.up_flag,
+                        time: 0,
+                        dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                    },
+                },
+            };
+            let sent = unsafe { SendInput(1, &up, std::mem::size_of::<INPUT>() as i32) };
+            self.released = true;
+            if sent == 0 {
+                return Err(format_win32_input_error("Mouse button release SendInput"));
+            }
+            Ok(())
+        }
+    }
+    impl Drop for MouseButtonReleaseGuard {
+        fn drop(&mut self) {
+            let _ = self.release_now();
+        }
+    }
+
+    pub(super) fn send_draw_strokes_paced_impl(
+        strokes: &[Vec<(i32, i32)>],
+        smooth: bool,
+        pace_ms: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<usize> {
+        if strokes.is_empty() {
+            return Err(anyhow!("No strokes provided for draw_strokes"));
+        }
+        unsafe {
+            ensure_per_monitor_dpi_aware();
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            let esc_start = crate::skydive_native::escape_press_count();
+            if crate::skydive_native::is_user_mouse_button_down() {
+                return Err(anyhow!("Cancelled: user is dragging (before draw_strokes)"));
+            }
+
+            let make_abs = |x: i32, y: i32, flags: u32| -> INPUT {
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: normalize_virtual_screen_coord(x, vx, vw),
+                            dy: normalize_virtual_screen_coord(y, vy, vh),
+                            mouseData: 0,
+                            dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            time: 0,
+                            dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                        },
+                    },
+                }
+            };
+
+            let mut orig_pt = POINT { x: 0, y: 0 };
+            let got_orig = GetCursorPos(&mut orig_pt) != 0;
+            let _cursor_guard = SafeCursorRestoreGuard {
+                orig_x: orig_pt.x,
+                orig_y: orig_pt.y,
+                active: got_orig,
+            };
+
+            let mut total_pts = 0usize;
+            for raw_stroke in strokes {
+                if raw_stroke.len() < 2 {
+                    continue;
+                }
+                if cancelled() || crate::skydive_native::escape_press_count() != esc_start {
+                    return Err(anyhow!("Cancelled: draw_strokes aborted"));
+                }
+                let step_px = if pace_ms == 0 { 4.0 } else { 6.0 };
+                let pts = if smooth {
+                    catmull_rom_resample(raw_stroke, step_px)
+                } else {
+                    subdivide_polyline(raw_stroke, step_px)
+                };
+                if pts.len() < 2 {
+                    continue;
+                }
+                // Position cursor directly onto stroke start so WinUI 3 / Paint canvas captures pointerdown cleanly.
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(pts[0].0, pts[0].1);
+                std::thread::sleep(Duration::from_millis(8));
+                let down = [
+                    make_abs(pts[0].0, pts[0].1, MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE_ID),
+                    INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dx: 0,
+                                dy: 0,
+                                mouseData: 0,
+                                dwFlags: MOUSEEVENTF_LEFTDOWN,
+                                time: 0,
+                                dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                            },
+                        },
+                    },
+                ];
+                let sent_down = SendInput(
+                    down.len() as u32,
+                    down.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+                if sent_down < down.len() as u32 {
+                    return Err(format_win32_input_error("draw_strokes LEFTDOWN SendInput"));
+                }
+                let mut up_guard = MouseButtonReleaseGuard {
+                    up_flag: MOUSEEVENTF_LEFTUP,
+                    released: false,
+                };
+                if pace_ms == 0 {
+                    // Chunked NOCOALESCE packets keep strokes crisp/watertight while staying Esc-cancellable.
+                    for chunk in pts[1..].chunks(128) {
+                        if cancelled() || crate::skydive_native::escape_press_count() != esc_start {
+                            return Err(anyhow!("Cancelled: draw_strokes aborted mid-stroke"));
+                        }
+                        let batch: Vec<INPUT> = chunk
+                            .iter()
+                            .map(|&(px, py)| {
+                                make_abs(px, py, MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE_ID)
+                            })
+                            .collect();
+                        let sent = SendInput(
+                            batch.len() as u32,
+                            batch.as_ptr(),
+                            std::mem::size_of::<INPUT>() as i32,
+                        );
+                        if sent == 0 {
+                            return Err(format_win32_input_error("draw_strokes NOCOALESCE SendInput"));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(6));
+                } else {
+                    let wait = Duration::from_millis(pace_ms.clamp(1, 20));
+                    for &(px, py) in &pts[1..] {
+                        if cancelled() || crate::skydive_native::escape_press_count() != esc_start {
+                            return Err(anyhow!("Cancelled: draw_strokes aborted mid-stroke"));
+                        }
+                        let mv = make_abs(px, py, MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE_ID);
+                        let _ = SendInput(1, &mv, std::mem::size_of::<INPUT>() as i32);
+                        std::thread::sleep(wait);
+                    }
+                }
+                up_guard.release_now()?;
+                total_pts += pts.len();
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            if total_pts == 0 {
+                return Err(anyhow!("No drawable strokes contained >= 2 points"));
+            }
+            Ok(total_pts)
+        }
+    }
+
+    pub(super) fn send_drag_extended_impl(
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        button: &str,
+        modifiers: &[String],
+        use_relative: bool,
+        target_hwnd: isize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
+        let btn_low = button.trim().to_ascii_lowercase();
+        let (down_flag, up_flag) = match btn_low.as_str() {
+            "middle" | "mid" | "wheel" => (MOUSEEVENTF_MIDDLEDOWN_ID, MOUSEEVENTF_MIDDLEUP_ID),
+            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        };
+        let do_relative = use_relative || matches!(btn_low.as_str(), "middle" | "mid" | "wheel");
+
+        let mut mod_vks: Vec<u16> = Vec::new();
+        for m in modifiers {
+            let vk = match m.trim().to_ascii_lowercase().as_str() {
+                "shift" => VK_SHIFT,
+                "ctrl" | "control" => VK_CONTROL,
+                "alt" | "menu" => VK_MENU_ID,
+                other => return Err(anyhow!("Unsupported drag modifier '{other}'")),
+            };
+            if !mod_vks.contains(&vk) {
+                mod_vks.push(vk);
+            }
+        }
+
+        unsafe {
+            ensure_per_monitor_dpi_aware();
+            let esc_start = crate::skydive_native::escape_press_count();
+            if crate::skydive_native::is_user_mouse_button_down() {
+                return Err(anyhow!("Cancelled: user is dragging (before extended drag)"));
+            }
+            if target_hwnd != 0 && GetForegroundWindow() as isize != target_hwnd {
+                return Err(anyhow!("Target window lost focus before drag"));
+            }
+
+            let mut orig_pt = POINT { x: 0, y: 0 };
+            let got_orig = GetCursorPos(&mut orig_pt) != 0;
+            // Drop order (LIFO): button UP -> modifier UP -> cursor restore.
+            let _cursor_guard = SafeCursorRestoreGuard {
+                orig_x: orig_pt.x,
+                orig_y: orig_pt.y,
+                active: got_orig,
+            };
+
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x1, y1);
+            std::thread::sleep(Duration::from_millis(16));
+
+            let mut mod_guard = ModifierReleaseGuard {
+                vks: Vec::new(),
+                released: false,
+            };
+            for &vk in &mod_vks {
+                let down = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16,
+                            dwFlags: 0,
+                            time: 0,
+                            dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                        },
+                    },
+                };
+                if SendInput(1, &down, std::mem::size_of::<INPUT>() as i32) == 0 {
+                    return Err(format_win32_input_error("Drag modifier down SendInput"));
+                }
+                mod_guard.vks.push(vk);
+            }
+            if !mod_vks.is_empty() {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+
+            let btn_down = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: down_flag,
+                        time: 0,
+                        dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                    },
+                },
+            };
+            if SendInput(1, &btn_down, std::mem::size_of::<INPUT>() as i32) == 0 {
+                return Err(format_win32_input_error("Extended drag button-down SendInput"));
+            }
+            let mut up_guard = MouseButtonReleaseGuard {
+                up_flag,
+                released: false,
+            };
+            std::thread::sleep(Duration::from_millis(18));
+
+            if do_relative {
+                let total_dx = x2 - x1;
+                let total_dy = y2 - y1;
+                let steps = 16i32;
+                let mut prev_cx = 0i32;
+                let mut prev_cy = 0i32;
+                for i in 1..=steps {
+                    if cancelled() || crate::skydive_native::escape_press_count() != esc_start {
+                        return Err(anyhow!("Cancelled: extended relative drag aborted"));
+                    }
+                    if target_hwnd != 0 && GetForegroundWindow() as isize != target_hwnd {
+                        return Err(anyhow!("Target window lost focus during relative drag"));
+                    }
+                    let next_cx = ((total_dx as i64 * i as i64) / steps as i64) as i32;
+                    let next_cy = ((total_dy as i64 * i as i64) / steps as i64) as i32;
+                    let step_dx = next_cx - prev_cx;
+                    let step_dy = next_cy - prev_cy;
+                    prev_cx = next_cx;
+                    prev_cy = next_cy;
+                    if step_dx != 0 || step_dy != 0 {
+                        let mv = INPUT {
+                            r#type: INPUT_MOUSE,
+                            Anonymous: INPUT_0 {
+                                mi: MOUSEINPUT {
+                                    dx: step_dx,
+                                    dy: step_dy,
+                                    mouseData: 0,
+                                    dwFlags: MOUSEEVENTF_MOVE,
+                                    time: 0,
+                                    dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                                },
+                            },
+                        };
+                        if SendInput(1, &mv, std::mem::size_of::<INPUT>() as i32) == 0 {
+                            return Err(format_win32_input_error("Relative drag move SendInput"));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            } else {
+                let path = compute_cubic_bezier_cursor_path((x1, y1), (x2, y2), 14);
+                for (ix, iy) in path {
+                    if cancelled() || crate::skydive_native::escape_press_count() != esc_start {
+                        return Err(anyhow!("Cancelled: extended drag aborted"));
+                    }
+                    if target_hwnd != 0 && GetForegroundWindow() as isize != target_hwnd {
+                        return Err(anyhow!("Target window lost focus during drag"));
+                    }
+                    if windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(ix, iy) == 0 {
+                        return Err(format_win32_input_error("Extended drag SetCursorPos"));
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(12));
+            up_guard.release_now()?;
+            std::thread::sleep(Duration::from_millis(10));
+            mod_guard.release_now();
+            std::thread::sleep(Duration::from_millis(8));
+            Ok(())
+        }
+    }
+
+    pub(super) fn write_rgba_to_clipboard_dib_impl(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let dib = build_cf_dib_bytes(rgba, width, height)?;
+        unsafe {
+            if !open_clipboard_with_retry() {
+                return Err(anyhow!("Could not open Windows clipboard for CF_DIB write"));
+            }
+            if EmptyClipboard() == 0 {
+                let _ = CloseClipboard();
+                return Err(anyhow!("EmptyClipboard failed for CF_DIB write"));
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT_ID, dib.len());
+            if hmem.is_null() {
+                let _ = CloseClipboard();
+                return Err(anyhow!("GlobalAlloc failed for CF_DIB"));
+            }
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if ptr.is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err(anyhow!("GlobalLock failed for CF_DIB"));
+            }
+            ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_DIB_ID, hmem).is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err(anyhow!("SetClipboardData(CF_DIB) failed"));
+            }
+            let _ = CloseClipboard();
+            Ok(())
+        }
+    }
+
+    pub(super) fn capture_window_or_rect_to_clipboard_impl(
+        hwnd: isize,
+        crop_px: Option<[i32; 4]>,
+        max_width: u32,
+    ) -> Result<(u32, u32)> {
+        let (rgba, w, h, _, _) = capture_fast_raw_rgba_impl(
+            (hwnd != 0).then_some(hwnd),
+            None,
+        )?;
+        let img = image::RgbaImage::from_raw(w, h, rgba)
+            .ok_or_else(|| anyhow!("Failed to construct RgbaImage from window capture ({w}x{h})"))?;
+        let cropped = if let Some([cl, ct, cr, cb]) = crop_px {
+            let x0 = cl.clamp(0, w.saturating_sub(1) as i32) as u32;
+            let y0 = ct.clamp(0, h.saturating_sub(1) as i32) as u32;
+            let x1 = cr.clamp(x0 as i32 + 1, w as i32) as u32;
+            let y1 = cb.clamp(y0 as i32 + 1, h as i32) as u32;
+            image::imageops::crop_imm(&img, x0, y0, x1 - x0, y1 - y0).to_image()
+        } else {
+            img
+        };
+        let final_img = if max_width >= 160 && cropped.width() > max_width {
+            let ratio = max_width as f64 / cropped.width() as f64;
+            let new_h = ((cropped.height() as f64 * ratio).round() as u32).max(1);
+            image::imageops::resize(
+                &cropped,
+                max_width,
+                new_h,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            cropped
+        };
+        let (ow, oh) = final_img.dimensions();
+        write_rgba_to_clipboard_dib_impl(final_img.as_raw(), ow, oh)?;
+        Ok((ow, oh))
+    }
+
+    pub(super) fn has_clipboard_image_impl() -> bool {
+        unsafe {
+            IsClipboardFormatAvailable(CF_DIB_ID) != 0
+                || IsClipboardFormatAvailable(CF_DIBV5_ID) != 0
+                || IsClipboardFormatAvailable(CF_BITMAP_ID) != 0
+        }
+    }
+
     pub(super) fn send_hotkey_combo(keys: &[String]) -> Result<()> {
         if keys.is_empty() {
             return Err(anyhow!("No keys specified for hotkey"));
@@ -10031,23 +10990,57 @@ mod win32_desktop {
         if needs_shift && !vks.contains(&VK_SHIFT) {
             vks.insert(0, VK_SHIFT);
         }
-        let mut inputs = Vec::with_capacity(vks.len() * 2);
-        for &vk in &vks {
-            inputs.push(make_vk_input(vk, false));
+        // Single key: press -> brief hold -> release. Multi-key combo (e.g. Shift+A in Blender GHOST):
+        // press modifiers first, wait so GetKeyState/WM_KEYDOWN latches them, then tap target key,
+        // and release modifiers via RAII guard so a failure can never leave Shift/Ctrl/Alt stuck.
+        if vks.len() == 1 {
+            let vk = vks[0];
+            let down = make_vk_input(vk, false);
+            let up = make_vk_input(vk, true);
+            unsafe {
+                if SendInput(1, &down, std::mem::size_of::<INPUT>() as i32) == 0 {
+                    return Err(format_win32_input_error("Hotkey down SendInput"));
+                }
+                std::thread::sleep(Duration::from_millis(14));
+                if SendInput(1, &up, std::mem::size_of::<INPUT>() as i32) == 0 {
+                    return Err(format_win32_input_error("Hotkey up SendInput"));
+                }
+            }
+            return Ok(());
         }
-        for &vk in vks.iter().rev() {
-            inputs.push(make_vk_input(vk, true));
-        }
-        let sent = unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32,
-            )
+        let (&target_vk, mod_vks) = vks.split_last().unwrap();
+        let mod_vks: Vec<u16> = mod_vks
+            .iter()
+            .map(|&mvk| match mvk {
+                0x10 => 0xA0, // VK_SHIFT -> VK_LSHIFT
+                0x11 => 0xA2, // VK_CONTROL -> VK_LCONTROL
+                0x12 => 0xA4, // VK_MENU -> VK_LMENU
+                other => other,
+            })
+            .collect();
+        let mut mod_guard = ModifierReleaseGuard {
+            vks: Vec::with_capacity(mod_vks.len()),
+            released: false,
         };
-        if sent == 0 {
-            return Err(format_win32_input_error("Hotkey SendInput"));
+        unsafe {
+            for &mvk in &mod_vks {
+                let down = make_vk_input(mvk, false);
+                if SendInput(1, &down, std::mem::size_of::<INPUT>() as i32) == 0 {
+                    return Err(format_win32_input_error("Hotkey modifier down SendInput"));
+                }
+                mod_guard.vks.push(mvk);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let t_down = make_vk_input(target_vk, false);
+            if SendInput(1, &t_down, std::mem::size_of::<INPUT>() as i32) == 0 {
+                return Err(format_win32_input_error("Hotkey target down SendInput"));
+            }
+            std::thread::sleep(Duration::from_millis(16));
+            let t_up = make_vk_input(target_vk, true);
+            let _ = SendInput(1, &t_up, std::mem::size_of::<INPUT>() as i32);
+            std::thread::sleep(Duration::from_millis(12));
         }
+        mod_guard.release_now();
         Ok(())
     }
 
@@ -10932,12 +11925,13 @@ mod win32_desktop {
         if key_up {
             flags |= KEYEVENTF_KEYUP;
         }
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
+                    wScan: scan,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
@@ -15473,5 +16467,91 @@ mod tests {
         assert_eq!(normalize_virtual_screen_coord(1919, -1920, 3840), 65535);
         let mid = normalize_virtual_screen_coord(0, -1920, 3840);
         assert!(mid > 32700 && mid < 32850, "unexpected mid coord: {mid}");
+    }
+
+    #[test]
+    fn draw_geometry_helpers_and_cf_dib_header_are_valid() {
+        let lin = subdivide_polyline(&[(0, 0), (100, 0)], 25.0);
+        assert_eq!(lin.first(), Some(&(0, 0)));
+        assert_eq!(lin.last(), Some(&(100, 0)));
+        assert!(lin.len() >= 5);
+
+        let cr = catmull_rom_resample(&[(0, 0), (50, 40), (100, 0)], 10.0);
+        assert_eq!(cr.first(), Some(&(0, 0)));
+        assert_eq!(cr.last(), Some(&(100, 0)));
+        assert!(cr.len() >= 6);
+
+        let rect = expand_shape_to_stroke(&DrawShape {
+            kind: "rect".into(),
+            x: Some(10.0),
+            y: Some(20.0),
+            w: Some(100.0),
+            h: Some(50.0),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rect.len(), 5);
+        assert_eq!(rect.first(), rect.last());
+
+        let circle = expand_shape_to_stroke(&DrawShape {
+            kind: "circle".into(),
+            cx: Some(500.0),
+            cy: Some(500.0),
+            r: Some(100.0),
+            segments: Some(24),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(circle.len(), 25);
+        assert!((circle[0].0 - circle[24].0).abs() < 1e-6);
+
+        let star = expand_shape_to_stroke(&DrawShape {
+            kind: "star".into(),
+            cx: Some(200.0),
+            cy: Some(200.0),
+            r: Some(60.0),
+            points: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(star.len(), 11);
+
+        let poly = expand_shape_to_stroke(&DrawShape {
+            kind: "polygon".into(),
+            cx: Some(300.0),
+            cy: Some(300.0),
+            r: Some(80.0),
+            sides: Some(3),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(poly.len(), 4);
+
+        // 2x2 RGBA -> CF_DIB (40-byte header + 16 bytes bottom-up opaque BGRA)
+        let rgba = vec![
+            255, 0, 0, 128,   0, 255, 0, 0,   // top row: red, green
+            0, 0, 255, 64,    255, 255, 0, 255, // bottom row: blue, yellow
+        ];
+        let dib = build_cf_dib_bytes(&rgba, 2, 2).unwrap();
+        assert_eq!(dib.len(), 56);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        // Bottom row comes first in bottom-up DIB, BGRA opaque: blue = [255, 0, 0, 255]
+        assert_eq!(&dib[40..44], &[255, 0, 0, 255]);
+        // Top-left pixel (red) lands at second row offset 48: [0, 0, 255, 255]
+        assert_eq!(&dib[48..52], &[0, 0, 255, 255]);
+        assert!(build_cf_dib_bytes(&[0u8; 4], 2, 2).is_err());
+
+        #[cfg(windows)]
+        {
+            let paint = discover_installed_apps(Some("paint"));
+            assert!(
+                paint.iter().any(|a| a.launch_target.to_ascii_lowercase().contains("mspaint")),
+                "expected MS Paint discovery on Windows, got {:?}",
+                paint
+            );
+        }
     }
 }
