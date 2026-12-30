@@ -6815,8 +6815,13 @@ async fn execute_step_action(
                 let verify_started = Instant::now();
                 let mut after = parse_metrics(web::cdp_eval_js(cdp_mgr, &metrics_js).await.unwrap_or(json!([before.0, before.1])));
                 if after == before && delta_y != 0 {
-                    abortable_sleep_session(id, seq, esc, 25).await?;
-                    after = parse_metrics(web::cdp_eval_js(cdp_mgr, &metrics_js).await.unwrap_or(json!([before.0, before.1])));
+                    for wait_ms in [35u64, 70, 120] {
+                        abortable_sleep_session(id, seq, esc, wait_ms).await?;
+                        after = parse_metrics(web::cdp_eval_js(cdp_mgr, &metrics_js).await.unwrap_or(json!([before.0, before.1])));
+                        if after != before {
+                            break;
+                        }
+                    }
                 }
                 if after == before && delta_y != 0 {
                     let fallback_js = format!(

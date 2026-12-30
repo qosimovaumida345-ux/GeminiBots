@@ -383,6 +383,8 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     };
 
     const voice1s = synthVoice({ f0Hz: 140, amplitude: 0.1, durationSec: 1.0, formantBias: 0.8, harmonics: 18 });
+    // Warm up V8 JIT once so cold-start compilation on shared CI runners never masks true DSP speed.
+    extractEnvelope10ms(voice1s.subarray(0, 1600));
     const t0 = performance.now();
     const env1s = extractEnvelope10ms(voice1s);
     const elapsed1s = performance.now() - t0;

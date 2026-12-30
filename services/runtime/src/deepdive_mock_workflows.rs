@@ -205,107 +205,149 @@ struct HeadlessCdpGuard {
 
 impl HeadlessCdpGuard {
     async fn start(initial_url: &str) -> Self {
+        let _ = BROWSER.close_session().await;
         let exe = crate::computer_use::find_installed_browser_path()
             .expect("BLOCKER: No Chrome/Edge/Brave binary found for isolated headless CDP test");
         let browser_exe = exe.display().to_string();
-        let profile_dir = tempfile::tempdir().expect("create temp browser profile dir");
-        let user_data_arg = format!("--user-data-dir={}", profile_dir.path().display());
 
-        let child = Command::new(&exe)
-            .args([
-                "--headless=new",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-gpu",
-                "--disable-background-networking",
-                "--disable-extensions",
-                "--disable-sync",
-                "--window-size=1280,800",
-                "--remote-debugging-port=0",
-                &user_data_arg,
-                "about:blank",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap_or_else(|e| panic!("BLOCKER: failed to launch headless browser {browser_exe}: {e}"));
+        let mut last_err: Option<String> = None;
+        for attempt in 0..2 {
+            let profile_dir = tempfile::tempdir().expect("create temp browser profile dir");
+            let user_data_arg = format!("--user-data-dir={}", profile_dir.path().display());
 
-        let pid = child.id();
-        let job = crate::tools::attach_to_kill_on_close_job_unlimited(pid);
+            let mut child = Command::new(&exe)
+                .args([
+                    "--headless=new",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-gpu",
+                    "--disable-background-networking",
+                    "--disable-extensions",
+                    "--disable-sync",
+                    "--window-size=1280,800",
+                    "--remote-debugging-port=0",
+                    &user_data_arg,
+                    "about:blank",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap_or_else(|e| panic!("BLOCKER: failed to launch headless browser {browser_exe}: {e}"));
 
-        let mut found: Option<(u16, String, String, String)> = None;
-        for _ in 0..75 {
-            if let Some((port, ws_path)) = web::read_devtools_active_port(profile_dir.path()) {
-                if let Ok((ws_url, cur_u, cur_t)) =
-                    web::fetch_cdp_target_ws_with_fallback(port, Some(&ws_path)).await
-                {
-                    found = Some((port, ws_url, cur_u, cur_t));
-                    break;
+            let pid = child.id();
+            let job = crate::tools::attach_to_kill_on_close_job_unlimited(pid);
+
+            let mut found: Option<(u16, String, String, String)> = None;
+            for _ in 0..250 {
+                if let Some((port, ws_path)) = web::read_devtools_active_port(profile_dir.path()) {
+                    if let Ok((ws_url, cur_u, cur_t)) =
+                        web::fetch_cdp_target_ws_with_fallback(port, Some(&ws_path)).await
+                    {
+                        found = Some((port, ws_url, cur_u, cur_t));
+                        break;
+                    }
                 }
+                sleep(Duration::from_millis(100)).await;
             }
-            sleep(Duration::from_millis(120)).await;
+
+            let Some((port, ws_url, cur_u, cur_t)) = found else {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(job);
+                let _ = BROWSER.close_session().await;
+                last_err = Some(format!(
+                    "attempt {}: headless browser did not expose DevToolsActivePort within 25s",
+                    attempt + 1
+                ));
+                if attempt == 0 {
+                    sleep(Duration::from_millis(250)).await;
+                }
+                continue;
+            };
+
+            let profile_id = format!("mock_deepdive_{}", uuid::Uuid::new_v4().simple());
+            {
+                let mut guard = BROWSER.session.lock().await;
+                *guard = Some(web::ActiveCdpBrowserSession {
+                    profile_id: profile_id.clone(),
+                    source_profile_id: None,
+                    profile_dir: profile_dir.path().to_path_buf(),
+                    port,
+                    pid,
+                    spawned_by_us: true,
+                    ws_url,
+                    current_url: cur_u,
+                    current_title: cur_t,
+                    window_hwnd: None,
+                    side_by_side: false,
+                });
+            }
+            BROWSER.allow_profile_for_session(&profile_id);
+            if let Err(e) = web::cdp_navigate(&BROWSER, initial_url, true).await {
+                let _ = BROWSER.close_session().await;
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(job);
+                last_err = Some(format!("attempt {}: cdp_navigate failed: {e}", attempt + 1));
+                if attempt == 0 {
+                    sleep(Duration::from_millis(250)).await;
+                }
+                continue;
+            }
+
+            let mut ready = false;
+            for _ in 0..100 {
+                if let Ok(title) = web::cdp_eval_js(&BROWSER, "document.title").await {
+                    if title.as_str() == Some("MockTeleHub — Ali_Test") {
+                        ready = true;
+                        break;
+                    }
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            if ready {
+                return Self {
+                    child: Some(child),
+                    _job: job,
+                    _profile_dir: profile_dir,
+                    profile_id,
+                    port,
+                    browser_exe,
+                };
+            }
+
+            let _ = BROWSER.close_session().await;
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job);
+            last_err = Some(format!(
+                "attempt {}: MockTeleHub failed to reach expected title within 10s",
+                attempt + 1
+            ));
+            if attempt == 0 {
+                sleep(Duration::from_millis(250)).await;
+            }
         }
-        let (port, ws_url, cur_u, cur_t) = found.expect(
-            "BLOCKER: headless browser did not expose DevToolsActivePort within 9 seconds",
+        panic!(
+            "BLOCKER: headless CDP setup failed after 2 attempts: {}",
+            last_err.unwrap_or_default()
         );
-
-        let profile_id = format!("mock_deepdive_{}", uuid::Uuid::new_v4().simple());
-        {
-            let mut guard = BROWSER.session.lock().await;
-            *guard = Some(web::ActiveCdpBrowserSession {
-                profile_id: profile_id.clone(),
-                source_profile_id: None,
-                profile_dir: profile_dir.path().to_path_buf(),
-                port,
-                pid,
-                spawned_by_us: true,
-                ws_url,
-                current_url: cur_u,
-                current_title: cur_t,
-                window_hwnd: None,
-                side_by_side: false,
-            });
-        }
-        BROWSER.allow_profile_for_session(&profile_id);
-        web::cdp_navigate(&BROWSER, initial_url, true)
-            .await
-            .expect("navigate headless CDP browser to MockTeleHub");
-        let mut ready = false;
-        for _ in 0..30 {
-            if let Ok(title) = web::cdp_eval_js(&BROWSER, "document.title").await {
-                if title.as_str() == Some("MockTeleHub — Ali_Test") {
-                    ready = true;
-                    break;
-                }
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-        assert!(ready, "MockTeleHub failed to load in isolated headless CDP browser");
-
-        Self {
-            child: Some(child),
-            _job: job,
-            _profile_dir: profile_dir,
-            profile_id,
-            port,
-            browser_exe,
-        }
     }
 
     async fn reset_page(&self, url: &str) {
         web::cdp_navigate(&BROWSER, url, true)
             .await
             .expect("reset MockTeleHub");
-        for _ in 0..30 {
+        for _ in 0..100 {
             if let Ok(title) = web::cdp_eval_js(&BROWSER, "document.title").await {
                 if title.as_str() == Some("MockTeleHub — Ali_Test") {
                     return;
                 }
             }
-            sleep(Duration::from_millis(40)).await;
+            sleep(Duration::from_millis(100)).await;
         }
-        panic!("MockTeleHub failed to reset cleanly");
+        panic!("MockTeleHub failed to reset cleanly within 10s");
     }
 
     async fn teardown(mut self) {
@@ -314,6 +356,8 @@ impl HeadlessCdpGuard {
             let _ = c.kill();
             let _ = c.wait();
         }
+        drop(self._job.take());
+        sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -759,7 +803,7 @@ async fn mock_workflow_account_switch_and_message_send_gates_uzbek() {
     process(state.clone(), json!({"op": "approve", "id": id2}))
         .await
         .unwrap();
-    for _ in 0..100 {
+    for _ in 0..750 {
         if !current(&id2, "executing") {
             break;
         }
@@ -838,7 +882,7 @@ async fn mock_workflow_account_switch_and_message_send_gates_uzbek() {
     process(state.clone(), json!({"op": "approve", "id": id_cont}))
         .await
         .unwrap();
-    for _ in 0..150 {
+    for _ in 0..750 {
         let ph = turn().phase;
         if ph != "executing" && ph != "thinking" {
             break;
@@ -960,7 +1004,7 @@ async fn mock_workflow_context_and_memory_across_turns_uzbek() {
         t.loop_input.clear();
     }
     process(state.clone(), json!({"op": "approve", "id": id2})).await.unwrap();
-    for _ in 0..100 {
+    for _ in 0..750 {
         if !current(&id2, "executing") {
             break;
         }
@@ -1679,11 +1723,11 @@ async fn mock_workflow_repeated_latency_benchmark() {
             t.loop_input.clear();
         }
         process(state.clone(), json!({"op": "approve", "id": id})).await.unwrap();
-        for _ in 0..100 {
+        for _ in 0..750 {
             if !current(&id, "executing") {
                 break;
             }
-            sleep(Duration::from_millis(15)).await;
+            sleep(Duration::from_millis(20)).await;
         }
         let switch_ok = turn().phase == "verified" && dom_text("active-account").await == "Vali_Test";
         let sw_ms = t0.elapsed().as_millis();

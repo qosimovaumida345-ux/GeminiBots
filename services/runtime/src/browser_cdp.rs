@@ -5581,7 +5581,13 @@ pub async fn cdp_type_ref(
                     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
                     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
                 }}
+                if (document.activeElement !== el) {{
+                    try {{ el.focus(); }} catch {{}}
+                }}
                 return {{ value: el.value }};
+            }}
+            if (document.activeElement !== el) {{
+                try {{ el.focus(); }} catch {{}}
             }}
             return {{ value: el.innerText || el.textContent || '' }};
         }})()"#
