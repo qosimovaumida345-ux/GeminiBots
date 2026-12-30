@@ -176,7 +176,8 @@ describe('DeepDive final turn boundary', () => {
     expect(src).toContain('applyDeepDiveTheme');
     expect(src).toContain('multiline_rows: multilineRows');
     expect(src).toContain('has_note:');
-    expect(src).toContain('desired_height: null');
+    expect(src).toContain('desired_height: panelHeight');
+    expect(src).toContain('observer.observe(el)');
     expect(src).toContain('park_orb');
     expect(src).toContain('has_approval');
 
@@ -219,6 +220,7 @@ describe('DeepDive final turn boundary', () => {
     const outcome = await runDeepDiveVoiceTurn({
       client: mockClient,
       id: 't-dd',
+      consent: { microphone: true, languages: ['uz'] },
       lang: 'uz',
       wavBase64: 'UklGRg==',
       hwnd: 0,
@@ -229,6 +231,7 @@ describe('DeepDive final turn boundary', () => {
     const quotaOutcome = await runDeepDiveVoiceTurn({
       client: { deepDive: async () => ({ id: 't-q', phase: 'error', reason: 'quota_exceeded' }) } as any,
       id: 't-q',
+      consent: { microphone: true, languages: ['uz'] },
       lang: 'uz',
       wavBase64: 'UklGRg==',
       hwnd: 0,
@@ -239,6 +242,7 @@ describe('DeepDive final turn boundary', () => {
     const transient429Outcome = await runDeepDiveVoiceTurn({
       client: { deepDive: async () => ({ id: 't-429', phase: 'error', reason: 'limit_429' }) } as any,
       id: 't-429',
+      consent: { microphone: true, languages: ['uz'] },
       lang: 'uz',
       wavBase64: 'UklGRg==',
       hwnd: 0,
@@ -290,6 +294,7 @@ describe('DeepDive final turn boundary', () => {
 
     const ok = await runDeepDiveVoiceTurn({
       client: staleAudioClient,
+      consent: { microphone: true, languages: ['uz'] },
       id: 'old-1',
       lang: 'auto',
       wavBase64: 'UklGRg==',
@@ -321,6 +326,7 @@ describe('DeepDive final turn boundary', () => {
     } as any;
     const failed = await runDeepDiveVoiceTurn({
       client: alwaysStaleClient,
+      consent: { microphone: true, languages: ['uz'] },
       id: 'old-1',
       lang: 'auto',
       wavBase64: 'UklGRg==',
@@ -535,6 +541,7 @@ describe('DeepDive voice turn transport',()=>{
     } as any;
     const vtOut = await runDeepDiveVoiceTurn({
       client: voiceTurnClient,
+      consent: { microphone: true, languages: ['uz'] },
       id: 't-echo',
       lang: 'auto',
       wavBase64: '',
@@ -622,7 +629,8 @@ describe('DeepDive voice turn transport',()=>{
     expect(emblemHtml).toContain('#34D399');
     expect(emblemHtml).toContain('#6EE7B7');
     expect(emblemHtml).toContain('#D1FAE5');
-    expect(emblemHtml).toContain('Q 79.7 67.2 71.1 68.7');
+    expect(emblemHtml).toContain('Q 87 53 80 61 L 68 67');
+    expect(emblemHtml).toContain('#00B965');
     expect(emblemHtml).not.toContain('M 42.5 51.5 L 60 69.5 L 77.5 51.5');
 
     const curve = computeCurvedArrowPath(700, 200, 520, 280);

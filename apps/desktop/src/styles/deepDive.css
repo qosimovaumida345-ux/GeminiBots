@@ -181,6 +181,25 @@ html.skydive-window-mode #root {
   color: #ECFDF5;
   flex-shrink: 0;
 }
+.deepdive:not(.dd-setup) header { min-width: 0; }
+.deepdive:not(.dd-setup) .dd-actions { flex-shrink: 0; margin-left: auto; }
+.deepdive:not(.dd-setup) .dd-state-pill { min-width: 0; white-space: nowrap; }
+.deepdive:not(.dd-setup) { overflow-y: auto; scrollbar-width: thin; }
+.deepdive:not(.dd-setup) > :is(.dd-note, .dd-heard-pill, .dd-waiting-banner, .dd-gate-note) {
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
+}
+.deepdive button:focus-visible, .dd-float button:focus-visible {
+  outline: 2px solid #10B981;
+  outline-offset: 2px;
+}
+[data-theme='light'] .deepdive.dd-setup .dd-actions button { color: #28564B; }
+@media (max-width: 435px) {
+  .deepdive:not(.dd-setup) header :is(.dd-grip, strong) { display: none; }
+  .deepdive:not(.dd-setup) header, .deepdive:not(.dd-setup) .dd-actions { gap: 3px; }
+  .deepdive:not(.dd-setup) header { flex-wrap: wrap; }
+  .deepdive:not(.dd-setup) .dd-actions { max-width: 100%; flex-wrap: wrap; }
+}
 .deepdive header .dd-grip {
   color: rgba(167, 243, 208, 0.42);
   flex-shrink: 0;
@@ -641,6 +660,8 @@ html.skydive-window-mode #root {
 /* Spacious Floating Emerald Glass Composer */
 .deepdive footer.dd-composer,
 .deepdive footer {
+  box-sizing: border-box;
+  margin-top: auto;
   align-items: flex-end;
   gap: 6px;
   border-radius: 16px;
@@ -663,13 +684,15 @@ html.skydive-window-mode #root {
   resize: none;
   border: none;
   background: transparent;
-  padding: 4px 2px;
-  margin: 0;
+  padding: 0 2px;
+  margin: 4px 0;
   font: 13px/20px Inter, 'Segoe UI', system-ui, sans-serif;
-  min-height: 28px;
-  max-height: 88px;
+  min-height: 20px;
+  max-height: 80px;
   overflow-y: auto;
   cursor: text;
+  caret-color: #10B981;
+  overflow-wrap: anywhere;
   outline: none !important;
   color: #ECFDF5;
   box-sizing: border-box;
@@ -927,20 +950,20 @@ html.skydive-window-mode #root {
 
 /* 4 distinct emerald orb glow states */
 .dd-orb[data-orb-state='idle'] {
-  filter: drop-shadow(0 4px 10px rgba(16, 185, 129, 0.32));
+  filter: drop-shadow(0 2px 3px rgba(4, 55, 36, 0.22));
 }
 .dd-orb[data-orb-state='listening'] {
-  filter: drop-shadow(0 0 calc(9px + var(--dd-mic-level, 0) * 14px) rgba(52, 211, 153, calc(0.58 + var(--dd-mic-level, 0) * 0.32)));
+  filter: drop-shadow(0 2px 4px rgba(4, 90, 59, 0.24));
   transform: scale(calc(1 + var(--dd-mic-level, 0) * 0.08));
   transition: transform 65ms ease-out, filter 65ms ease-out;
   animation: dd-orb-listen 1.25s ease-in-out infinite;
 }
 .dd-orb[data-orb-state='model'] {
-  filter: drop-shadow(0 0 12px rgba(52, 211, 153, 0.68));
+  filter: drop-shadow(0 2px 4px rgba(4, 55, 36, 0.22));
   animation: dd-orb-think 1.5s ease-in-out infinite;
 }
 .dd-orb[data-orb-state='action'] {
-  filter: drop-shadow(0 0 14px rgba(16, 185, 129, 0.78));
+  filter: drop-shadow(0 2px 4px rgba(4, 90, 59, 0.24));
 }
 
 @keyframes dd-orb-listen {
@@ -958,11 +981,11 @@ html.skydive-window-mode #root {
   box-sizing: border-box;
   margin: 0;
   padding: 9px 18px;
-  border-radius: 20px;
-  background: rgba(11, 20, 18, 0.94);
-  border: 1px solid rgba(110, 231, 183, 0.22);
-  box-shadow: 0 12px 28px rgba(4, 14, 12, 0.34), inset 0 1px 0 rgba(209, 250, 229, 0.1);
-  color: #ECFDF5;
+  border-radius: 23px;
+  background: linear-gradient(177deg, rgba(31, 33, 38, .98), rgba(4, 4, 6, .98));
+  border: 1px solid rgba(255, 255, 255, .28);
+  box-shadow: 0 6px 15px rgba(8, 20, 36, .19), inset 0 1px rgba(255, 255, 255, .12);
+  color: #fff;
   font-family: var(--dd-font, Inter, 'Segoe UI', system-ui, sans-serif);
   font-size: 14.5px;
   font-weight: 500;
@@ -1877,6 +1900,119 @@ html:not([data-theme='light']).skydive-window-mode .deepdive:not(.dd-setup) butt
   color: #FEF3C7;
 }
 
+/* The floating mark and the editable capsule are separate surfaces. Keep
+   native shadow gutters transparent so they never look like a second card. */
+html.skydive-window-mode .deepdive.dd-compact:not(.dd-setup) {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  overflow: visible;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 2px;
+  padding: 0;
+}
+.deepdive.dd-compact header { justify-content: center; height: 54px; }
+.deepdive.dd-compact header > :not(.dd-orb) { display: none; }
+.deepdive.dd-compact header .dd-orb {
+  width: 54px;
+  height: 54px;
+  background: transparent;
+  border-radius: 50%;
+}
+.deepdive.dd-compact header .dd-orb:hover { background: transparent; }
+html.skydive-window-mode .deepdive.dd-compact:not(.dd-setup) footer.dd-composer {
+  margin: 0;
+  position: relative;
+  width: min(100%, 214px);
+  min-height: 34px;
+  gap: 4px;
+  padding: 2px 6px 2px 15px;
+  border-radius: 22px;
+  backdrop-filter: blur(19px) saturate(1.15);
+  background: rgba(16, 29, 25, .94);
+  border: 1px solid rgba(224, 255, 240, .3);
+  box-shadow: 0 3px 9px rgba(0, 29, 20, .17), inset 0 1px rgba(255,255,255,.14);
+  transition: width 165ms ease-out, box-shadow 150ms ease;
+}
+html.skydive-window-mode .deepdive.dd-compact:not(.dd-setup) footer.dd-composer:lang(en):has(textarea:placeholder-shown) {
+  width: min(100%, 172px);
+}
+html.skydive-window-mode .deepdive.dd-compact:not(.dd-setup) footer.dd-composer:has(textarea:not(:placeholder-shown)) {
+  width: min(100%, 300px);
+}
+html.skydive-window-mode .deepdive.dd-compact:not(.dd-setup) footer.dd-composer[data-long='true'] {
+  width: 100%;
+}
+html[data-theme='light'].skydive-window-mode .deepdive.dd-compact:not(.dd-setup) footer.dd-composer {
+  color: #0b2035;
+  background: linear-gradient(175deg, rgba(255,255,255,.94), rgba(217,234,253,.88));
+  border-color: rgba(255,255,255,.97);
+  box-shadow: 0 4px 11px rgba(34, 72, 112, .18), inset 0 -1px rgba(58, 105, 147, .1);
+}
+html.skydive-window-mode .deepdive.dd-compact:not(.dd-setup) footer.dd-composer:focus-within {
+  border-color: rgba(255,255,255,.95);
+  outline: 1px solid rgba(91, 150, 189, .34);
+  outline-offset: 0;
+}
+.deepdive.dd-compact .dd-composer-controls { gap: 1px; padding-bottom: 0; }
+.deepdive.dd-compact footer button { border-radius: 50%; height: 28px; width: 28px; }
+.deepdive.dd-compact footer button.dd-send { border-radius: 50%; }
+.deepdive footer button.dd-send[hidden] { display: none; }
+html.skydive-window-mode .deepdive.dd-compact:not(.dd-setup) textarea.dd-composer-input::placeholder {
+  color: currentColor;
+  opacity: .88;
+}
+.deepdive.dd-compact textarea.dd-composer-input { font-size: 14px; scrollbar-width: thin; }
+.deepdive.dd-compact textarea.dd-composer-input:placeholder-shown { text-overflow: ellipsis; white-space: nowrap; }
+.deepdive:not(.dd-compact) .dd-toolbar-toggle:disabled { display: none; }
+html.skydive-window-mode .deepdive:not(.dd-compact) {
+  box-shadow: 0 4px 10px rgba(6, 26, 18, .2), inset 0 1px rgba(255,255,255,.14);
+}
+.deepdive.dd-compact .dd-composer:has(textarea:placeholder-shown) .dd-toolbar-toggle {
+  position: absolute;
+  inset: auto -34px 3px auto;
+  opacity: 0;
+  background: rgba(237,246,255,.97);
+  color: #132b42;
+  box-shadow: 0 2px 6px rgba(15,33,55,.15);
+  transition: opacity 120ms ease-out;
+}
+.deepdive.dd-compact .dd-composer:has(textarea:placeholder-shown):is(:hover, :has(button:focus-visible)) .dd-toolbar-toggle {
+  opacity: 1;
+}
+.deepdive.dd-compact .dd-composer:has(textarea:placeholder-shown)::after {
+  content: '';
+  position: absolute;
+  left: 100%;
+  width: 8px;
+  height: 100%;
+}
+@media (max-width: 320px), (hover: none) {
+  .deepdive.dd-compact .dd-composer:has(textarea:placeholder-shown) .dd-toolbar-toggle { position: static; opacity: 1; }
+  html.skydive-window-mode .deepdive.dd-compact:not(.dd-setup) footer.dd-composer:lang(en):has(textarea:placeholder-shown) { width: min(100%, 204px); }
+}
+.dd-float .dd-orb-pill:not(.dd-gate-notice) {
+  gap: 9px;
+  margin-top: 2px;
+  padding: 4px 6px 4px 13px;
+  min-height: 30px;
+  font-size: 13px;
+  letter-spacing: 0;
+}
+html[data-theme='light'] .dd-float .dd-orb-pill:not(.dd-gate-notice) {
+  background: linear-gradient(175deg, rgba(255,255,255,.94), rgba(217,234,253,.89));
+  border-color: rgba(255,255,255,.95);
+  box-shadow: 0 4px 10px rgba(33, 73, 113, .17), inset 0 1px rgba(255,255,255,.68);
+}
+html[data-theme='light'] .dd-float .dd-orb-pill:not(.dd-gate-notice) .dd-orb-pill-text {
+  color: #0b2035;
+  font-weight: 500;
+}
+.dd-float .dd-orb-pill[data-orb-state='action']::before { display: none; }
+.dd-float .dd-orb-pill .dd-stop-circle.dd-pill-stop { width: 19px; height: 19px; background: #080a0d; color: white; }
 /* Full reduced-motion support */
 @media (prefers-reduced-motion: reduce) {
   .deepdive,
@@ -1898,6 +2034,7 @@ html:not([data-theme='light']).skydive-window-mode .deepdive:not(.dd-setup) butt
   }
   .dd-mic-wave i,
   .deepdive button,
+  html.skydive-window-mode .deepdive.dd-compact:not(.dd-setup) footer.dd-composer,
   .deepdive footer,
   .dd-cal-meter-fill {
     transition: none !important;

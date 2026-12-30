@@ -407,6 +407,7 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
     } as unknown as RuntimeApiClient;
     const noiseRes = await runDeepDiveVoiceTurn({
       client: noiseClient,
+      consent: { microphone: true, languages: ['uz'] },
       id: 't1',
       lang: 'uz',
       wavBase64: 'UklGRg==',

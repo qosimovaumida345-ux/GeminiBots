@@ -166,6 +166,10 @@ impl Timing {
                     obj.insert("kind".into(), Value::String("deepdive_turn".into()));
                     obj.insert("source".into(), Value::String("deepdive".into()));
                     obj.insert("stage".into(), Value::String("deepdive".into()));
+                    obj.insert(
+                        "runtime_version".into(),
+                        Value::String(env!("CARGO_PKG_VERSION").into()),
+                    );
                     if let Some(total) = self.total_ms {
                         obj.insert("duration_ms".into(), Value::from(total as u64));
                     }

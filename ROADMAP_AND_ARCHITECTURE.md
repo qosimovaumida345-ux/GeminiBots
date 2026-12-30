@@ -1,6 +1,12 @@
-# Gemini Minis — Arxitektura, Bog'lanishlar va Yo'l Xaritasi (v1.7.5)
+# Gemini Minis — Arxitektura va yo‘l xaritasi (v1.7.6)
 
-Ushbu hujjat Gemini Minis (sobiq Gemini Bots) monoreposining haqiqiy tuzilmasi, servislar o'rtasidagi bog'lanishlar, DeepDive v1.7.5 bajarish oqimi hamda keying bosqichlar (v1.8 / v2.0) rejasini o'zbek tilida, dalillarga tayangan holda jamlaydi. Hech qanday maxfiy kalit, token yoki foydalanuvchi ma'lumotlari kiritilmagan.
+## v1.7.6 da o‘zgargan oqim
+
+1. `DeepDiveWindow.tsx` avval ixcham yozish maydonini ko‘rsatadi. Matn jo‘natish va mikrofon uchun sessiya ruxsatlari alohida tekshiriladi. `deepdive_shell.rs` faqat shu oynaning ikonasi va AppID’sini belgilaydi.
+2. `deepdive.rs` aniq ochish buyruqlarini lokal yo‘lga beradi. Natija tekshiruvdan o‘tmasa, holat `check` bo‘ladi. Shu buyruq model orqali avtomatik takrorlanmaydi. Murakkab topshiriqlar rejalashtiruvchi orqali bajariladi.
+3. `computer_use.rs` Windows klaviaturasi va kursorini ishlatadigan amallarni navbatga qo‘yadi. Bekor qilingan vazifaning native ishchisi tugaguncha qulf saqlanadi. Ruxsatli DOM ishlari va rangli ko‘rsatkichlar alohida boshqariladi. Windows fizik kursori bitta.
+4. `browser_cdp.rs` DeepDive va boshqa agentlarning profil bo‘yicha ruxsatlarini ajratadi. Aniq rad etilgan ruxsat oldingi sessiya roziligidan ustun turadi.
+5. Yangi izlarda runtime versiyasi bor. Oldingi versiyasiz yozuvlar ma’lum bir build tezligini isbotlamaydi. Quyidagi v1.7.5 bo‘limlari tarixiy arxitektura va rejalarga tegishli.
 
 ---
 
@@ -82,7 +88,7 @@ sequenceDiagram
 
 ## 5. v1.7.5 da nima bajarildi vs v1.8 / v2.0 yo'l xaritasi
 
-### v1.7.5 (Ushbu reliz)
+### v1.7.5
 - **Win32 chizish (`draw_strokes`):** `MOUSEEVENTF_MOVE_NOCOALESCE`, chiziqli bo'lish (`subdivide_polyline`), Catmull-Rom silliqlash (`catmull_rom_resample`), parametrik shakllar (`circle`, `ellipse`, `arc`, `rect`, `line`, `polygon`, `star`), RAII tugma bo'shatish va kursorni qaytarish guard'lari.
 - **Blender 5.2 GUI-only boshqaruv:** Hech qanday Python/`bpy` skriptsiz! Relative `middle` drag (orbit), `shift+middle` drag (pan), `scroll` (zoom), viewport markaziga avtomatik hover + `hotkey`/`press_key`, modifikator RAII guard'lari (`ModifierReleaseGuard`), va focus-loss/Esc bekor qilish.
 - **Clipboard ko'prik (`CF_DIB`):** `snippet_clipboard` orqali ixtiyoriy oynani (Paint/Blender) 32-bpp shaffof bo'lmagan `CF_DIB` formatida buferga olish va `clipboard_write` (ixtiyoriy `paste: true`, comm ilovalarda xavfsizlik gate bilan).

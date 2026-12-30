@@ -963,6 +963,10 @@ pub fn canonicalize_bot_id_with_conn(conn: &rusqlite::Connection, bot_id: &str) 
     if trimmed.is_empty() {
         return DEFAULT_BROWSER_BOT_ID.to_string();
     }
+    // A bot's display name or slug must never inherit a virtual actor's grant.
+    if matches!(trimmed, "deepdive" | DEFAULT_BROWSER_BOT_ID) {
+        return trimmed.to_string();
+    }
     conn.query_row(
         "SELECT id FROM bots WHERE id = ?1 OR LOWER(slug) = LOWER(?1) OR LOWER(name) = LOWER(?1) LIMIT 1",
         params![trimmed],
@@ -2915,6 +2919,24 @@ pub fn evaluate_bot_browser_permission(
     bot_id: &str,
     profile_id: &str,
 ) -> Result<String> {
+    evaluate_browser_permission(db, bot_id, profile_id, true)
+        .map(|permission| permission.unwrap_or_else(|| "ask".into()))
+}
+
+pub(crate) fn evaluate_explicit_browser_permission(
+    db: &Database,
+    bot_id: &str,
+    profile_id: &str,
+) -> Result<Option<String>> {
+    evaluate_browser_permission(db, bot_id, profile_id, false)
+}
+
+fn evaluate_browser_permission(
+    db: &Database,
+    bot_id: &str,
+    profile_id: &str,
+    allow_managed_default: bool,
+) -> Result<Option<String>> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     let canon_bot = canonicalize_bot_id_with_conn(&conn, bot_id);
     let effective_pid = conn
@@ -2929,14 +2951,17 @@ pub fn evaluate_bot_browser_permission(
         params![canon_bot, effective_pid],
         |r| r.get::<_, String>(0),
     ) {
-        return Ok(perm);
+        return Ok(Some(perm));
     }
     if let Ok(perm) = conn.query_row(
         "SELECT permission FROM virtual_browser_permissions WHERE actor_id = ?1 AND profile_id = ?2 LIMIT 1",
         params![canon_bot, effective_pid],
         |r| r.get::<_, String>(0),
     ) {
-        return Ok(perm);
+        return Ok(Some(perm));
+    }
+    if !allow_managed_default {
+        return Ok(None);
     }
     let is_detected: Option<i64> = conn
         .query_row(
@@ -2946,9 +2971,8 @@ pub fn evaluate_bot_browser_permission(
         )
         .ok();
     match is_detected {
-        Some(0) => Ok("allow".into()),
-        Some(_) => Ok("ask".into()),
-        None => Ok("ask".into()),
+        Some(0) => Ok(Some("allow".into())),
+        _ => Ok(None),
     }
 }
 

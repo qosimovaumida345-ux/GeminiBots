@@ -153,8 +153,11 @@ async fn focus_loss_cancels_native_click_with_zero_mouse_events() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     });
-    let (target_hwnd, _cover_hwnd) = ready_rx.recv().unwrap();
+    let (target_hwnd, cover_hwnd) = ready_rx.recv().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(80));
+    let unrelated_popup = gemini_bots_runtime::skydive_native::is_owned_popup_of_hwnd(
+        cover_hwnd, target_hwnd,
+    );
     let manager = BotDesktopManager::new(std::env::temp_dir());
     let res = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -172,6 +175,7 @@ async fn focus_loss_cancels_native_click_with_zero_mouse_events() {
     .expect("focus-loss check must return promptly without deadlocking");
     stop.store(true, std::sync::atomic::Ordering::Release);
     ui_thread.join().unwrap();
+    assert!(!unrelated_popup, "same PID does not imply a Win32 owner relationship");
     let err = res
         .expect_err("occluded/unfocused target click must be cancelled")
         .to_string()

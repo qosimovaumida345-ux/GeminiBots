@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, AudioLines, Check, Eye, EyeOff, GripVertical, Settings2, Mic, MicOff, Pause, Play, RotateCcw, Square, X } from 'lucide-react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowUp, AudioLines, Check, Ellipsis, Eye, EyeOff, GripVertical, Settings2, Mic, MicOff, Pause, Play, RotateCcw, Square, X } from 'lucide-react';
 import { closeSkydiveWindow, detectRuntimeConnection, isTauriEnvironment, RuntimeApiClient } from '../lib/runtime';
 import { useI18n } from '../lib/i18n';
 import {
@@ -126,6 +126,9 @@ const labels: Record<string, string[]> = {
   continue: ['Finish the sentence or add detail.', 'Gapni tugating yoki aniqlashtiring.', 'Закончите фразу или уточните.'],
   repeat: ['Unclear audio. Repeat one voice at a time.', 'Ovoz noaniq. Bittadan gapiring.', 'Неясная речь. Говорите по одному.'],
   mic: ['Voice mode', 'Ovozli rejim', 'Голосовой режим'],
+  ask_deepdive: ['Ask DeepDive', 'DeepDive’dan so‘rang', 'Спросить DeepDive'],
+  controls: ['More controls', 'Boshqaruvlar', 'Другие действия'],
+  minimize: ['Minimize', 'Kichraytirish', 'Свернуть'],
   mute: ['Mute mic', 'Mikrofonni o‘chirish', 'Выключить микрофон'],
   unmute: ['Unmute mic', 'Mikrofonni yoqish', 'Включить микрофон'],
   clear_memory: ['Clear memory', 'Xotirani tozalash', 'Очистить память'],
@@ -723,13 +726,15 @@ export async function runDeepDiveVoiceTurn(params: {
   };
   let activeId = id;
   let refreshedStale = false;
+  const current = () => !signal?.aborted && params.consent?.microphone === true && (!isCurrent || isCurrent());
+  if (!current()) return { kind: 'noise' };
 
   const refreshTurnId = async (): Promise<string | null> => {
-    if (refreshedStale) return null;
+    if (refreshedStale || !current()) return null;
     refreshedStale = true;
     const status = await client.deepDive('status', {}, signal);
-    if (isCurrent && !isCurrent()) return null;
-    if (status?.id) {
+    if (!current()) return null;
+    if (status?.id && status.id !== activeId && ['ready', 'done', 'verified', 'check'].includes(status.phase)) {
       activeId = status.id;
       onRefreshState?.(status);
       return status.id;
@@ -741,19 +746,21 @@ export async function runDeepDiveVoiceTurn(params: {
     let next = await client.deepDive('voice_turn', {
       id: activeId, lang, hwnd, profile, ...params.packet, ...permissions, duration_ms: Math.round(durationMs ?? 0),
     }, signal);
-    if (signal?.aborted || (isCurrent && !isCurrent())) return {kind:'noise'};
-    if (next.reason === 'stale') {
+    if (!current()) return {kind:'noise'};
+    // Only a preflight rejection guarantees the clip did not reach STT.
+    if (next.reason === 'stale_before_upload') {
       const freshId = await refreshTurnId();
-      if (signal?.aborted || (isCurrent && !isCurrent())) return { kind: 'noise' };
+      if (!current()) return { kind: 'noise' };
       if (freshId) {
         next = await client.deepDive('voice_turn', {
           id: freshId, lang, hwnd, profile, ...params.packet, ...permissions, duration_ms: Math.round(durationMs ?? 0),
         }, signal);
-        if (signal?.aborted || (isCurrent && !isCurrent())) return { kind: 'noise' };
+        if (!current()) return { kind: 'noise' };
       }
     }
     if (next.reason === 'noise') return {kind:'noise'};
-    if (!next.id) {
+    if (next.reason === 'stale' || next.reason === 'stale_before_upload') return {kind:'error',reason:'stale'};
+    if (!next.id || next.phase === 'error') {
       const reason=next.reason || 'unverified';
       return isFatalVoiceReason(reason)?{kind:'fatal',reason}:{kind:'error',reason};
     }
@@ -762,13 +769,13 @@ export async function runDeepDiveVoiceTurn(params: {
   }
 
   let res = await client.deepDive('audio', { id: activeId, lang, audio: wavBase64, ...permissions }, signal);
-  if (isCurrent && !isCurrent()) return { kind: 'noise' };
+  if (!current()) return { kind: 'noise' };
   if (res.reason === 'stale') {
     const freshId = await refreshTurnId();
-    if (isCurrent && !isCurrent()) return { kind: 'noise' };
+    if (!current()) return { kind: 'noise' };
     if (freshId) {
       res = await client.deepDive('audio', { id: freshId, lang, audio: wavBase64, ...permissions }, signal);
-      if (isCurrent && !isCurrent()) return { kind: 'noise' };
+      if (!current()) return { kind: 'noise' };
     }
   }
   if (res.text) {
@@ -793,7 +800,9 @@ export async function runDeepDiveVoiceTurn(params: {
     return { kind: 'noise' };
   }
   onTranscript?.(cleanText);
+  if (!current()) return { kind: 'noise' };
   onSubmitting?.();
+  if (!current()) return { kind: 'noise' };
   let started = await client.deepDive(
     'start',
     {
@@ -806,10 +815,10 @@ export async function runDeepDiveVoiceTurn(params: {
     },
     signal,
   );
-  if (isCurrent && !isCurrent()) return { kind: 'noise' };
+  if (!current()) return { kind: 'noise' };
   if (!started.id && started.reason === 'stale') {
     const freshId = await refreshTurnId();
-    if (isCurrent && !isCurrent()) return { kind: 'noise' };
+    if (!current()) return { kind: 'noise' };
     if (freshId) {
       started = await client.deepDive(
         'start',
@@ -823,7 +832,7 @@ export async function runDeepDiveVoiceTurn(params: {
         },
         signal,
       );
-      if (isCurrent && !isCurrent()) return { kind: 'noise' };
+      if (!current()) return { kind: 'noise' };
     }
   }
   if (!started.id) {
@@ -882,19 +891,24 @@ function DeepDiveWindowInner({
   const [client, setClient] = useState(given);
   const [state, setState] = useState<DiveState>(initialState ?? { phase: 'connecting', id: '' });
   const [draft, setDraft] = useState('');
+  const [fieldRows, setFieldRows] = useState(1);
+  const [panelHeight, setPanelHeight] = useState<number | null>(null);
+  const [toolbar, setToolbar] = useState(false);
   const [voice, setVoice] = useState('');
   const [heardText, setHeardText] = useState('');
   const [gateNotice, setGateNotice] = useState('');
   // Only language preferences persist. Reopening the assistant requires a new grant.
   const [consent, setConsent] = useState<DiveConsent | null>(null);
-  const [setupOpen, setSetupOpen] = useState(!initialState && !previewCalibrate);
+  // Opening the capsule grants no permissions. Ask only on a deliberate send
+  // or microphone click, and never silently submit a draft after setup.
+  const [setupOpen, setSetupOpen] = useState(false);
   const [micMuted, setMicMuted] = useState(!initialState);
   const [micGeneration, setMicGeneration] = useState(0);
   const [review, setReview] = useState('');
   const [hint, setHint] = useState(initialHint);
   const [visible, setVisible] = useState(!isTauriEnvironment() || !!onClose || !!initialState || previewCalibrate);
   const [sending, setSending] = useState(false);
-  const [expanded, expand] = useState(previewCalibrate ? true : (initialExpanded ?? !isTauriEnvironment()));
+  const [expanded, expand] = useState(previewCalibrate || (initialExpanded ?? true));
   const [location, relocate] = useState(0);
   const [mark, setMark] = useState<{ xy: [number, number]; physical: boolean } | null>(null);
   const [pulseClock, setPulseClock] = useState(() => Date.now());
@@ -1087,9 +1101,10 @@ function DeepDiveWindowInner({
     setCalBusy(false);
     consentRef.current = null;
     setConsent(null);
-    setSetupOpen(!initialState && !previewCalibrate);
+    setSetupOpen(false);
     setMicMutedSync(true);
-    expand(previewCalibrate ? true : (initialExpanded ?? !isTauriEnvironment()));
+    expand(previewCalibrate || (initialExpanded ?? true));
+    setToolbar(false);
     setMark(null);
     stopMic();
     setHeardText('');
@@ -1162,14 +1177,59 @@ function DeepDiveWindowInner({
     return () => window.clearInterval(id);
   }, [state.phase, state.cooldown_until_ms, hasFutureCooldown]);
 
-  // Auto-grow composer textarea smoothly between 1 and 4 rows.
-  useEffect(() => {
+  // WebView2 initially lays out an expanding panel at the old, collapsed
+  // width. Re-measure after native resize and font loading, including when
+  // the text hasn't changed. Never let a wrapped placeholder add a row.
+  useLayoutEffect(() => {
     const el = input.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const next = Math.min(88, Math.max(28, el.scrollHeight || 28));
-    el.style.height = `${next}px`;
-  }, [draft, expanded, setupOpen]);
+    const panel = el?.closest('section');
+    if (!el || !panel || !expanded || setupOpen) {
+      setPanelHeight(null);
+      return;
+    }
+    let pending = 0;
+    const measure = () => {
+      const savedScroll = el.scrollTop;
+      el.style.overflowY = 'hidden';
+      // The vertical gutter is a margin, so a scrolled field never shows
+      // fragments of the preceding line in the top padding.
+      el.style.height = '20px';
+      const height = el.value ? el.scrollHeight : 20;
+      const rows = Math.max(1, Math.min(4, Math.round(height / 20)));
+      el.style.height = `${rows * 20}px`;
+      el.style.overflowY = height > 81 ? 'auto' : 'hidden';
+      el.scrollTop = savedScroll;
+      setFieldRows(rows);
+      const css = getComputedStyle(panel);
+      const children = (Array.from(panel.children) as HTMLElement[]).filter(n => n.offsetHeight > 0);
+      const content = children.reduce((sum,node) => sum + node.offsetHeight, 0);
+      setPanelHeight(Math.ceil(content + parseFloat(css.paddingTop) + parseFloat(css.paddingBottom)
+        + parseFloat(css.rowGap) * (children.length-1) + 2));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(pending);
+      pending = requestAnimationFrame(measure);
+    });
+    for (const child of Array.from(panel.children)) observer.observe(child);
+    observer.observe(el);
+    return () => { observer.disconnect(); cancelAnimationFrame(pending); };
+  }, [draft, expanded, setupOpen, state.phase, hint, gateNotice, heardText, calibrationOpen, voice, toolbar]);
+
+  useEffect(() => {
+    if (!expanded || setupOpen || !visible || calibrationOpen || !micMuted || busy || sending || toolbar) return;
+    const field = input.current;
+    if (!field) return;
+    const focus = () => {
+      // Respect Tab navigation and never focus the OS window from a poll.
+      if (document.activeElement === document.body || document.activeElement === field) {
+        field.focus({preventScroll:true});
+      }
+    };
+    const frame = requestAnimationFrame(focus);
+    return () => cancelAnimationFrame(frame);
+  }, [expanded, setupOpen, visible, calibrationOpen, micMuted, busy, sending, toolbar]);
 
   useEffect(() => {
     if (given) {
@@ -1576,10 +1636,14 @@ function DeepDiveWindowInner({
 
   const command = async (op: string, followUp?: string, opts?: { forceRetry?: boolean }) => {
     if (!client || (!state.id && op !== 'stop')) return;
+    if (op === 'start' && !consent && !setupOpen && !sending && !followUp && draft.trim()) {
+      openSetup();
+      return;
+    }
     if (op !== 'stop' && (sending || setupOpen || !consent)) return;
     const isStart = op === 'start';
     const rawText = (followUp ?? draft).trim();
-    const source = followUp ? 'voice_auto' : review ? 'voice_reviewed' : 'typed';
+    const source = followUp && !opts?.forceRetry ? 'voice_auto' : review ? 'voice_reviewed' : 'typed';
     if (isStart) {
       if (opts?.forceRetry) {
         submitGuardRef.current = { inFlight: false, lastText: '', lastSource: '', lastAtMs: 0 };
@@ -1645,7 +1709,7 @@ function DeepDiveWindowInner({
     if (op === 'start') {
       setMark(null);
       setHeardText('');
-      // Keep the expanded composer open during typed turns so waiting/errors stay clear without flicker.
+      setToolbar(false);
       if (source === 'voice_auto') expand(false);
       setState({
         ...state,
@@ -1700,6 +1764,7 @@ function DeepDiveWindowInner({
         } else {
           setDraft('');
           setReview('');
+          if (source === 'typed' && activePhase(r.phase)) expand(false);
         }
       }
       setState(r);
@@ -1730,7 +1795,7 @@ function DeepDiveWindowInner({
           .catch(() => {});
       }
     } finally {
-      if (isStart) submitGuardRef.current.inFlight = false;
+      if (isStart && epoch.current === tag) submitGuardRef.current.inFlight = false;
       if (epoch.current === tag) setSending(false);
     }
   };
@@ -1782,9 +1847,10 @@ function DeepDiveWindowInner({
 
   useEffect(() => {
     const esc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.repeat && visible && !document.querySelector('[role=listbox]')) {
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && !isComposingRef.current &&
+        !e.repeat && visible && !document.querySelector('[role=listbox]')) {
         e.preventDefault();
-        if (setupOpen) void close();
+        if (setupOpen) setSetupOpen(false);
         else void command('stop');
       }
     };
@@ -2117,9 +2183,10 @@ function DeepDiveWindowInner({
                 .catch(() => {});
             }
           } finally {
-            if (audio.current === abort) audio.current = null;
-            submitGuardRef.current.inFlight = false;
-            if (myMicEpoch === micEpoch.current && turnEpoch === epoch.current) {
+            const ownsRequest = audio.current === abort;
+            if (ownsRequest) audio.current = null;
+            if (ownsRequest && myMicEpoch === micEpoch.current && turnEpoch === epoch.current) {
+              submitGuardRef.current.inFlight = false;
               sendingRef.current = false;
               setSending(false);
               if (
@@ -2194,6 +2261,7 @@ function DeepDiveWindowInner({
     stopMic();
     setMicMutedSync(true);
     setCalibrationOpen(false);
+    setToolbar(false);
     setSetupOpen(true);
     expand(true);
   };
@@ -2299,7 +2367,7 @@ function DeepDiveWindowInner({
   ]
     .filter(Boolean)
     .join(' · ');
-  const multilineRows = computeComposerRows(draft);
+  const multilineRows = expanded && !setupOpen ? fieldRows : computeComposerRows(draft);
   const showMicWave = orbState === 'listening' && !micMuted;
   const micWave = showMicWave ? (
     <span className="dd-mic-wave" data-testid="deepdive-mic-wave" aria-hidden="true">
@@ -2332,11 +2400,10 @@ function DeepDiveWindowInner({
       const isPhysical = hotspot ? true : hasAiCursor
         ? false
         : Boolean(state.annotation?.physical ?? (state.subject === 'physical' || mark?.physical));
-      // Preserve the last real hotspot between steps. The parked position is
-      // display-only and never used for input or as an answer's anchor.
-      const showPointer = !suppressPointer && !setupOpen && !calibrationOpen && !!consent;
+      // Never display a fabricated target while idle or for a text-only reply.
+      const showPointer = !suppressPointer && !setupOpen && !calibrationOpen && !!consent && !!aiPoint;
       if (showPointer && aiPoint) lastPointer.current = { point: aiPoint, physical: isPhysical };
-      const pointer = showPointer ? lastPointer.current ?? { point: [560, 96], physical: false } : null;
+      const pointer = showPointer ? lastPointer.current : null;
       const rawAnnotations = Array.isArray(state.annotations) ? state.annotations : [];
       const sanitizedAnnotations: DeepDiveAnnotation[] = rawAnnotations.map((item) => ({
         ...item,
@@ -2375,7 +2442,7 @@ function DeepDiveWindowInner({
         has_calibration: setupOpen || calibrationOpen,
         has_note: Boolean(isWaiting || showNoteBanner || formattedHeardText || (gateNotice && !calibrationOpen)),
         multiline_rows: multilineRows,
-        desired_height: null,
+        desired_height: panelHeight,
         annotation,
         annotations: annotationsToSend,
         orb_state: orbState,
@@ -2420,6 +2487,7 @@ function DeepDiveWindowInner({
     showNoteBanner,
     gateNotice,
     multilineRows,
+    panelHeight,
     parkOrb,
     showConfirmedPulse,
     suppressPointer,
@@ -2433,7 +2501,7 @@ function DeepDiveWindowInner({
         initial={consent}
         hasVoiceProfile={Boolean(voiceProfile || state.has_voice_profile)}
         onClearVoiceProfile={clearVoiceProfile}
-        onClose={() => void close()}
+        onClose={() => setSetupOpen(false)}
         onAccept={choice => {
           consentRef.current = choice;
           setConsent(choice);
@@ -2447,6 +2515,8 @@ function DeepDiveWindowInner({
     return onClose ? <div className="dd-backdrop">{setup}</div> : setup;
   }
 
+  const compact = !toolbar && !calibrationOpen && state.phase !== 'approval' &&
+    !showNoteBanner && !isWaiting && !gateNotice && !formattedHeardText && !busy && !sending && state.phase !== 'paused';
   const orb = (
     <button
       ref={orbBtnRef}
@@ -2479,12 +2549,12 @@ function DeepDiveWindowInner({
       onClick={(e) => {
         if (e.detail && Math.hypot(e.screenX - down.current[0], e.screenY - down.current[1]) > 5) return;
         const next = !expanded;
+        setToolbar(false);
         expand(next);
-        if (next) window.setTimeout(() => input.current?.focus(), 100);
       }}
-      title={busy || voice === 'audio' ? tr('stop') : 'DeepDive'}
+      title={expanded ? tr('minimize') : tr('ask_deepdive')}
     >
-      <SkydiveEmblem size={expanded ? 28 : 52} active animated={orbState !== 'idle'} state={orbState} />
+      <SkydiveEmblem size={expanded && !compact ? 30 : 54} active animated={orbState !== 'idle'} state={orbState} />
     </button>
   );
 
@@ -2566,6 +2636,7 @@ function DeepDiveWindowInner({
   const showHeardInline = Boolean(formattedHeardText && !calibrationOpen && state.phase !== 'approval');
   const panelClasses = [
     'deepdive',
+    compact ? 'dd-compact' : '',
     calibrationOpen ? 'has-calibration' : state.phase === 'approval' ? 'has-approval' : '',
     showHeardInline ? 'has-heard' : '',
     isWaiting ? 'has-waiting' : '',
@@ -2580,6 +2651,12 @@ function DeepDiveWindowInner({
       aria-label="DeepDive"
       data-testid="deepdive-window"
       data-phase={state.phase}
+      onKeyDown={e => {
+        if (e.key !== 'Escape' || e.nativeEvent.isComposing || isComposingRef.current || busy || sending || calibrationOpen || state.phase === 'approval') return;
+        e.preventDefault();
+        if (toolbar) setToolbar(false);
+        else expand(false);
+      }}
     >
       <header data-tauri-drag-region>
         {orb}
@@ -2877,13 +2954,13 @@ function DeepDiveWindowInner({
         </div>
       )}
 
-      <footer className="dd-composer">
+      <footer className="dd-composer" lang={locale} data-long={draft.length > 21 || draft.includes('\n')}>
         <textarea
-          rows={Math.min(4, Math.max(1, multilineRows))}
+          rows={1}
           dir="auto"
           className="dd-composer-input"
           aria-label={tr('input')}
-          placeholder={tr('input')}
+          placeholder={compact ? tr('ask_deepdive') : tr('input')}
           maxLength={4096}
           data-testid="deepdive-input"
           ref={input}
@@ -2895,6 +2972,7 @@ function DeepDiveWindowInner({
           onCompositionEnd={() => {
             isComposingRef.current = false;
           }}
+          onBlur={() => { isComposingRef.current = false; }}
           onChange={(e) => {
             setDraft(e.target.value);
             if (review) setReview(e.target.value ? reviewSpeech(e.target.value) : '');
@@ -2918,6 +2996,12 @@ function DeepDiveWindowInner({
           }}
         />
         <div className="dd-composer-controls">
+          <button type="button" className="dd-toolbar-toggle" data-testid="deepdive-controls"
+            title={tr('controls')} aria-label={tr('controls')} aria-expanded={!compact}
+            disabled={!!(calibrationOpen || showNoteBanner || busy || sending || isWaiting || state.phase === 'approval')}
+            onClick={() => setToolbar(value => !value)}>
+            <Ellipsis size={16} />
+          </button>
           {voice === 'listening' && (
             <button type="button" aria-label={tr('finish')} onClick={() => mic.current?.finish?.()}>
               <Check size={14} />
@@ -2933,11 +3017,12 @@ function DeepDiveWindowInner({
             disabled={!state.id || calibrationOpen || (!consent?.microphone && (busy || sending))}
             onClick={() => void toggleVoiceMode()}
           >
-            {micMuted ? <MicOff size={15} /> : <Mic size={15} />}
+            {micMuted && consent ? <MicOff size={16} /> : <Mic size={17} />}
           </button>
           <button
             type="button"
             className="dd-send"
+            hidden={compact && !draft.trim()}
             data-testid="deepdive-send"
             aria-label={tr('send')}
             disabled={!ready}

@@ -74,6 +74,43 @@ pub fn is_mouse_button_state_down(lbutton_state: i16, rbutton_state: i16) -> boo
     (lbutton_state as u16 & 0x8000) != 0 || (rbutton_state as u16 & 0x8000) != 0
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointerButton {
+    Left,
+    Right,
+    Middle,
+}
+
+fn has_other_pressed_button(
+    left: i16,
+    right: i16,
+    middle: i16,
+    injected: Option<PointerButton>,
+) -> bool {
+    [
+        (PointerButton::Left, left),
+        (PointerButton::Right, right),
+        (PointerButton::Middle, middle),
+    ]
+    .into_iter()
+    .any(|(button, state)| injected != Some(button) && is_mouse_button_state_down(state, 0))
+}
+
+#[cfg(test)]
+#[test]
+fn pressed_button_check_ignores_only_the_current_injected_button() {
+    use PointerButton::{Left, Middle, Right};
+    let down = i16::MIN;
+    assert!(!has_other_pressed_button(down, 0, 0, Some(Left)));
+    assert!(!has_other_pressed_button(0, down, 0, Some(Right)));
+    assert!(!has_other_pressed_button(0, 0, down, Some(Middle)));
+    assert!(has_other_pressed_button(down, 0, 0, None));
+    assert!(has_other_pressed_button(0, 0, down, None));
+    assert!(has_other_pressed_button(down, down, 0, Some(Left)));
+    assert!(has_other_pressed_button(down, 0, down, Some(Middle)));
+    assert!(!has_other_pressed_button(1, 1, 1, None));
+}
+
 /// Evaluates an L1 (Manhattan) deadzone around an anchor coordinate.
 /// Returns `(triggered, next_anchor)`. First observation sets the anchor without triggering.
 pub fn check_mouse_deadzone(
@@ -926,8 +963,7 @@ mod win_impl {
     pub fn is_owned_popup_of_hwnd(candidate: isize, owner: isize) -> bool {
         use windows_sys::Win32::Foundation::HWND as SysHwnd;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetAncestor, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsChild, IsWindow,
-            GA_ROOT, GWL_STYLE, GW_OWNER, WS_POPUP,
+            GetAncestor, GetWindow, IsChild, IsWindow, GA_ROOT, GW_OWNER,
         };
         if candidate == 0 || owner == 0 {
             return false;
@@ -949,8 +985,8 @@ mod win_impl {
             if cand_root == own_root || IsChild(own_root, cand) != 0 {
                 return true;
             }
-            let mut own_pid = 0u32;
-            GetWindowThreadProcessId(own_root, &mut own_pid);
+            // Independent windows can be created by the same process. Only
+            // an actual owner chain permits crossing top-level HWNDs.
             let mut cur = cand_root;
             for _ in 0..3 {
                 let gw = GetWindow(cur, GW_OWNER);
@@ -964,22 +1000,7 @@ mod win_impl {
                 if gw == own || gw == own_root || gw_root == own_root {
                     return true;
                 }
-                if own_pid != 0 {
-                    let mut gw_pid = 0u32;
-                    GetWindowThreadProcessId(gw_root, &mut gw_pid);
-                    if gw_pid == own_pid {
-                        return true;
-                    }
-                }
                 cur = gw_root;
-            }
-            let style = GetWindowLongW(cand_root, GWL_STYLE) as u32;
-            if (style & WS_POPUP) != 0 && own_pid != 0 {
-                let mut cand_pid = 0u32;
-                GetWindowThreadProcessId(cand_root, &mut cand_pid);
-                if cand_pid == own_pid {
-                    return true;
-                }
             }
             false
         }
@@ -1042,13 +1063,19 @@ mod win_impl {
     }
 
     pub fn is_user_mouse_button_down() -> bool {
+        is_user_mouse_button_down_except(None)
+    }
+
+    pub(crate) fn is_user_mouse_button_down_except(injected: Option<super::PointerButton>) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+            GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
         };
         unsafe {
-            is_mouse_button_state_down(
+            super::has_other_pressed_button(
                 GetAsyncKeyState(VK_LBUTTON as i32),
                 GetAsyncKeyState(VK_RBUTTON as i32),
+                GetAsyncKeyState(VK_MBUTTON as i32),
+                injected,
             )
         }
     }
@@ -1762,6 +1789,9 @@ mod win_impl {
         ESC_PRESS_COUNT.load(Ordering::Relaxed)
     }
 }
+
+#[cfg(windows)]
+pub(crate) use win_impl::is_user_mouse_button_down_except;
 
 #[cfg(windows)]
 pub use win_impl::{

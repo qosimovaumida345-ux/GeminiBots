@@ -1623,6 +1623,8 @@ export async function dispatchMultiProviderChat(params: {
   firstOutputTimeoutMs?: number;
   streamIdleTimeoutMs?: number;
 }): Promise<MultiProviderDispatchResult> {
+  const dispatchStartMs = performance.now();
+  const routeDurationMs = (attemptMs = 0) => Math.max(0, Math.round(performance.now() - dispatchStartMs - attemptMs));
   const env = params.env ?? process.env;
   const nowMs = params.nowMs ?? Date.now();
   const rateLimiter = params.rateLimiter ?? params.breaker.rateLimiter;
@@ -1715,6 +1717,28 @@ export async function dispatchMultiProviderChat(params: {
         }
       }
     }
+    if (params.signal?.aborted) {
+      return {
+        upstreamResp: null,
+        lastNetworkErr: null,
+        provider: null,
+        providerTier: 'none',
+        upstreamModel: null,
+        failoverCount: 0,
+        attempts: 0,
+        latencyMs: 0,
+        routeMs: routeDurationMs(),
+        canceled: true,
+        errorCode: 'client_canceled',
+        providerStatus: null,
+        retryable: false,
+        retryAfterMs: null,
+        cooldownUntilMs: null,
+        providerCooldowns: {},
+        attemptTrace: [],
+        noProvidersConfigured: false,
+      };
+    }
     if (!candidateProviders.length) {
       const blocked = configured.map((p) => params.breaker.blockedStatus(p, effectiveNowMs));
       const has429 = blocked.includes(429);
@@ -1755,6 +1779,7 @@ export async function dispatchMultiProviderChat(params: {
         failoverCount: 0,
         attempts: 0,
         latencyMs: 0,
+        routeMs: routeDurationMs(),
         errorCode,
         providerStatus: status,
         retryable: true,
@@ -1868,8 +1893,7 @@ export async function dispatchMultiProviderChat(params: {
       });
     }
   }
-  const dispatchStartMs = Date.now();
-  const deadline = dispatchStartMs + (rapid ? 18_000 : deep ? 40_000 : 25_000);
+  const deadline = Date.now() + (rapid ? 18_000 : deep ? 40_000 : 25_000);
   let lastAttemptWafBlocked = false;
   let failedAttemptCount = 0;
   let allFailedWaf = true;
@@ -2038,7 +2062,7 @@ export async function dispatchMultiProviderChat(params: {
         }
 
         attempts += 1;
-        const started = Date.now();
+        const started = performance.now();
         const attemptController = new AbortController();
         const onOuterAbort = () => attemptController.abort(params.signal?.reason);
         if (params.signal) {
@@ -2141,7 +2165,7 @@ export async function dispatchMultiProviderChat(params: {
                   headers: {
                     'x-goog-api-key': apiKey,
                     'Content-Type': 'application/json',
-                    'User-Agent': 'GeminiMinisCloud/1.7.5',
+                    'User-Agent': 'GeminiMinisCloud/1.7.6',
                     Accept: 'application/json, text/event-stream',
                   },
                   body: bodyText,
@@ -2175,7 +2199,7 @@ export async function dispatchMultiProviderChat(params: {
                 headers: {
                   Authorization: `Bearer ${apiKey}`,
                   'Content-Type': 'application/json',
-                  'User-Agent': 'GeminiMinisCloud/1.7.5',
+                  'User-Agent': 'GeminiMinisCloud/1.7.6',
                   Accept: 'application/json, text/event-stream',
                   ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
                 },
@@ -2247,7 +2271,7 @@ export async function dispatchMultiProviderChat(params: {
               },
             );
           }
-          const latencyMs = Date.now() - started;
+          const latencyMs = Math.round(performance.now() - started);
           if (checked?.ok) {
             keepAbortWired = checked.response.headers.get('content-type')?.startsWith('text/event-stream') === true;
             pool?.recordSuccess(apiKey);
@@ -2279,7 +2303,7 @@ export async function dispatchMultiProviderChat(params: {
               failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
               attempts,
               latencyMs,
-              routeMs: Math.max(0, Date.now() - dispatchStartMs - latencyMs),
+              routeMs: routeDurationMs(latencyMs),
               effortRequested: effortPlan.requested,
               effortApplied: effortPlan.applied,
               effortStatus: effortPlan.status,
@@ -2427,7 +2451,7 @@ export async function dispatchMultiProviderChat(params: {
             failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
             attempts,
             latencyMs,
-            routeMs: Math.max(0, Date.now() - dispatchStartMs - latencyMs),
+            routeMs: routeDurationMs(latencyMs),
             effortRequested: effortPlan.requested,
             effortApplied: effortPlan.applied,
             effortStatus: effortPlan.status,
@@ -2460,7 +2484,7 @@ export async function dispatchMultiProviderChat(params: {
           lastModel = activeModel;
           lastNetworkErr = attemptController.signal.reason ?? err;
           if (attemptController.signal.aborted) {
-            pushAttemptTrace(provider, activeModel, 'timeout', Date.now() - started);
+            pushAttemptTrace(provider, activeModel, 'timeout', Math.round(performance.now() - started));
             pool?.recordFailure(apiKey, 0, null, attemptTs);
             providerErroredStatus = 504;
             providerErrSummary = 'First output timed out';
@@ -2481,7 +2505,7 @@ export async function dispatchMultiProviderChat(params: {
             break;
           }
           lastResp = null;
-          pushAttemptTrace(provider, activeModel, 'net_err', Date.now() - started);
+          pushAttemptTrace(provider, activeModel, 'net_err', Math.round(performance.now() - started));
           lastTimedOut = false;
           lastErrorCode = 'upstream_network_error';
           lastRetryable = true;
@@ -2597,7 +2621,7 @@ export async function dispatchMultiProviderChat(params: {
       failoverCount: 0,
       attempts: 0,
       latencyMs: 0,
-      routeMs: Math.max(0, Date.now() - dispatchStartMs),
+      routeMs: routeDurationMs(),
       wafBlocked: false,
       timedOut: false,
       canceled: false,
@@ -2639,7 +2663,7 @@ export async function dispatchMultiProviderChat(params: {
     failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
     attempts,
     latencyMs: 0,
-    routeMs: Math.max(0, Date.now() - dispatchStartMs),
+    routeMs: routeDurationMs(),
     wafBlocked: lastAttemptWafBlocked || (failedAttemptCount > 0 && allFailedWaf),
     timedOut: lastTimedOut,
     canceled: lastCanceled || Boolean(params.signal?.aborted),

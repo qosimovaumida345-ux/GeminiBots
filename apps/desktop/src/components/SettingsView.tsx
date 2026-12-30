@@ -1857,7 +1857,8 @@ export const SettingsView: React.FC<Props> = ({
             const detectedProfs = filtered.filter((p) => Boolean(p.is_detected));
             const matrixActors: { id: string; name: string }[] = [
               { id: 'direct_model', name: 'Direct AI' },
-              ...botsList.filter((b) => b.id !== 'direct_model'),
+              { id: 'deepdive', name: 'DeepDive' },
+              ...botsList.filter((b) => b.id !== 'direct_model' && b.id !== 'deepdive'),
             ];
 
             const renderProfileCard = (prof: BrowserProfileRecord) => (
@@ -1921,12 +1922,14 @@ export const SettingsView: React.FC<Props> = ({
                       <tbody>
                         {matrixActors.map((b) => {
                           const rec = allPerms.find((p) => p.bot_id === b.id && p.profile_id === prof.id);
+                          const fallback: BotBrowserPermissionValue =
+                            b.id === 'deepdive' || prof.is_detected ? 'ask' : 'allow';
                           const desiredVal: BotBrowserPermissionValue =
                             ((rec?.desired || rec?.permission) as BotBrowserPermissionValue) ||
-                            (prof.is_detected ? 'ask' : 'allow');
+                            fallback;
                           const effectiveVal: BotBrowserPermissionValue =
                             ((rec?.effective || permsLookupMap.get(`${b.id}\0${prof.id}`)) as BotBrowserPermissionValue) ||
-                            (prof.is_detected ? 'ask' : 'allow');
+                            fallback;
                           const statusVal =
                             rec?.status ||
                             (effectiveVal === 'deny'

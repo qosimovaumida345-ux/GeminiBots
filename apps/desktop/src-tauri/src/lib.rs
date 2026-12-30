@@ -10,6 +10,25 @@ use tauri::{
 use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
 
+#[cfg(windows)]
+mod deepdive_shell;
+const DEEPDIVE_ICON: tauri::image::Image<'static> = tauri::include_image!("icons/deepdive.png");
+static DEEPDIVE_STANDALONE: AtomicBool = AtomicBool::new(false);
+
+fn should_exit_after_deepdive_close(standalone: bool, studio_visible: Option<bool>) -> bool {
+    standalone && studio_visible == Some(false)
+}
+
+fn configure_deepdive_window(win: &WebviewWindow) {
+    if win.set_icon(DEEPDIVE_ICON.clone()).is_err() {
+        eprintln!("DeepDive window icon unavailable");
+    }
+    #[cfg(windows)]
+    if deepdive_shell::configure(win).is_err() {
+        eprintln!("DeepDive shell identity unavailable");
+    }
+}
+
 pub const HANDS_FREE_HOTKEY_LABEL: &str = "Ctrl+Shift+Space";
 pub const SKYDIVE_WINDOW_LABEL: &str = "skydive";
 pub const SKYDIVE_WINDOW_URL: &str = "index.html?window=skydive";
@@ -2717,6 +2736,9 @@ fn is_pet_visible(app: tauri::AppHandle) -> bool {
 }
 
 fn emit_skydive_visibility(app: &tauri::AppHandle, visible: bool) {
+    if let Some(tray) = app.tray_by_id("deepdive") {
+        let _ = tray.set_visible(visible);
+    }
     let payload = serde_json::json!({ "visible": visible });
     if let Some(win) = app.get_webview_window(SKYDIVE_WINDOW_LABEL) {
         let _ = win.emit("skydive-window-visibility", payload.clone());
@@ -2774,6 +2796,12 @@ fn clear_and_hide_skydive(app: &tauri::AppHandle) {
         set_window_noactivate(&win, true);
         let _ = win.hide();
     }
+    // A shortcut-only session has no visible Studio to return to. Use the same
+    // graceful shutdown as the main window, including sidecar cleanup.
+    let studio_visible = app.get_webview_window("main").and_then(|w| w.is_visible().ok());
+    if should_exit_after_deepdive_close(DEEPDIVE_STANDALONE.load(Ordering::SeqCst), studio_visible) {
+        trigger_clean_app_exit(app.clone());
+    }
 }
 
 fn ensure_and_show_skydive_window(app: &tauri::AppHandle) -> Result<(), String> {
@@ -2826,6 +2854,7 @@ fn ensure_and_show_skydive_window(app: &tauri::AppHandle) -> Result<(), String> 
     .visible(false)
     .build()
     .map_err(|e| format!("Failed to open Skydive window: {e}"))?;
+    configure_deepdive_window(&win);
 
     // Exclude Skydive's own floating window from DXGI/GDI screen captures BEFORE showing.
     apply_window_capture_affinity(&win);
@@ -3441,6 +3470,11 @@ fn pick_free_port() -> u16 {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let open_deepdive = std::env::args_os().any(|s| s == "--deepdive");
+    #[cfg(windows)]
+    if open_deepdive && deepdive_shell::forward_shortcut() {
+        return;
+    }
     let port = pick_free_port();
     let token = uuid::Uuid::new_v4().to_string();
     let base_url = format!("http://127.0.0.1:{port}");
@@ -3631,6 +3665,7 @@ pub fn run() {
             .visible(false)
             .build()
             {
+                configure_deepdive_window(&skydive_win);
                 apply_window_capture_affinity(&skydive_win);
                 set_window_noactivate(&skydive_win, true);
                 if let Some(mon) = resolve_overlay_monitor(handle, None) {
@@ -3808,6 +3843,23 @@ pub fn run() {
                 });
             }
 
+            // Keep Minis' tray identity intact. Only show this companion during a session.
+            if let Ok(tray) = TrayIconBuilder::with_id("deepdive")
+                .icon(DEEPDIVE_ICON.clone())
+                .tooltip("DeepDive")
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                        if let Some(win) = tray.app_handle().get_webview_window(SKYDIVE_WINDOW_LABEL) {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                        }
+                    }
+                })
+                .build(app)
+            {
+                let _ = tray.set_visible(false);
+            }
+
             // 3. System Tray menu for quick reopen, Skydive, pet toggle, restart, and clean quit
             let show_item = MenuItem::with_id(handle, "show_studio", "Open Gemini Minis", true, None::<&str>)?;
 
@@ -3875,6 +3927,13 @@ pub fn run() {
 
             #[cfg(windows)]
             spawn_global_pet_hotkey_listener(app.handle().clone());
+            #[cfg(windows)]
+            deepdive_shell::listen_for_shortcut(app.handle().clone());
+            if open_deepdive {
+                DEEPDIVE_STANDALONE.store(true, Ordering::SeqCst);
+                if let Some(main) = app.get_webview_window("main") { let _ = main.hide(); }
+                ensure_and_show_skydive_window(app.handle())?;
+            }
 
             Ok(())
         })
@@ -4156,6 +4215,14 @@ mod tests {
             extract_any_active_flag(&serde_json::json!({ "active_runs": 0 })),
             Some(false)
         );
+    }
+
+    #[test]
+    fn shortcut_close_releases_background_process_only_when_studio_is_hidden() {
+        assert!(should_exit_after_deepdive_close(true, Some(false)));
+        assert!(!should_exit_after_deepdive_close(true, Some(true)));
+        assert!(!should_exit_after_deepdive_close(true, None));
+        assert!(!should_exit_after_deepdive_close(false, Some(false)));
     }
 
     #[test]

@@ -67,6 +67,14 @@
     !endif
     CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
     !insertmacro SetLnkAppUserModelId "$DESKTOP\${PRODUCTNAME}.lnk"
+    CreateDirectory "$SMPROGRAMS\Gemini Minis"
+    CreateShortcut "$SMPROGRAMS\Gemini Minis\DeepDive.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "--deepdive" "$INSTDIR\icons\deepdive.ico" 0
+    ; Reuse Tauri's existing ShellLink implementation with the companion AppID.
+    !define MINIS_BASE_ID "${BUNDLEID}"
+    !define /redef BUNDLEID "${MINIS_BASE_ID}.DeepDive"
+    !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\Gemini Minis\DeepDive.lnk"
+    !define /redef BUNDLEID "${MINIS_BASE_ID}"
+    !undef MINIS_BASE_ID
   ${EndIf}
 
   ; Clean up legacy "Gemini Bots" shortcuts so stale pre-rename installs cannot be launched by mistake
@@ -101,4 +109,9 @@
     DeleteRegKey HKCU "Software\${MANUFACTURER}\Gemini Bots"
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Gemini Bots"
   ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  Delete "$SMPROGRAMS\Gemini Minis\DeepDive.lnk"
+  RMDir "$SMPROGRAMS\Gemini Minis"
 !macroend

@@ -2146,29 +2146,31 @@ async fn execute_worker_tool_call(
             let Some(ref desktop) = input.desktop else {
                 return "Error: desktop controller is not attached to this worker.".to_string();
             };
-            let _guard = desktop.desktop_action_lock.lock().await;
             let action = a.get("action").and_then(|v| v.as_str()).unwrap_or("snapshot");
             let label = format!("@{}: {action}", input.display_name);
             desktop.set_phase("executing", "none", &label, Some(&input.display_name));
-            let res = if a.get("actions").and_then(|v| v.as_array()).is_some() {
-                desktop
-                    .execute_batch(a)
-                    .await
-                    .map(|b| serde_json::to_string_pretty(&b).unwrap_or_default())
-            } else {
-                desktop.execute_action(a).await.map(|st| {
-                    evidence.push(format!("computer_use {action}: {}", st.active_window_title));
-                    json!({
-                        "ok": st.last_error.is_none(),
-                        "active_window": st.active_window_title,
-                        "screen_cursor_x": st.screen_cursor_x,
-                        "screen_cursor_y": st.screen_cursor_y,
-                        "last_error": st.last_error,
-                        "agent_color": crate::computer_use::resolve_agent_cursor_color(&input.display_name),
+            let res = desktop.with_action_agent(&input.display_name, async {
+                if a.get("actions").and_then(|v| v.as_array()).is_some() {
+                    desktop
+                        .execute_batch(a)
+                        .await
+                        .map(|b| serde_json::to_string_pretty(&b).unwrap_or_default())
+                } else {
+                    desktop.execute_action(a).await.map(|st| {
+                        evidence.push(format!("computer_use {action}: {}", st.active_window_title));
+                        json!({
+                            "ok": st.last_error.is_none() && st.verification_ok != Some(false),
+                            "verification_ok": st.verification_ok,
+                            "active_window": st.active_window_title,
+                            "screen_cursor_x": st.screen_cursor_x,
+                            "screen_cursor_y": st.screen_cursor_y,
+                            "last_error": st.last_error,
+                            "agent_color": crate::computer_use::resolve_agent_cursor_color(&input.display_name),
+                        })
+                        .to_string()
                     })
-                    .to_string()
-                })
-            };
+                }
+            }).await;
             if action.eq_ignore_ascii_case("close") {
                 desktop.clear_agent_cursors(Some(&input.display_name));
             }

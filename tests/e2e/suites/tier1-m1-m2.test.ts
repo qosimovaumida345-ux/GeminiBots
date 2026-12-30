@@ -65,8 +65,37 @@ function extractToolMessageContent(turn2PromptText: string): string {
   }
 }
 
+async function readComputerBatchResult(
+  stack: IsolatedStack,
+  run: Awaited<ReturnType<typeof runSingleToolViaLlm>>,
+): Promise<{
+  ok: boolean;
+  steps: Array<{ action: string; ok: boolean; verified_text?: string }>;
+}> {
+  const completed = run.events.filter(
+    (event) => event.data?.kind === 'tool_completed' && event.data?.payload?.tool === 'computer_use',
+  );
+  expect(completed).toHaveLength(1);
+  const { artifact_id: artifactId, payload } = completed[0].data;
+  const output = String(payload.output ?? '');
+  if (output.includes('[DUAL-FORM LOG ARTIFACT:')) {
+    if (typeof artifactId !== 'string' || !artifactId) {
+      throw new Error('Truncated computer-use output did not include a tool-log artifact');
+    }
+    const response = await stack.api<{
+      artifact: { run_id: string; kind: string; content_text: string };
+    }>(`/api/artifacts/${encodeURIComponent(artifactId)}`);
+    expect(response.ok).toBe(true);
+    const artifact = response.json.artifact;
+    expect(artifact.run_id).toBe(run.runId);
+    expect(artifact.kind).toBe('tool_log');
+    return JSON.parse(artifact.content_text);
+  }
+  return JSON.parse(output);
+}
+
 function killChildProcessTree(proc: ChildProcess | undefined | null): void {
-  if (!proc || !proc.pid) return;
+  if (!proc || !proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
   if (process.platform === 'win32') {
     try {
       spawnSync('taskkill', ['/F', '/T', '/PID', String(proc.pid)], {
@@ -242,17 +271,47 @@ async function selectConversationInUi(page: ManagedPage['page'], convId: string)
 async function spawnUiaTestWindow(
   stack: IsolatedStack,
   windowTitle: string,
+  options: { pointerEvidencePath?: string; topmost?: boolean } = {},
 ): Promise<ChildProcess> {
+  const { pointerEvidencePath, topmost } = options;
   const psScript = `
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$form = New-Object System.Windows.Forms.Form
+${pointerEvidencePath ? `
+Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @'
+using System;
+using System.IO;
+using System.Windows.Forms;
+
+public sealed class PointerFixtureForm : Form {
+    public string EvidencePath { get; set; }
+
+    protected override void WndProc(ref Message message) {
+        string marker = null;
+        switch (message.Msg) {
+            case 0x0201: marker = "drag-down"; break;
+            case 0x0200: if ((message.WParam.ToInt64() & 1) != 0) marker = "drag-move"; break;
+            case 0x0202: marker = "drag-up"; break;
+            case 0x020A: marker = "wheel:" + unchecked((short)(message.WParam.ToInt64() >> 16)); break;
+        }
+        if (marker != null && EvidencePath != null) {
+            File.AppendAllText(EvidencePath, marker + Environment.NewLine);
+        }
+        base.WndProc(ref message);
+    }
+}
+'@
+$form = New-Object PointerFixtureForm
+$form.EvidencePath = '${pointerEvidencePath.replace(/'/g, "''")}'
+` : '$form = New-Object System.Windows.Forms.Form'}
 $form.Text = '${windowTitle.replace(/'/g, "''")}'
 $form.Width = 420
 $form.Height = 260
 $form.StartPosition = 'Manual'
 $form.Location = New-Object System.Drawing.Point(90, 90)
 $form.ShowInTaskbar = $true
+${topmost ? '$form.TopMost = $true' : ''}
+${pointerEvidencePath ? '' : `
 $b1 = New-Object System.Windows.Forms.Button
 $b1.Name = 'UiaTargetOne'
 $b1.Text = 'UiaTargetOne'
@@ -270,6 +329,7 @@ $tb.Size = New-Object System.Drawing.Size(306, 28)
 $form.Controls.Add($b1)
 $form.Controls.Add($b2)
 $form.Controls.Add($tb)
+`}
 [System.Windows.Forms.Application]::Run($form)
 `;
   const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
@@ -280,13 +340,13 @@ $form.Controls.Add($tb)
 
   const deadline = Date.now() + 12000;
   while (Date.now() < deadline) {
-    const winRes = await stack.api<{ windows: Array<{ title: string; hwnd: number }> }>(
+    const winRes = await stack.api<{ windows: Array<{ title: string; hwnd: number; pid: number }> }>(
       '/api/computer/windows',
     );
     if (
       winRes.ok &&
       Array.isArray(winRes.json.windows) &&
-      winRes.json.windows.some((w) => w.title.includes(windowTitle))
+      winRes.json.windows.some((w) => w.title === windowTitle && w.pid === child.pid)
     ) {
       return child;
     }
@@ -307,7 +367,7 @@ describe('Tier 1 — F1: Batched computer_use', () => {
 
   beforeAll(async () => {
     mockLlm = await startMockLlmServer();
-    stack = await startIsolatedStack({ needVite: false });
+    stack = await startIsolatedStack({ needVite: false, isolateBrowserProfiles: true });
     await stack.registerMockLlm(mockLlm.url);
     botId = await getDefaultBotId(stack);
   });
@@ -371,7 +431,15 @@ describe('Tier 1 — F1: Batched computer_use', () => {
     expect(stepCountMatch).toBe(true);
   });
 
-  it('F1.3 executes batched launch_app, wait_window, and close in a single computer_use call', async () => {
+  it('F1.3 executes batched launch_app, wait_window, and close in a single computer_use call', async (ctx) => {
+    // Modern Notepad may reuse an existing window and all its user tabs.
+    if (process.platform === 'win32') {
+      const available = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        'if (Get-Process -Name notepad -ErrorAction SilentlyContinue) { exit 2 } else { exit 0 }'],
+        { windowsHide: true, stdio: 'ignore', timeout: 8000 });
+      if (available.status === 2) return ctx.skip();
+      expect(available.status).toBe(0);
+    }
     try {
       const result = await runSingleToolViaLlm(stack, mockLlm, {
         botId,
@@ -393,10 +461,16 @@ describe('Tier 1 — F1: Batched computer_use', () => {
       expect(result.turn2PromptText).toContain('launch_app');
       expect(result.turn2PromptText).toContain('wait_window');
     } finally {
-      if (process.platform === 'win32') {
-        spawnSync('taskkill', ['/F', '/IM', 'notepad.exe'], {
+      if (process.platform === 'win32' && stack.runtimePid && Number.isSafeInteger(stack.runtimePid)) {
+        // Ask only a direct child of this isolated runtime to close normally.
+        // Never kill by image name or dismiss an unsaved-document prompt.
+        spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+          `Get-CimInstance Win32_Process -Filter "Name='notepad.exe' AND ParentProcessId=${stack.runtimePid}" |` +
+          ' ForEach-Object { $p=Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue;' +
+          ' if ($p -and $p.ProcessName -eq "Notepad") { [void]$p.CloseMainWindow() } }'], {
           windowsHide: true,
           stdio: 'ignore',
+          timeout: 8000,
         });
       }
     }
@@ -430,31 +504,43 @@ describe('Tier 1 — F1: Batched computer_use', () => {
   });
 
   it('F1.5 executes batched move_cursor, drag (x1,y1,x2,y2), and scroll in one desktop call', async () => {
+    const title = `E2E Drag Target ${crypto.randomBytes(3).toString('hex')}`;
+    const ws = createTempWorkspace('geminibots-e2e-pointer-');
+    const evidencePath = path.join(ws.dir, 'pointer-events.txt');
+    const child = await spawnUiaTestWindow(stack, title, { pointerEvidencePath: evidencePath });
+    spawnedProcs.push(child);
+    const windows = await stack.api<{ windows: Array<{ title: string; hwnd: number; pid: number }> }>(
+      '/api/computer/windows',
+    );
+    const target = windows.json.windows.find((w) => w.title === title && w.pid === child.pid);
+    expect(target?.hwnd).toBeGreaterThan(0);
+    const scope = { hwnd: target!.hwnd, window_title: title, real_mouse: false, skip_screenshot: true };
     const result = await runSingleToolViaLlm(stack, mockLlm, {
       botId,
       toolName: 'computer_use',
       computerMode: true,
       prompt: '/computer Move, drag, and scroll in one batch',
       toolArgs: {
-        desktop: true,
         skip_screenshot: true,
         skip_vision: true,
         actions: [
-          { action: 'move_cursor', desktop: true, screen_x: 120, screen_y: 140, skip_screenshot: true },
-          { action: 'drag', desktop: true, x1: 120, y1: 140, x2: 240, y2: 200, skip_screenshot: true },
-          { action: 'scroll', desktop: true, delta_y: -120, skip_screenshot: true },
+          { ...scope, action: 'attach_window' },
+          { ...scope, action: 'move_cursor', x: 62, y: 122 },
+          { ...scope, action: 'drag', x1: 62, y1: 122, x2: 210, y2: 154 },
+          { ...scope, action: 'scroll', x: 210, y: 154, delta_y: -120 },
         ],
       },
     });
 
-    expect(result.events.filter((e) => e.data?.kind === 'tool_completed')).toHaveLength(1);
-    expect(result.turn2PromptText).toContain('drag');
-    const stateRes = await stack.api<{ state: { screen_cursor_x: number; screen_cursor_y: number } }>(
-      '/api/computer/state',
-    );
-    expect(stateRes.ok).toBe(true);
-    expect(stateRes.json.state.screen_cursor_x).toBe(240);
-    expect(stateRes.json.state.screen_cursor_y).toBe(200);
+    const batch = await readComputerBatchResult(stack, result);
+    expect(batch.ok).toBe(true);
+    expect(batch.steps.map(({ action, ok }) => [action, ok])).toEqual([
+      ['attach_window', true], ['move_cursor', true], ['drag', true], ['scroll', true],
+    ]);
+    await expect.poll(
+      () => fs.existsSync(evidencePath) ? fs.readFileSync(evidencePath, 'utf8').trim().split(/\r?\n/) : [],
+      { timeout: 3000 },
+    ).toEqual(['drag-down', 'drag-move', 'drag-up', 'wheel:120']);
   });
 });
 
@@ -469,7 +555,7 @@ describe('Tier 1 — F2: UIA Coordinate Cache', () => {
 
   beforeAll(async () => {
     mockLlm = await startMockLlmServer();
-    stack = await startIsolatedStack({ needVite: true });
+    stack = await startIsolatedStack({ needVite: true, isolateBrowserProfiles: true });
     await stack.registerMockLlm(mockLlm.url);
     botId = await getDefaultBotId(stack);
   });
@@ -536,7 +622,8 @@ describe('Tier 1 — F2: UIA Coordinate Cache', () => {
 
   it('F2.3 caches multiple distinct UIA selectors independently per window', async () => {
     const title = `E2E UIA Multi ${crypto.randomBytes(3).toString('hex')}`;
-    spawnedProcs.push(await spawnUiaTestWindow(stack, title));
+    // Cache hits are revalidated via ElementFromPoint and reject occluded controls.
+    spawnedProcs.push(await spawnUiaTestWindow(stack, title, { topmost: true }));
 
     const res = await runSingleToolViaLlm(stack, mockLlm, {
       botId,
@@ -546,21 +633,24 @@ describe('Tier 1 — F2: UIA Coordinate Cache', () => {
         skip_screenshot: true,
         skip_vision: true,
         actions: [
-          { action: 'move_cursor', window_title: title, selector: 'UiaTargetOne', skip_screenshot: true },
-          { action: 'move_cursor', window_title: title, selector: 'UiaTargetTwo', skip_screenshot: true },
-          { action: 'move_cursor', window_title: title, selector: 'UiaTargetOne', skip_screenshot: true },
-          { action: 'move_cursor', window_title: title, selector: 'UiaTargetTwo', skip_screenshot: true },
+          { action: 'move_cursor', window_title: title, selector: 'UiaTargetOne', real_mouse: false, skip_screenshot: true },
+          { action: 'move_cursor', window_title: title, selector: 'UiaTargetTwo', real_mouse: false, skip_screenshot: true },
+          { action: 'move_cursor', window_title: title, selector: 'UiaTargetOne', real_mouse: false, skip_screenshot: true },
+          { action: 'move_cursor', window_title: title, selector: 'UiaTargetTwo', real_mouse: false, skip_screenshot: true },
         ],
       },
     });
 
-    const parsed = JSON.parse(extractToolMessageContent(res.turn2PromptText));
+    const parsed = await readComputerBatchResult(stack, res);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.steps.map(({ verified_text }) => verified_text)).toEqual([
+      'UiaTargetOne', 'UiaTargetTwo', 'UiaTargetOne', 'UiaTargetTwo',
+    ]);
     const metrics = getUiaCacheMetrics(parsed);
     expect(metrics.hasMetrics).toBe(true);
     expect(metrics.hits).toBeGreaterThanOrEqual(2);
-    if (metrics.entries !== undefined) {
-      expect(metrics.entries).toBeGreaterThanOrEqual(2);
-    }
+    expect(metrics.misses).toBeGreaterThanOrEqual(2);
+    expect(metrics.entries).toBeGreaterThanOrEqual(2);
   });
 
   it('F2.4 exposes UIA cache hit/miss metrics in batched computer_use tool output', async () => {
@@ -576,13 +666,17 @@ describe('Tier 1 — F2: UIA Coordinate Cache', () => {
         skip_vision: true,
         actions: [
           { action: 'attach_window', window_title: title, skip_screenshot: true },
-          { action: 'move_cursor', window_title: title, selector: 'UiaTargetOne', skip_screenshot: true },
-          { action: 'move_cursor', window_title: title, selector: 'UiaTargetOne', skip_screenshot: true },
+          { action: 'move_cursor', window_title: title, selector: 'UiaTargetOne', real_mouse: false, skip_screenshot: true },
+          { action: 'move_cursor', window_title: title, selector: 'UiaTargetOne', real_mouse: false, skip_screenshot: true },
         ],
       },
     });
 
-    const payload = JSON.parse(extractToolMessageContent(res.turn2PromptText));
+    const payload = await readComputerBatchResult(stack, res);
+    expect(payload.ok).toBe(true);
+    expect(payload.steps.map(({ action, ok }) => [action, ok])).toEqual([
+      ['attach_window', true], ['move_cursor', true], ['move_cursor', true],
+    ]);
     const metrics = getUiaCacheMetrics(payload);
     expect(metrics.hasMetrics).toBe(true);
     expect(metrics.hits).toBeGreaterThanOrEqual(1);
@@ -903,8 +997,13 @@ describe('Tier 1 — F3: ask_user_choice Tool & UI', () => {
     });
     mockLlm.enqueue({ content: 'E2E_USER_CHOICE_UI_RESUMED_OK' });
 
-    const managed = await stack.openPage({ tauriMock: true });
+    const managed = await stack.openPage({ navigate: false, tauriMock: true });
     try {
+      if (!stack.viteUrl) throw new Error('UI fixture requires its local frontend server');
+      await managed.page.addInitScript(() => {
+        localStorage.setItem('gemini_bots_onboarding_dismissed', '1');
+      });
+      await managed.page.goto(stack.viteUrl, { waitUntil: 'domcontentloaded' });
       await selectConversationInUi(managed.page, convId);
       await managed.page.getByTestId('composer-input').fill('Configure UI styling');
       await managed.page.getByTestId('send-prompt-btn').click();

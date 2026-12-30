@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-pub const RUNTIME_USER_AGENT: &str = "GeminiMinisRuntime/1.7.5";
+pub const RUNTIME_USER_AGENT: &str = "GeminiMinisRuntime/1.7.6";
 pub const RUNTIME_ACCEPT_HEADER: &str = "application/json, text/event-stream";
 
 pub(crate) static SHARED_LLM_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
