@@ -598,7 +598,7 @@ describe('Tier 1 — F2: UIA Coordinate Cache', () => {
 
   it('F2.2 repeated UIA selector lookup on unchanged window bounds hits the coordinate cache', async () => {
     const title = `E2E UIA Hit ${crypto.randomBytes(3).toString('hex')}`;
-    spawnedProcs.push(await spawnUiaTestWindow(stack, title));
+    spawnedProcs.push(await spawnUiaTestWindow(stack, title, { topmost: true }));
 
     const res = await runSingleToolViaLlm(stack, mockLlm, {
       botId,
@@ -614,7 +614,11 @@ describe('Tier 1 — F2: UIA Coordinate Cache', () => {
       },
     });
 
-    const parsed = JSON.parse(extractToolMessageContent(res.turn2PromptText));
+    const parsed = await readComputerBatchResult(stack, res);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.steps.map(({ action, ok }) => [action, ok])).toEqual([
+      ['move_cursor', true], ['click', true],
+    ]);
     const metrics = getUiaCacheMetrics(parsed);
     expect(metrics.hasMetrics).toBe(true);
     expect(metrics.hits).toBeGreaterThanOrEqual(1);
