@@ -16,11 +16,13 @@ use crate::tools::{
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
+use futures::FutureExt;
 use globset::Glob;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch, Notify};
@@ -72,6 +74,7 @@ struct TeamMemberState {
     evidence: Vec<String>,
     report: String,
     messages: Vec<ChatMessagePayload>,
+    pending_feedback: Vec<ChatMessagePayload>,
     rounds: usize,
     updated_at: String,
     abort_handle: Option<AbortHandle>,
@@ -89,6 +92,7 @@ pub struct TeamSession {
     mailbox: VecDeque<TeamMailboxMessage>,
     file_leases: HashMap<String, FileLease>,
     notify: Arc<Notify>,
+    closed: bool,
 }
 
 impl TeamSession {
@@ -98,6 +102,7 @@ impl TeamSession {
             mailbox: VecDeque::new(),
             file_leases: HashMap::new(),
             notify: Arc::new(Notify::new()),
+            closed: false,
         }
     }
 }
@@ -115,20 +120,45 @@ impl AgentTeamCoordinator {
             .clone()
     }
 
-    pub fn cleanup_run(&self, run_id: &str) {
+    pub fn cleanup_run(
+        &self,
+        db: &Arc<Database>,
+        event_bus: &broadcast::Sender<RunEvent>,
+        run_id: &str,
+    ) -> Vec<Value> {
         let session_opt = self.sessions.lock().ok().and_then(|mut m| m.remove(run_id));
-        if let Some(session) = session_opt {
-            if let Ok(mut guard) = session.lock() {
-                for (_, m) in guard.members.iter_mut() {
-                    if let Some(handle) = m.abort_handle.take() {
-                        handle.abort();
-                    }
-                    if m.status == "running" {
-                        m.status = "canceled".to_string();
-                    }
-                }
+        let Some(session) = session_opt else {
+            return Vec::new();
+        };
+        let Ok(mut guard) = session.lock() else {
+            return Vec::new();
+        };
+        guard.closed = true;
+        for m in guard.members.values_mut() {
+            if let Some(handle) = m.abort_handle.take() {
+                handle.abort();
             }
+            if m.status != "running" {
+                continue;
+            }
+            m.status = "canceled".into();
+            m.report = "Stopped because the coordinator run ended.".into();
+            m.updated_at = Utc::now().to_rfc3339();
+            let _ = emit_run_event_raw(
+                db,
+                event_bus,
+                run_id,
+                "subagent_completed",
+                Some(&m.name),
+                None,
+                &format!("@{} canceled round {}", m.name, m.rounds),
+                None,
+                member_report_json(m),
+            );
         }
+        guard.file_leases.clear();
+        guard.notify.notify_waiters();
+        guard.members.values().map(member_report_json).collect()
     }
 
     pub fn has_active_workers(&self, run_id: &str) -> bool {
@@ -172,40 +202,6 @@ impl AgentTeamCoordinator {
                     .collect()
             })
             .unwrap_or_default()
-    }
-
-    pub fn collect_worker_reports(&self, run_id: &str) -> Vec<Value> {
-        let session_opt = self.sessions.lock().ok().and_then(|m| m.get(run_id).cloned());
-        let Some(session) = session_opt else {
-            return Vec::new();
-        };
-        let Ok(g) = session.lock() else {
-            return Vec::new();
-        };
-        g.members
-            .values()
-            .map(|m| {
-                json!({
-                    "task_id": m.id,
-                    "bot_id": m.bot_id,
-                    "bot_slug": m.bot_slug,
-                    "bot_name": m.name,
-                    "role": m.role,
-                    "mode": m.mode,
-                    "caller_bot_id": m.caller_bot_id,
-                    "caller_bot_name": m.caller_bot_name,
-                    "status": m.status,
-                    "review_status": m.review_status,
-                    "goal": m.goal,
-                    "delegated_goal": m.goal,
-                    "report": m.report,
-                    "evidence_count": m.evidence.len(),
-                    "changed_files": m.changed_files,
-                    "rounds": m.rounds,
-                    "joined_notice": format!("{} ({}) — team member", m.name, m.role),
-                })
-            })
-            .collect()
     }
 
     pub fn status_snapshot(&self, run_id: &str) -> Value {
@@ -270,16 +266,35 @@ impl AgentTeamCoordinator {
         if raw_members.is_empty() {
             return Err(anyhow!("`members` array is required with at least 1 teammate"));
         }
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Coordinator run canceled"));
+        }
+        let members: Vec<(&Value, &str)> = raw_members
+            .iter()
+            .take(4)
+            .map(|item| {
+                let goal = item
+                    .get("goal")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|goal| !goal.is_empty())
+                    .ok_or_else(|| anyhow!("Each spawned team member requires a concrete goal"))?;
+                Ok((item, goal))
+            })
+            .collect::<Result<_>>()?;
         let session = self.get_or_create_session(&ctx.run_id);
         let mut spawned_summaries = Vec::new();
         let mut spawn_specs: Vec<(String, String, TeamContext)> = Vec::new();
 
         {
             let mut guard = session.lock().map_err(|_| anyhow!("Team session lock"))?;
-            if guard.members.len() >= 10 {
+            if guard.closed || *cancel_rx.borrow() {
+                return Err(anyhow!("Coordinator run ended"));
+            }
+            if guard.members.len() + members.len() > 10 {
                 return Err(anyhow!("Team member cap (10) reached for this run; reuse existing members via agent_team_send."));
             }
-            for (idx, item) in raw_members.iter().take(4).enumerate() {
+            for (idx, (item, goal)) in members.into_iter().enumerate() {
                 let raw_name = item
                     .get("name")
                     .or_else(|| item.get("bot_slug"))
@@ -318,13 +333,7 @@ impl AgentTeamCoordinator {
                     "research" | "readonly" => "research".to_string(),
                     _ => "implement".to_string(),
                 };
-                let goal = item
-                    .get("goal")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("Each spawned team member requires a concrete `goal`"))?
-                    .to_string();
+                let goal = goal.to_string();
                 let owned_paths: Vec<String> = item
                     .get("owned_paths")
                     .or_else(|| item.get("target_files"))
@@ -359,19 +368,22 @@ impl AgentTeamCoordinator {
 
                 let mut unique_name = clean_slug.clone();
                 let mut suffix = 2usize;
-                while guard.members.values().any(|m| m.name.eq_ignore_ascii_case(&unique_name)) {
+                while guard.members.values().any(|m| m.bot_slug == unique_name) {
                     unique_name = format!("{clean_slug}-{suffix}");
                     suffix += 1;
                 }
 
                 let member_id = format!("tm_{}_{}", &uuid::Uuid::new_v4().simple().to_string()[..8], idx);
-                let display_name = item
+                let mut display_name = item
                     .get("name")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                     .unwrap_or_else(|| unique_name.clone());
+                if guard.members.values().any(|m| m.name.eq_ignore_ascii_case(&display_name)) {
+                    display_name = unique_name.clone();
+                }
 
                 let ws_str = ctx.workspace_root.to_string_lossy().to_string();
                 let rules_block = load_workspace_rules_markdown(Some(&ws_str))
@@ -441,7 +453,7 @@ impl AgentTeamCoordinator {
                     role: role.clone(),
                     mode: mode.clone(),
                     bot_id: matched_bot.as_ref().map(|b| b.id.clone()),
-                    bot_slug: clean_slug.clone(),
+                    bot_slug: unique_name.clone(),
                     provider_id: w_provider,
                     model_id: w_model,
                     caller_bot_id: ctx.caller_bot_id.clone(),
@@ -455,6 +467,7 @@ impl AgentTeamCoordinator {
                     evidence: Vec::new(),
                     report: String::new(),
                     messages: init_msgs,
+                    pending_feedback: Vec::new(),
                     rounds: 1,
                     updated_at: now,
                     abort_handle: None,
@@ -476,7 +489,7 @@ impl AgentTeamCoordinator {
                     json!({
                         "task_id": member_id,
                         "bot_id": matched_bot.as_ref().map(|b| b.id.clone()),
-                        "bot_slug": clean_slug,
+                        "bot_slug": unique_name,
                         "bot_name": display_name,
                         "role": role,
                         "mode": mode,
@@ -524,53 +537,44 @@ impl AgentTeamCoordinator {
         initial_delay: std::time::Duration,
         desktop: Option<Arc<crate::computer_use::BotDesktopManager>>,
     ) {
+        let Ok(mut guard) = session.lock() else { return };
+        if guard.closed {
+            return;
+        }
+        let Some(member) = guard.members.get_mut(&member_id) else { return };
+        if member.status != "running" {
+            return;
+        }
         let sess_c = session.clone();
-        let mid_c = member_id.clone();
-        let handle = tokio::spawn(async move {
-            if !initial_delay.is_zero() && !wait_with_cancel(initial_delay, &cancel_rx).await {
-                if let Ok(mut g) = sess_c.lock() {
-                    if let Some(m) = g.members.get_mut(&mid_c) {
-                        m.status = "canceled".into();
-                    }
-                    g.notify.notify_waiters();
-                }
-                return;
-            }
+        member.abort_handle = Some(tokio::spawn(async move {
+            let mid_c = member_id;
+            let _ = wait_with_cancel(initial_delay, &cancel_rx).await;
             let (
                 display_name,
-                role,
                 mode,
                 bot_id,
-                bot_slug,
                 provider_id,
                 model_id,
                 ws_root,
                 owned_paths,
-                goal,
                 w_msgs_init,
-                caller_bot_id,
-                caller_bot_name,
                 rounds,
-                notify,
             ) = {
                 let Ok(g) = sess_c.lock() else { return };
                 let Some(m) = g.members.get(&mid_c) else { return };
+                if g.closed || m.status != "running" {
+                    return;
+                }
                 (
                     m.name.clone(),
-                    m.role.clone(),
                     m.mode.clone(),
                     m.bot_id.clone(),
-                    m.bot_slug.clone(),
                     m.provider_id.clone(),
                     m.model_id.clone(),
                     m.workspace_root.clone(),
                     m.owned_paths.clone(),
-                    m.goal.clone(),
                     m.messages.clone(),
-                    m.caller_bot_id.clone(),
-                    m.caller_bot_name.clone(),
                     m.rounds,
-                    g.notify.clone(),
                 )
             };
 
@@ -578,7 +582,7 @@ impl AgentTeamCoordinator {
             let timeout_dur = std::time::Duration::from_secs(ctx.worker_timeout_secs.clamp(30, 300));
             let res = tokio::time::timeout(
                 timeout_dur,
-                execute_scoped_worker_loop(
+                AssertUnwindSafe(execute_scoped_worker_loop(
                     WorkerExecInput {
                         db: db.clone(),
                         event_bus: Some((ctx.run_id.clone(), event_bus.clone())),
@@ -596,12 +600,13 @@ impl AgentTeamCoordinator {
                         desktop: desktop.clone(),
                     },
                     cancel_rx.clone(),
-                ),
+                ))
+                .catch_unwind(),
             )
             .await;
 
             let (final_status, report_text, evidence, changed_files, next_msgs, timed_out, error_opt) = match res {
-                Ok(out) => {
+                Ok(Ok(out)) => {
                     let st = if out.canceled {
                         "canceled"
                     } else if out.failed {
@@ -619,6 +624,15 @@ impl AgentTeamCoordinator {
                         out.error,
                     )
                 }
+                Ok(Err(_)) => (
+                    "failed".to_string(),
+                    format!("[{display_name}] Worker task stopped unexpectedly."),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    Some("Worker task stopped unexpectedly.".into()),
+                ),
                 Err(_) => {
                     let err_msg = format!(
                         "Timed out after {}s while executing subtasks.",
@@ -637,44 +651,53 @@ impl AgentTeamCoordinator {
             };
 
             let now = Utc::now().to_rfc3339();
-            if let Ok(mut g) = sess_c.lock() {
-                if let Some(m) = g.members.get_mut(&mid_c) {
-                    m.status = final_status.clone();
-                    if !report_text.trim().is_empty() {
-                        m.report = report_text.clone();
-                    }
-                    for ev in evidence {
-                        if !m.evidence.contains(&ev) {
-                            m.evidence.push(ev);
-                        }
-                    }
-                    for cf in &changed_files {
-                        if !m.changed_files.contains(cf) {
-                            m.changed_files.push(cf.clone());
-                        }
-                    }
-                    if !next_msgs.is_empty() {
-                        m.messages = next_msgs;
-                    }
-                    m.updated_at = now.clone();
-                    m.abort_handle = None;
-                }
-                g.file_leases
-                    .retain(|_, lease| !lease.owner.eq_ignore_ascii_case(&display_name));
-                g.mailbox.push_back(TeamMailboxMessage {
-                    id: format!("mb_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
-                    from: display_name.clone(),
-                    to: "coordinator".to_string(),
-                    kind: "report".to_string(),
-                    body: report_text.clone(),
-                    changed_files: changed_files.clone(),
-                    review_verdict: None,
-                    read: false,
-                    created_at: now.clone(),
-                });
+            let Ok(mut g) = sess_c.lock() else { return };
+            if g.closed {
+                return;
             }
+            let Some(m) = g.members.get_mut(&mid_c) else { return };
+            if m.status != "running" || m.rounds != rounds {
+                return;
+            }
+            m.status = final_status.clone();
+            if !report_text.trim().is_empty() {
+                m.report = report_text.clone();
+            }
+            for ev in evidence {
+                if !m.evidence.contains(&ev) {
+                    m.evidence.push(ev);
+                }
+            }
+            for cf in &changed_files {
+                if !m.changed_files.contains(cf) {
+                    m.changed_files.push(cf.clone());
+                }
+            }
+            if !next_msgs.is_empty() {
+                m.messages = next_msgs;
+            }
+            m.messages.append(&mut m.pending_feedback);
+            m.updated_at = now.clone();
+            m.abort_handle = None;
+            let mut completed_payload = member_report_json(m);
+            completed_payload["timed_out"] = json!(timed_out);
+            if let Some(err) = &error_opt {
+                completed_payload["error"] = json!(err);
+            }
+            g.file_leases
+                .retain(|_, lease| !lease.owner.eq_ignore_ascii_case(&display_name));
+            g.mailbox.push_back(TeamMailboxMessage {
+                id: format!("mb_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                from: display_name.clone(),
+                to: "coordinator".to_string(),
+                kind: "report".to_string(),
+                body: report_text.clone(),
+                changed_files: changed_files.clone(),
+                review_verdict: None,
+                read: false,
+                created_at: now.clone(),
+            });
 
-            let joined_notice = format!("{} ({} · {}) reported back", display_name, role, mode);
             let event_summary = match final_status.as_str() {
                 "canceled" => format!("@{display_name} canceled round {rounds}"),
                 "failed" => {
@@ -691,28 +714,6 @@ impl AgentTeamCoordinator {
                     changed_files.len()
                 ),
             };
-            let mut completed_payload = json!({
-                "task_id": mid_c,
-                "bot_id": bot_id,
-                "bot_slug": bot_slug,
-                "bot_name": display_name,
-                "role": role,
-                "mode": mode,
-                "caller_bot_id": caller_bot_id,
-                "caller_bot_name": caller_bot_name,
-                "status": final_status,
-                "goal": goal,
-                "delegated_goal": goal,
-                "report": report_text,
-                "evidence_count": changed_files.len(),
-                "changed_files": changed_files,
-                "rounds": rounds,
-                "timed_out": timed_out,
-                "joined_notice": joined_notice,
-            });
-            if let (Some(obj), Some(err_s)) = (completed_payload.as_object_mut(), error_opt.as_ref()) {
-                obj.insert("error".into(), json!(err_s));
-            }
             let _ = emit_run_event_raw(
                 &db,
                 &event_bus,
@@ -724,15 +725,9 @@ impl AgentTeamCoordinator {
                 None,
                 completed_payload,
             );
-            notify.notify_waiters();
+            g.notify.notify_waiters();
         })
-        .abort_handle();
-
-        if let Ok(mut guard) = session.lock() {
-            if let Some(m) = guard.members.get_mut(&member_id) {
-                m.abort_handle = Some(handle);
-            }
-        }
+        .abort_handle());
     }
 
     pub async fn wait_for_team(
@@ -756,6 +751,14 @@ impl AgentTeamCoordinator {
         let mut woke_by = "all_done";
 
         loop {
+            if *cancel_rx.borrow() {
+                return Err(anyhow!("Team wait canceled"));
+            }
+            // Register before inspecting the mailbox so a report arriving during the
+            // inspection cannot make the coordinator sleep until its timeout.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let (running_count, unread_count) = {
                 let g = session.lock().map_err(|_| anyhow!("Team lock"))?;
                 let rc = g.members.values().filter(|m| m.status == "running").count();
@@ -783,7 +786,7 @@ impl AgentTeamCoordinator {
             }
 
             tokio::select! {
-                _ = notify.notified() => {}
+                _ = &mut notified => {}
                 _ = tokio::time::sleep_until(deadline) => {
                     woke_by = "timeout";
                     break;
@@ -848,8 +851,11 @@ impl AgentTeamCoordinator {
             .filter(|s| matches!(*s, "approved" | "changes_requested"))
             .map(String::from);
 
+        let mut g = session.lock().map_err(|_| anyhow!("Team lock"))?;
         let (member_id, member_name, should_launch) = {
-            let mut g = session.lock().map_err(|_| anyhow!("Team lock"))?;
+            if g.closed || *cancel_rx.borrow() {
+                return Err(anyhow!("Coordinator run ended"));
+            }
             let key = g
                 .members
                 .iter()
@@ -869,7 +875,7 @@ impl AgentTeamCoordinator {
                 && verdict_clean.as_deref() != Some("approved")
                 && member.status != "running";
 
-            member.messages.push(ChatMessagePayload {
+            let feedback = ChatMessagePayload {
                 role: "user".into(),
                 content: format!(
                     "Coordinator message / Review feedback ({}):\n{}\n\nAddress every point directly, re-verify your changes, and report back cleanly.",
@@ -880,11 +886,17 @@ impl AgentTeamCoordinator {
                 content_parts: None,
                 tool_call_id: None,
                 tool_calls: None,
-            });
+            };
+            if member.status == "running" {
+                member.pending_feedback.push(feedback);
+            } else {
+                member.messages.push(feedback);
+            }
 
             if will_resume {
                 member.status = "running".to_string();
                 member.rounds += 1;
+                member.updated_at = Utc::now().to_rfc3339();
             }
             let mname = member.name.clone();
             let now = Utc::now().to_rfc3339();
@@ -940,6 +952,9 @@ impl AgentTeamCoordinator {
                     "review_verdict": verdict_clean,
                 }),
             );
+        }
+        drop(g);
+        if should_launch {
             self.launch_member_task(
                 session,
                 db,
@@ -974,6 +989,28 @@ fn member_summary_json(m: &TeamMemberState) -> Value {
         "rounds": m.rounds,
         "report": m.report,
         "updated_at": m.updated_at,
+    })
+}
+
+fn member_report_json(m: &TeamMemberState) -> Value {
+    json!({
+        "task_id": m.id,
+        "bot_id": m.bot_id,
+        "bot_slug": m.bot_slug,
+        "bot_name": m.name,
+        "role": m.role,
+        "mode": m.mode,
+        "caller_bot_id": m.caller_bot_id,
+        "caller_bot_name": m.caller_bot_name,
+        "status": m.status,
+        "review_status": m.review_status,
+        "goal": m.goal,
+        "delegated_goal": m.goal,
+        "report": m.report,
+        "evidence_count": m.evidence.len(),
+        "changed_files": m.changed_files,
+        "rounds": m.rounds,
+        "joined_notice": format!("{} ({})", m.name, m.role),
     })
 }
 
@@ -1590,6 +1627,20 @@ pub async fn execute_scoped_worker_loop(
     let mut was_canceled = *cancel_rx.borrow();
     let mut last_error: Option<String> = None;
     let eff_steps = input.max_steps.clamp(2, 16);
+    let take_feedback = || {
+        let Some((session, _)) = &input.mailbox_notify else {
+            return Vec::new();
+        };
+        let Ok(mut team) = session.lock() else {
+            return Vec::new();
+        };
+        input
+            .task_id
+            .as_ref()
+            .and_then(|id| team.members.get_mut(id))
+            .map(|m| std::mem::take(&mut m.pending_feedback))
+            .unwrap_or_default()
+    };
 
     if !was_canceled && input.provider_id.trim().is_empty() {
         let err_msg = format!(
@@ -1611,6 +1662,15 @@ pub async fn execute_scoped_worker_loop(
                          detail: &str,
                          extra: Option<Value>| {
         if let Some((ref rid, ref bus)) = input.event_bus {
+            let _team_guard = if let Some((session, _)) = &input.mailbox_notify {
+                let Ok(team) = session.lock() else { return };
+                if team.closed {
+                    return;
+                }
+                Some(team)
+            } else {
+                None
+            };
             let mut payload = json!({
                 "task_id": input.task_id,
                 "bot_id": input.bot_id,
@@ -1642,6 +1702,7 @@ pub async fn execute_scoped_worker_loop(
             was_canceled = true;
             break;
         }
+        w_msgs.extend(take_feedback());
         emit_progress(
             "thinking",
             &format!("Step {} — analyzing & planning...", _wstep + 1),
@@ -1752,6 +1813,12 @@ pub async fn execute_scoped_worker_loop(
                         tool_call_id: None,
                         tool_calls: None,
                     });
+                    let feedback = take_feedback();
+                    if !feedback.is_empty() {
+                        w_msgs.extend(feedback);
+                        report_text.clear();
+                        continue;
+                    }
                     break;
                 }
                 w_msgs.push(ChatMessagePayload {
@@ -1764,6 +1831,10 @@ pub async fn execute_scoped_worker_loop(
                 });
 
                 for tc in comp.tool_calls {
+                    if *cancel_rx.borrow() {
+                        was_canceled = true;
+                        break;
+                    }
                     let a: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
                     let (cat, detail, target) = summarize_tool_call(&tc.name, &a);
                     emit_progress(
@@ -1828,6 +1899,7 @@ pub async fn execute_scoped_worker_loop(
         }
     }
 
+    was_canceled |= *cancel_rx.borrow();
     if report_text.trim().is_empty() && was_canceled {
         report_text = format!("[{}] Task canceled.", input.display_name);
     } else if report_text.trim().is_empty()
@@ -1843,18 +1915,27 @@ pub async fn execute_scoped_worker_loop(
             tool_call_id: None,
             tool_calls: None,
         });
-        if let Ok(syn) = chat_completion_stream(
-            &input.db,
-            &input.provider_id,
-            &input.model_id,
-            &w_msgs,
-            &[],
-            8_192,
-            None,
-            |_| {},
-        )
-        .await
-        {
+        let mut summary_cancel = cancel_rx.clone();
+        let summary = tokio::select! {
+            _ = summary_cancel.wait_for(|canceled| *canceled) => {
+                was_canceled = true;
+                None
+            }
+            result = async {
+                let _permit = shared_multiagent_llm_semaphore().acquire().await.ok()?;
+                chat_completion_stream(
+                    &input.db,
+                    &input.provider_id,
+                    &input.model_id,
+                    &w_msgs,
+                    &[],
+                    8_192,
+                    None,
+                    |_| {},
+                ).await.ok()
+            } => result,
+        };
+        if let Some(syn) = summary {
             if !syn.content.trim().is_empty() {
                 report_text = syn.content.trim().to_string();
             }
@@ -1870,6 +1951,8 @@ pub async fn execute_scoped_worker_loop(
                 changed_files.len(),
                 evidence.len()
             );
+        } else if was_canceled {
+            report_text = format!("[{}] Task canceled.", input.display_name);
         } else {
             report_text = format!(
                 "[{}] Completed work ({} changed file(s), {} inspection note(s)).",
@@ -2186,20 +2269,23 @@ async fn execute_worker_tool_call(
                 return "Error: `message` is required".to_string();
             }
             if let Some((ref sess_arc, ref sender_name)) = input.mailbox_notify {
-                if let Ok(mut g) = sess_arc.lock() {
-                    g.mailbox.push_back(TeamMailboxMessage {
-                        id: format!("mb_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
-                        from: sender_name.clone(),
-                        to: "coordinator".to_string(),
-                        kind: kind.to_string(),
-                        body: body.to_string(),
-                        changed_files: changed_files.clone(),
-                        review_verdict: None,
-                        read: false,
-                        created_at: Utc::now().to_rfc3339(),
-                    });
-                    g.notify.notify_waiters();
+                let Ok(mut g) = sess_arc.lock() else {
+                    return "Coordinator mailbox is unavailable.".to_string();
+                };
+                if g.closed {
+                    return "Coordinator run ended.".to_string();
                 }
+                g.mailbox.push_back(TeamMailboxMessage {
+                    id: format!("mb_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                    from: sender_name.clone(),
+                    to: "coordinator".to_string(),
+                    kind: kind.to_string(),
+                    body: body.to_string(),
+                    changed_files: changed_files.clone(),
+                    review_verdict: None,
+                    read: false,
+                    created_at: Utc::now().to_rfc3339(),
+                });
                 if let Some((ref rid, ref bus)) = input.event_bus {
                     let _ = emit_run_event_raw(
                         &input.db,
@@ -2218,6 +2304,7 @@ async fn execute_worker_tool_call(
                         }),
                     );
                 }
+                g.notify.notify_waiters();
                 "Delivered message to Coordinator mailbox.".to_string()
             } else {
                 "No coordinator mailbox attached.".to_string()
@@ -2720,6 +2807,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(spawned["ok"], true);
+        assert!(coordinator
+            .spawn_members(
+                db.clone(),
+                tx.clone(),
+                ctx.clone(),
+                &[
+                    json!({ "name": "valid", "goal": "Read test files" }),
+                    json!({ "name": "invalid" }),
+                ],
+                cancel_rx.clone(),
+                None,
+            )
+            .is_err());
+        assert_eq!(
+            coordinator.status_snapshot("r_team")["members"].as_array().unwrap().len(),
+            1,
+            "a malformed member must not leave earlier members from the same call running",
+        );
 
         let waited = coordinator
             .wait_for_team("r_team", "any", 10_000, cancel_rx.clone())
@@ -2732,8 +2837,8 @@ mod tests {
         let sent = coordinator
             .send_to_member(
                 db.clone(),
-                tx,
-                ctx,
+                tx.clone(),
+                ctx.clone(),
                 "frontend-dev",
                 "Fix button type to accept a label prop",
                 Some("changes_requested"),
@@ -2745,11 +2850,41 @@ mod tests {
         assert_eq!(sent["resumed_worker"], true);
 
         let waited2 = coordinator
-            .wait_for_team("r_team", "all", 10_000, cancel_rx)
+            .wait_for_team("r_team", "all", 10_000, cancel_rx.clone())
             .await
             .unwrap();
         assert_eq!(waited2["running_count"], 0);
         assert!(std::fs::read_to_string(ws.join("frontend").join("Button.tsx")).unwrap().contains("label: string"));
+
+        let mut events = tx.subscribe();
+        let queued = coordinator
+            .spawn_members(
+                db.clone(),
+                tx.clone(),
+                ctx,
+                &[
+                    json!({ "name": "backend-dev", "goal": "Inspect API", "mode": "review" }),
+                    json!({ "name": "backend-dev", "goal": "Inspect routes", "mode": "review" }),
+                ],
+                cancel_rx,
+                None,
+            )
+            .unwrap();
+        assert_ne!(queued["spawned"][0]["name"], queued["spawned"][1]["name"]);
+        let final_reports = coordinator.cleanup_run(&db, &tx, "r_team");
+        assert_eq!(final_reports.len(), 3);
+        assert_eq!(final_reports.iter().filter(|m| m["status"] == "canceled").count(), 2);
+        assert_eq!(final_reports.iter().filter(|m| m["status"] == "completed").count(), 1);
+        assert!(!coordinator.has_active_workers("r_team"));
+        assert!(coordinator.cleanup_run(&db, &tx, "r_team").is_empty());
+        tokio::task::yield_now().await;
+        let canceled_events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.kind == "subagent_completed")
+            .map(|event| event.payload)
+            .collect();
+        assert_eq!(canceled_events.len(), 2);
+        assert!(canceled_events.iter().all(|payload| payload["status"] == "canceled"));
+        assert_ne!(canceled_events[0]["task_id"], canceled_events[1]["task_id"]);
     }
 
     #[test]

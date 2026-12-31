@@ -33,6 +33,15 @@ interface FrostSparkle {
 
 const DRIFT_BUCKETS = 96;
 
+/** Read live viewport coordinates. ResizeObserver alone cannot detect a moved composer. */
+export function readComposerSnowBounds(element: Element | null, viewportHeight: number): DOMRect | null {
+  if (!element?.isConnected) return null;
+  const rect = element.getBoundingClientRect();
+  return rect.width > 80 && rect.height > 20 && rect.bottom > 0 && rect.top < viewportHeight
+    ? rect
+    : null;
+}
+
 function snowDome(
   t: number,
   center: number,
@@ -521,16 +530,14 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
         cachedComposerRect = null;
         return null;
       }
-      const r = cachedComposerEl.getBoundingClientRect();
-      cachedComposerRect =
-        r.width > 80 && r.height > 20 && r.bottom > 0 && r.top < height ? r : null;
-      if (cachedComposerRect) {
+      const previousTop = cachedComposerRect?.top;
+      cachedComposerRect = readComposerSnowBounds(cachedComposerEl, height);
+      if (cachedComposerRect && cachedComposerRect.top !== previousTop) {
         rebuildSnowGrad(cachedComposerRect.top + 1);
       }
       return cachedComposerRect;
     };
 
-    let nextMeasurement = 0;
     let scrollPausedUntil = 0;
     const handleAnyScroll = () => {
       scrollPausedUntil = performance.now() + 180;
@@ -587,10 +594,9 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
       const dt = Math.min(0.06, Math.max(0.016, (nowMs - prevMs) / 1000));
       prevMs = nowMs;
       const tSec = nowMs / 1000;
-      if (!subtle && !cachedComposerEl?.isConnected && nowMs > nextMeasurement) {
-        nextMeasurement = nowMs + 800;
-        measureComposerRect();
-      }
+      // The composer can move without resizing (chat layout, banners, scrolling,
+      // window transitions). Never paint a snowbank at a previously measured Y.
+      if (!subtle) measureComposerRect();
       const compRect = !subtle && cachedComposerEl?.isConnected ? cachedComposerRect : null;
       const windGust = Math.sin(tSec * 0.32) * 14 + Math.cos(tSec * 0.71) * 6;
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.7.8] - 2026-12-31
+
+- Fixed snow drifting across messages when the composer moves without resizing. Multiline drafts can grow with their content on supported WebView versions.
+- Fixed stale Running indicators and late events after failure, cancellation and reconnect. Local team leads wait for pending worker reports within a bounded time.
+- Added a Cloud toggle and server acceptance status. With the matching Cloud service, Teamwork can gather two parallel read-only planning and verification reports before the coordinator acts. Reviews count toward usage.
+- Fixed reconnect logic that could reactivate canceled Cloud runs. Remote cancellation requires a server acknowledgement.
+- Handle HTTP 413 separately. Desktop Cloud chat can make one smaller request by shortening generated history while preserving user messages and tool references.
+- Only leading slash commands change chat modes or permissions. Commands quoted in task text stay in the prompt.
+
 ## [1.7.7] - 2026-12-30
 
 - Added local Uzbek and English commands for new Blender scenes with five mesh types and three procedural finishes. A bundled Blender helper creates UV-mapped geometry, packs the generated texture and verifies the material connection in a new instance.

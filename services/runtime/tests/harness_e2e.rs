@@ -3961,11 +3961,14 @@ async fn goal_mode_enforces_continuation_when_model_pauses_without_completion_ma
 
 #[tokio::test]
 async fn agent_team_spawn_wait_review_and_reopen_e2e() {
+    use std::time::Duration;
+
     #[derive(Clone)]
     struct TeamMockState {
         coord_turn: Arc<AtomicUsize>,
         fe_turn: Arc<AtomicUsize>,
         be_turn: Arc<AtomicUsize>,
+        worker_start: Arc<tokio::sync::Barrier>,
     }
 
     async fn mock_team_llm(
@@ -3980,6 +3983,11 @@ async fn agent_team_spawn_wait_review_and_reopen_e2e() {
 
         let chunks: Vec<String> = if sys_prompt.contains("You are team member 'frontend-dev'") {
             let t = st.fe_turn.fetch_add(1, Ordering::SeqCst);
+            if t == 0 {
+                tokio::time::timeout(Duration::from_secs(8), st.worker_start.wait())
+                    .await
+                    .expect("the backend worker must start while the frontend worker is waiting");
+            }
             match t {
                 0 => vec![
                     json!({"choices":[{"delta":{"tool_calls":[
@@ -4004,6 +4012,11 @@ async fn agent_team_spawn_wait_review_and_reopen_e2e() {
             }
         } else if sys_prompt.contains("You are team member 'backend-dev'") {
             let t = st.be_turn.fetch_add(1, Ordering::SeqCst);
+            if t == 0 {
+                tokio::time::timeout(Duration::from_secs(8), st.worker_start.wait())
+                    .await
+                    .expect("the frontend worker must start while the backend worker is waiting");
+            }
             match t {
                 0 => vec![
                     json!({"choices":[{"delta":{"tool_calls":[
@@ -4043,15 +4056,17 @@ async fn agent_team_spawn_wait_review_and_reopen_e2e() {
                     json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
                 ],
                 3 => vec![
-                    json!({"choices":[{"delta":{"tool_calls":[
-                        {"index":0,"id":"c_wait2","function":{"name":"agent_team_wait","arguments":"{\"wait_for\":\"all\",\"timeout_ms\":20000}"}}
-                    ]}}]}).to_string(),
-                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
-                ],
-                _ => vec![
-                    json!({"choices":[{"delta":{"content":"Frontend va Backend jamoasi yakunlandi va review tasdiqlandi.\n<!-- GOAL_COMPLETE -->"}}]}).to_string(),
+                    json!({"choices":[{"delta":{"content":"Revision requested."}}]}).to_string(),
                     json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
                 ],
+                4 => {
+                    assert!(body.to_string().contains("Fixed ui/button.tsx v2 with aria-label"));
+                    vec![
+                        json!({"choices":[{"delta":{"content":"Frontend va Backend jamoasi yakunlandi va review tasdiqlandi.\n<!-- GOAL_COMPLETE -->"}}]}).to_string(),
+                        json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+                    ]
+                }
+                _ => panic!("Unexpected extra coordinator turn"),
             }
         };
 
@@ -4068,6 +4083,7 @@ async fn agent_team_spawn_wait_review_and_reopen_e2e() {
         coord_turn: Arc::new(AtomicUsize::new(0)),
         fe_turn: Arc::new(AtomicUsize::new(0)),
         be_turn: Arc::new(AtomicUsize::new(0)),
+        worker_start: Arc::new(tokio::sync::Barrier::new(2)),
     };
     let mock_app = Router::new()
         .route("/v1/chat/completions", post(mock_team_llm))
@@ -4144,6 +4160,10 @@ async fn agent_team_spawn_wait_review_and_reopen_e2e() {
         .unwrap();
 
     assert_eq!(run_res["status"], "completed");
+    let reports = run_res["worker_reports"].as_array().unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(reports.iter().all(|report| report["status"] == "completed"));
+    assert!(reports.iter().any(|report| report["bot_name"] == "frontend-dev" && report["rounds"] == 2));
     let button_code = std::fs::read_to_string(ws.join("ui").join("button.tsx")).unwrap();
     assert!(
         button_code.contains("aria-label") && button_code.contains("v2"),

@@ -132,7 +132,7 @@ describe('Cloud API: Auth, Tenant Isolation, Stripe Billing & Durable Scheduler'
   it('distinguishes /healthz and /readyz and enforces entitled models', async () => {
     const h = await app.inject({ method: 'GET', url: '/healthz' });
     expect(h.statusCode).toBe(200);
-    expect(h.json().version).toBe('1.7.7');
+    expect(h.json().version).toBe('1.7.8');
     const r = await app.inject({ method: 'GET', url: '/readyz' });
     expect(r.statusCode).toBe(200);
 
@@ -1915,7 +1915,11 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=';
 
     let stepCall = 0;
-    const mockFetch: typeof fetch = async (input) => {
+    let reviewCalls = 0;
+    let coordinatorContext = '';
+    let releaseReviewers!: () => void;
+    const waitForDisconnect = new Promise<void>((resolve) => { releaseReviewers = resolve; });
+    const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.includes('api.cloudflare.com') && url.includes('whisper')) {
         return new Response(
@@ -1930,6 +1934,20 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         });
       }
       if (url.includes('integrate.api.nvidia.com')) {
+        const sent = JSON.parse(String(init?.body ?? '{}'));
+        const first = String(sent.messages?.[0]?.content || '');
+        if (first.includes('You are a read-only peer reviewer')) {
+          reviewCalls++;
+          expect(sent.tools).toBeUndefined();
+          await waitForDisconnect;
+          return Response.json({
+            choices: [{ message: { content: first.includes('implementation plan')
+              ? 'Implement a small greeting module.'
+              : 'Verify the exported function and check the patch path.' } }],
+            usage: { total_tokens: 20 },
+          });
+        }
+        coordinatorContext ||= JSON.stringify(sent.messages || []);
         stepCall += 1;
         if (stepCall === 1) {
           // Slow streamed tool-call turn so SSE client disconnects mid-flight!
@@ -2050,6 +2068,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         model_id: 'gemini-4-neon',
         reasoning_effort: 'high',
         user_prompt: 'Create src/hello.ts and an icon',
+        teamwork_mode: true,
         workspace_context: { workspace_name: 'demo-repo', tree_lines: ['package.json'] },
       };
       const startRes = await app.inject({
@@ -2096,9 +2115,16 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         initialChunk += decoder.decode(value, { stream: true });
       }
       expect(initialChunk).toContain('"seq":1');
+      for (let i = 0; i < 30 && reviewCalls < 2; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      // Both independent requests must exist before either can return.
+      const concurrentReviewers = reviewCalls;
       // Drop connection abruptly!
       sseAbort.abort();
       await sseReader.cancel().catch(() => {});
+      releaseReviewers();
+      expect(concurrentReviewers).toBe(2);
 
       // Wait for detached Cloud background execution to finish completely in Postgres
       let completedRun: any = null;
@@ -2146,6 +2172,12 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(kinds).toContain('file_patch');
       expect(kinds).toContain('image_generation_completed');
       expect(kinds).toContain('run_completed');
+      const teamTerminal = syncJson.events.filter((e: any) => e.kind === 'subagent_completed');
+      expect(teamTerminal.map((e: any) => e.payload_json.task_id).sort())
+        .toEqual(['cloud-review-plan', 'cloud-review-verify']);
+      expect(teamTerminal.every((e: any) => e.payload_json.status === 'completed')).toBe(true);
+      expect(coordinatorContext).toContain('Implement a small greeting module.');
+      expect(coordinatorContext).toContain('Verify the exported function');
       expect(syncJson.messages.some((m: any) => m.role === 'assistant' && m.content.includes('Cloud task finished'))).toBe(true);
 
       // Acknowledge patch applied locally
@@ -3543,6 +3575,8 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     const { signWorkerRequest } = await import('../src/workerBridge.js');
     const db = await createDatabase();
     let capturedDispatchPayload: any = null;
+    let workerReviewCalls = 0;
+    const workerContexts: string[] = [];
     const workerFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.endsWith('/v1/worker/runs/dispatch')) {
@@ -3553,6 +3587,19 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         );
       }
       if (url.startsWith('https://integrate.api.nvidia.com/v1')) {
+        const sent = JSON.parse(String(init?.body ?? '{}'));
+        const first = String(sent.messages?.[0]?.content || '');
+        if (first.includes('You are a read-only peer reviewer')) {
+          workerReviewCalls++;
+          expect(sent.tools).toBeUndefined();
+          return Response.json({
+            choices: [{ message: { content: first.includes('implementation plan')
+              ? 'Inspect workspace files in bounded groups.'
+              : 'Verify UTF-8 byte limits and unchanged source.' } }],
+            usage: { total_tokens: 20 },
+          });
+        }
+        workerContexts.push(JSON.stringify(sent.messages || []));
         const enc = new TextEncoder();
         const stream = new ReadableStream({
           start(controller) {
@@ -3604,6 +3651,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         idempotency_key: 'idem_big_ws_1',
         model_id: 'gemini-4-kripton',
         user_prompt: 'Inspect big workspace',
+        teamwork_mode: true,
         workspace_context: {
           workspace_name: 'big-repo',
           tree_lines: ['src/a.ts', 'src/b.ts', 'src/c.ts'],
@@ -3655,9 +3703,23 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(turnRes.statusCode).toBe(200);
       expect(turnRes.json().content).toBe('Done!');
       expect(turnRes.json().reasoning).toContain('check plan');
+      const replayedTurn = await app.inject({
+        method: 'POST',
+        url: turnPath,
+        headers: {
+          'Content-Type': 'application/json',
+          ...signWorkerRequest('sec_wave1_test', 'POST', turnPath, JSON.stringify(turnBody)),
+        },
+        payload: turnBody,
+      });
+      expect(replayedTurn.statusCode).toBe(200);
+      expect(workerReviewCalls).toBe(2);
+      expect(workerContexts).toHaveLength(2);
+      expect(workerContexts.every((ctx) =>
+        ctx.includes('Inspect workspace files in bounded groups.') && ctx.includes('Verify UTF-8 byte limits'))).toBe(true);
 
       const compPath = `/v1/internal/worker/runs/${runId}/complete`;
-      const compBody = { final_text: 'Done!', total_tokens: 150, pending_patches: [] };
+      const compBody = { final_text: 'Done!', total_tokens: 300, pending_patches: [] };
       const compRes = await app.inject({
         method: 'POST',
         url: compPath,
@@ -3674,7 +3736,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         url: '/v1/account/quota',
         headers: proofHeaders(auth, 'GET', '/v1/account/quota'),
       });
-      expect(qAfter.json().tokens_used_today).toBe(150);
+      expect(qAfter.json().tokens_used_today).toBe(340);
 
       // Prod gate on /v1/auth/pkce/authorize
       const prevNodeEnv = process.env.NODE_ENV;

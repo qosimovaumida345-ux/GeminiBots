@@ -372,13 +372,15 @@ export function parseComposerSlashModes(
   let sawPlan = false;
   let sawExecuteFlag = false;
 
+  // Pasted documentation can mention /cloud or /full. Only leading commands change scope.
+  let inCommandPrefix = true;
   const keptLines: string[] = [];
   for (const line of rawText.split(/\r?\n/)) {
     const keptWords: string[] = [];
     for (const tok of line.split(/\s+/)) {
       if (!tok) continue;
       const lower = tok.toLowerCase();
-      if (KNOWN_SLASH_SET.has(lower)) {
+      if (inCommandPrefix && KNOWN_SLASH_SET.has(lower)) {
         out.matchedTokens.push(lower);
         if (lower === '/plan') {
           sawPlan = true;
@@ -427,6 +429,7 @@ export function parseComposerSlashModes(
           out.permissionProfile = 'ask_every_time';
         }
       } else {
+        inCommandPrefix = false;
         keptWords.push(tok);
       }
     }
@@ -869,6 +872,8 @@ export function App() {
   const [cloudRunsList, setCloudRunsList] = useState<CloudRunLink[]>([]);
   const cloudRunsListRef = useRef<CloudRunLink[]>([]);
   cloudRunsListRef.current = cloudRunsList;
+  // An SSE terminal frame may arrive before POST resolution or the next Cloud sync.
+  const finishedRunIdsRef = useRef(new Set<string>());
   const cloudLinkedRunIdsRef = useRef<Set<string>>(new Set());
   const cloudAttachInFlightRef = useRef<Set<string>>(new Set());
   const [cloudSyncing, setCloudSyncing] = useState(false);
@@ -1784,7 +1789,12 @@ export function App() {
         ? res.report.completed_runs.map(String)
         : [];
       const completedCount = completedRunIds.length;
-      if (eventsSynced > 0 || completedCount > 0) {
+      // A background bridge may already have consumed the final event.
+      const terminalLink = res?.cloud_runs?.some(
+        (r) => r.local_run_id === activeRunIdByConvRef.current[activeConvIdRef.current] &&
+          ['completed', 'failed', 'canceled'].includes(r.status),
+      );
+      if (eventsSynced > 0 || completedCount > 0 || terminalLink) {
         const cid = activeConvIdRef.current;
         if (cid) {
           const activeId = activeRunIdByConvRef.current[cid];
@@ -1956,7 +1966,9 @@ export function App() {
         r.conversation_id === activeConvId &&
         (r.status === 'running' || r.status === 'reconnecting'),
     );
-    if (!activeCloudLink) return;
+    if (!activeCloudLink || finishedRunIdsRef.current.has(activeCloudLink.local_run_id)) return;
+    const currentRun = activeRunIdByConvRef.current[activeConvId];
+    if (currentRun && currentRun !== activeCloudLink.local_run_id) return;
     cloudLinkedRunIdsRef.current.add(activeCloudLink.local_run_id);
     if (!activeRunIdByConvRef.current[activeConvId]) {
       setActiveRunIdForConv(activeConvId, activeCloudLink.local_run_id);
@@ -1965,7 +1977,7 @@ export function App() {
         text:
           activeCloudLink.status === 'reconnecting'
             ? 'Reconnecting to Cloud task — auto-syncing...'
-            : 'Running persistently in Cloud — safe to disconnect',
+            : 'Cloud accepted this task. Results sync when you reconnect.',
       });
     }
     const attachKey = `${activeConvId}:${activeCloudLink.local_run_id}`;
@@ -3077,6 +3089,13 @@ export function App() {
     wsRootSnapshot: string | null,
     previewText?: string,
   ) => {
+    const finished = finishedRunIdsRef.current;
+    if (finished.has(runId)) return;
+    finished.add(runId);
+    if (finished.size > 256) finished.delete(finished.values().next().value!);
+    cloudLinkedRunIdsRef.current.delete(runId);
+    const currentStream = sseRunIdByConvRef.current.get(targetConvId);
+    if (currentStream && currentStream !== runId) return;
     backgroundRunsRef.current.delete(targetConvId);
     setPendingApprovalForConv(targetConvId, null);
     setPendingHandoverForConv(targetConvId, null);
@@ -3172,6 +3191,12 @@ export function App() {
 
     const isForeground = activeConvIdRef.current === targetConvId;
     if (isForeground) {
+      setConvBadgeMap((prev) => {
+        if (!prev[targetConvId]) return prev;
+        const next = { ...prev };
+        delete next[targetConvId];
+        return next;
+      });
       if (statusKind === 'completed') {
         setJustFinishedHappy(true);
         if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
@@ -3233,6 +3258,7 @@ export function App() {
     setLastRunIdForConv(targetConvId, runId);
 
     const unsub = apiClient.subscribeRunEvents(runId, lastSeq, (ev: RunEvent) => {
+      if (sseRunIdByConvRef.current.get(targetConvId) !== runId || finishedRunIdsRef.current.has(runId)) return;
       const evSeq = Number(ev.seq || 0);
       const prevSeq = lastSeqByRunRef.current.get(runId) ?? 0;
       if (evSeq > prevSeq) {
@@ -3494,7 +3520,7 @@ export function App() {
         setRunStatusForConv(targetConvId, (cur) => ({
           ...cur,
           state: 'running',
-          text: String(ev.summary || 'Running persistently in Cloud — safe to disconnect'),
+          text: String(ev.summary || 'Cloud accepted this task. Results sync when you reconnect.'),
         }));
         void refreshCloudRuns(apiClient);
       } else if (ev.kind === 'step_heartbeat') {
@@ -3530,7 +3556,7 @@ export function App() {
         setRunStatusForConv(targetConvId, (cur) => ({
           ...cur,
           state: 'running',
-          text: String(ev.summary || 'Offline — task continues in Cloud & auto-syncs on reconnect'),
+          text: String(ev.summary || 'Cloud connection interrupted. Checking status on reconnect.'),
         }));
         void refreshCloudRuns(apiClient);
       } else if (ev.kind === 'file_patch') {
@@ -4500,7 +4526,11 @@ export function App() {
         );
       }
     });
-    sseUnsubsByConvRef.current.set(targetConvId, unsub);
+    if (sseRunIdByConvRef.current.get(targetConvId) === runId) {
+      sseUnsubsByConvRef.current.set(targetConvId, unsub);
+    } else {
+      unsub();
+    }
   };
 
   const handleCancelQueuedRun = async (runId: string, targetConvId = activeConvIdRef.current) => {
@@ -4602,6 +4632,11 @@ export function App() {
       return;
     }
     if (!isAndroidMobile && /^\/(?:computer|browser)(?:\s|$)/i.test(trimmedDraft)) {
+      if (cloudMode || /^(?:\/\S+\s+)+\/cloud(?:\s|$)/i.test(trimmedDraft)) {
+        setRunStatusState('error');
+        setRunStatusText(t('composer.cloudDesktopConflict'));
+        return;
+      }
       const prompt = trimmedDraft.replace(/^\/(?:computer|browser)\s*/i, '');
       setCurrentDraft('');
       await handleOpenSkydiveApp(prompt);
@@ -4621,7 +4656,7 @@ export function App() {
       setExecutionMode('execute');
       setRunStatusText(
         !cloudMode
-          ? 'Cloud Mode active — task continues on Cloud even if offline'
+          ? 'Cloud selected. Wait for the server to accept the task before disconnecting.'
           : 'Cloud Mode turned off — running locally',
       );
       window.setTimeout(() => composerInputRef.current?.focus(), 20);
@@ -4667,6 +4702,11 @@ export function App() {
       autoVerify,
     });
 
+    if (parsed.cloudMode && (parsed.browserMode || parsed.computerMode)) {
+      setRunStatusState('error');
+      setRunStatusText(t('composer.cloudDesktopConflict'));
+      return;
+    }
     if (!isAndroidMobile && (parsed.browserMode || parsed.computerMode)) {
       setCurrentDraft('');
       await handleOpenSkydiveApp(parsed.cleanedPrompt);
@@ -5012,6 +5052,7 @@ export function App() {
           }
         }
 
+        if (finishedRunIdsRef.current.has(res.run_id)) return;
         setActiveRunIdForConv(resolvedConvId, res.run_id);
         setLastRunIdForConv(resolvedConvId, res.run_id);
         if (!sseRunIdByConvRef.current.has(resolvedConvId) || sseRunIdByConvRef.current.get(resolvedConvId) !== res.run_id) {
@@ -5059,8 +5100,17 @@ export function App() {
     const convId = activeConvIdRef.current;
     const stoppingRunId = activeRunIdByConvRef.current[convId] || activeRunId;
     if (!client || !stoppingRunId) return;
+    try {
+      await client.req(`/api/runs/${stoppingRunId}/cancel`, { method: 'POST' });
+    } catch {
+      if (!finishedRunIdsRef.current.has(stoppingRunId)) {
+        setRunStatusForConv(convId, (cur) => ({ ...cur, text: 'Stop not confirmed. Reconnecting to check task status…' }));
+        void triggerCloudSync(client, true);
+      }
+      return;
+    }
+    if (finishedRunIdsRef.current.has(stoppingRunId)) return;
     cloudLinkedRunIdsRef.current.delete(stoppingRunId);
-    await client.req(`/api/runs/${stoppingRunId}/cancel`, { method: 'POST' }).catch(() => {});
     setImageJobsForConv(convId, (prev) => {
       const next: Record<string, ActiveImageGenerationJob> = {};
       for (const [k, v] of Object.entries(prev)) {
@@ -8036,6 +8086,8 @@ export function App() {
                                         const askedGoal =
                                           rawAskedGoal.length > 160 ? `${rawAskedGoal.slice(0, 157)}...` : rawAskedGoal;
                                         const joinText = rep.joined_notice || `${targetName} joined the conversation`;
+                                        const stopped = ['running', 'canceled', 'cancelled', 'stopped'].includes(rep.status || '');
+                                        const failed = rep.status === 'failed';
                                         const reportBody = sanitizeDisplayError(rep.report || rep.summary || '');
                                         const matchedBot = bots.find(
                                           (b) =>
@@ -8081,8 +8133,8 @@ export function App() {
                                                   </span>
                                                 )}
                                               </div>
-                                              <span className="badge ok" style={{ flexShrink: 0 }}>
-                                                {rep.rounds && rep.rounds > 1 ? `Reported (Rev #${rep.rounds})` : 'Reported'}
+                                              <span className={stopped || failed ? 'badge' : 'badge ok'} style={{ flexShrink: 0 }}>
+                                                {stopped ? 'Stopped' : failed ? 'Failed' : rep.rounds && rep.rounds > 1 ? `Reported (Rev #${rep.rounds})` : 'Reported'}
                                               </span>
                                             </div>
                                             {Array.isArray(rep.changed_files) && rep.changed_files.length > 0 && (
@@ -8380,8 +8432,8 @@ export function App() {
                         const convCloudRuns = cloudRunsList.filter(
                           (r) => !activeConvId || r.conversation_id === activeConvId,
                         );
-                        const reconnectingRun = convCloudRuns.find((r) => r.status === 'reconnecting');
-                        const runningCloudRun = convCloudRuns.find((r) => r.status === 'running');
+                        const reconnectingRun = convCloudRuns.find((r) => !finishedRunIdsRef.current.has(r.local_run_id) && r.status === 'reconnecting');
+                        const runningCloudRun = convCloudRuns.find((r) => !finishedRunIdsRef.current.has(r.local_run_id) && r.status === 'running');
                         const failedCloudRun = convCloudRuns.find(
                           (r) =>
                             r.status === 'failed' &&
@@ -8421,10 +8473,12 @@ export function App() {
                             : failedCloudRun && !runningCloudRun && !reconnectingRun
                               ? `Cloud Run failed: ${sanitizeDisplayError(failedCloudRun.error_message || 'Unknown error')}`
                               : browserOffline || reconnectingRun
-                                ? 'Offline — Cloud task continues on server and auto-syncs on reconnect'
+                                ? runningCloudRun || reconnectingRun
+                                  ? 'Connection interrupted. Cloud status will sync on reconnect.'
+                                  : 'Offline. Local tasks require this PC to stay on.'
                                 : appliedPatchList.length > 0
                                   ? `Running in Cloud (${appliedPatchList.length} edit(s) auto-applied)`
-                                  : 'Running persistently in Cloud — safe to disconnect';
+                                  : 'Cloud accepted this task. Results sync when you reconnect.';
                         return (
                           <div
                             className={`cloud-sync-banner ${browserOffline || reconnectingRun || (failedCloudRun && !runningCloudRun) ? 'offline' : ''}`}
@@ -8681,7 +8735,26 @@ export function App() {
                           <Scale size={11} />
                           <span>{t('composer.council')}</span>
                         </button>
+                        <button
+                          type="button"
+                          className={`mode-switch-pill ${cloudMode ? 'active' : ''}`}
+                          aria-pressed={cloudMode}
+                          data-testid="mode-switch-cloud"
+                          title={t('composer.cloudHelp')}
+                          onClick={() => {
+                            setCloudMode((enabled) => !enabled);
+                            window.setTimeout(() => composerInputRef.current?.focus(), 20);
+                          }}
+                        >
+                          <Cloud size={12} />
+                          <span>{t('composer.cloud')}</span>
+                        </button>
                       </div>
+                      {cloudMode && (
+                        <small className="composer-cloud-note" data-testid="composer-cloud-note">
+                          {t('composer.cloudHelp')}
+                        </small>
+                      )}
 
                       <ChatComposer
                         key={activeConvId}

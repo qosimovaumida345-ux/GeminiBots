@@ -2774,12 +2774,8 @@ async fn cancel_run(
     AxPath(run_id): AxPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    crate::cloud_sync::cancel_linked_cloud_run(&state.db, &run_id).await.map_err(err_resp)?;
     let canceled = state.runs.cancel_run(&run_id).map_err(err_resp)?;
-    let db_cancel = state.db.clone();
-    let rid_cancel = run_id.clone();
-    tokio::spawn(async move {
-        crate::cloud_sync::cancel_cloud_run_best_effort(&db_cancel, &rid_cancel).await;
-    });
     Ok(Json(json!({ "ok": true, "canceled_run_ids": canceled })))
 }
 

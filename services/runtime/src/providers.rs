@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-pub const RUNTIME_USER_AGENT: &str = "GeminiMinisRuntime/1.7.7";
+pub const RUNTIME_USER_AGENT: &str = "GeminiMinisRuntime/1.7.8";
 pub const RUNTIME_ACCEPT_HEADER: &str = "application/json, text/event-stream";
 
 pub(crate) static SHARED_LLM_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -553,7 +553,11 @@ impl CloudRequestError {
             });
 
         let parsed = extract_cloud_error_message(raw_body);
-        let message = if http_status == 429 {
+        let code = if http_status == 413 { "request_too_large".to_string() } else { code };
+        let retryable = http_status != 413 && retryable;
+        let message = if http_status == 413 {
+            "Cloud AI (HTTP 413): Request too large. Shorten the conversation or reduce attachments.".to_string()
+        } else if http_status == 429 {
             let (_, msg) = format_cloud_429_message(raw_body);
             format!("HTTP 429: {msg}")
         } else if http_status == 403 {
@@ -2709,6 +2713,41 @@ fn apply_safe_studio_sampling(
     }
 }
 
+/// A 413 rejects the request before generation. Reduce only generated history,
+/// retaining policy, all user turns, call IDs, tool schemas and current attachments.
+fn compact_rejected_chat(body: &mut Value, original_bytes: usize) -> Option<Vec<u8>> {
+    let messages = body.get_mut("messages")?.as_array_mut()?;
+    let last_user = messages.iter().rposition(|m| m["role"] == "user")?;
+    let last_tool = messages.iter().rposition(|m| m["role"] == "tool");
+    for (i, msg) in messages.iter_mut().enumerate() {
+        let tool = msg["role"] == "tool";
+        let assistant = msg["role"] == "assistant";
+        if !tool && !assistant {
+            continue;
+        }
+        if assistant && i < last_user {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.remove("reasoning_content");
+            }
+        }
+        let limit = if Some(i) == last_tool { 8192 } else if i >= last_user { 4096 } else { 1536 };
+        if let Some(text) = msg["content"].as_str() {
+            if text.len() > limit + 128 {
+                let mut head = limit * 2 / 3;
+                let mut tail = text.len() - limit / 3;
+                while !text.is_char_boundary(head) { head -= 1; }
+                while !text.is_char_boundary(tail) { tail += 1; }
+                msg["content"] = json!(format!(
+                    "{}\n[Earlier output shortened after HTTP 413. Verify omitted details before acting.]\n{}",
+                    &text[..head], &text[tail..]
+                ));
+            }
+        }
+    }
+    let smaller = serde_json::to_vec(body).ok()?;
+    (smaller.len() + 512 < original_bytes).then_some(smaller)
+}
+
 pub async fn chat_completion(
     db: &Database,
     provider_id: &str,
@@ -3893,7 +3932,7 @@ where
                 })
                 .collect();
 
-            let body = build_openai_compat_request_body(
+            let mut body = build_openai_compat_request_body(
                 &effective_kind,
                 &effective_base_url,
                 &effective_model_id,
@@ -3904,7 +3943,8 @@ where
                 &opts,
                 deepdive,
             );
-            let body_bytes = serde_json::to_vec(&body)?;
+            let mut body_bytes = serde_json::to_vec(&body)?;
+            let mut reduced_after_413 = false;
             let mut cloud_jwt_override: Option<String> = None;
             let mut attempt = 0u32;
             let mut refreshed_cloud_auth = false;
@@ -4000,6 +4040,15 @@ where
                 })?;
 
                 let code_u16 = r.status().as_u16();
+                if code_u16 == 413 && effective_kind == "gemini_cloud" && !reduced_after_413 {
+                    if let Some(smaller) = compact_rejected_chat(&mut body, body_bytes.len()) {
+                        body_bytes = smaller;
+                        reduced_after_413 = true;
+                        attempt += 1;
+                        // Re-sign the changed body. Never replay a tool or switch accounts.
+                        continue;
+                    }
+                }
                 if effective_kind == "gemini_cloud" && !refreshed_cloud_auth {
                     if code_u16 == 401 {
                         refreshed_cloud_auth = true;
@@ -4465,6 +4514,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_413_compacts_generated_output_without_losing_user_or_tool_pairs() {
+        let mut body = json!({"messages":[
+            {"role":"system","content":"policy"},
+            {"role":"user","content":"initial task"},
+            {"role":"assistant","content":"old","reasoning_content":"x".repeat(24000)},
+            {"role":"user","content":[{"type":"text","text":"continue"}]},
+            {"role":"assistant","tool_calls":[{"id":"call1"}],"content":null},
+            {"role":"tool","tool_call_id":"call1","content":format!("first{}last","🤝".repeat(8000))}
+        ], "tools":[{"name":"read"}]});
+        let before = body.clone();
+        let size = serde_json::to_vec(&before).unwrap().len();
+        let reduced = compact_rejected_chat(&mut body, size).unwrap();
+        assert!(reduced.len() < size / 2);
+        let output: Value = serde_json::from_slice(&reduced).unwrap();
+        for i in [0,1,3,4] {
+            assert_eq!(output["messages"][i], before["messages"][i]);
+        }
+        assert_eq!(output["tools"], before["tools"]);
+        assert_eq!(output["messages"][5]["tool_call_id"], "call1");
+        let text = output["messages"][5]["content"].as_str().unwrap();
+        assert!(text.starts_with("first") && text.ends_with("last") && text.contains("shortened"));
+        assert!(compact_rejected_chat(&mut body, reduced.len()).is_none());
+        let err = CloudRequestError::from_response(413, &HeaderMap::new(),
+            r#"{"code":"provider_unavailable","retryable":true}"#, None);
+        assert_eq!(err.code, "request_too_large");
+        assert!(!err.retryable && err.message.contains("413"));
+    }
 
     #[test]
     fn filters_non_coding_models_from_coding_catalog() {

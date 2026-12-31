@@ -883,6 +883,7 @@ select:focus-visible {
 
 .composer-textarea {
   width: 100%;
+  field-sizing: content;
   min-height: 48px;
   max-height: 220px;
   resize: none;
@@ -2897,6 +2898,14 @@ select {
   border-color: rgba(56, 189, 248, 0.5);
   background: rgba(14, 165, 233, 0.14);
   color: #7dd3fc;
+}
+
+.composer-cloud-note {
+  display: block;
+  margin: 0 4px 7px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .composer-mode-switches {

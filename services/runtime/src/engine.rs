@@ -2571,7 +2571,7 @@ impl RunManager {
         self.cleanup_stream_buffers(run_id);
         self.drain_steering_notes(run_id);
         self.harness.clear_run_tool_registry(run_id);
-        self.teams.cleanup_run(run_id);
+        self.teams.cleanup_run(&self.db, &self.event_bus, run_id);
         if let Ok(mut tm) = self.run_telemetry.lock() {
             tm.remove(run_id);
         }
@@ -2761,6 +2761,7 @@ impl RunManager {
             }
         }
         for id in &canceled_ids {
+            self.teams.cleanup_run(&self.db, &self.event_bus, id);
             let _ = self.emit_event(
                 id,
                 "run_canceled",
@@ -10296,13 +10297,6 @@ impl RunManager {
                     let wait_for = args.get("wait_for").and_then(|v| v.as_str()).unwrap_or("any");
                     let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(45_000);
                     let res = self.teams.wait_for_team(run_id, wait_for, timeout_ms, cancel_rx).await?;
-                    if let Some(arr) = res.get("members").and_then(|v| v.as_array()) {
-                        for item in arr {
-                            if item.get("status").and_then(|v| v.as_str()) == Some("completed") {
-                                self.record_worker_report(run_id, item);
-                            }
-                        }
-                    }
                     (serde_json::to_string_pretty(&res)?, None, None)
                 }
                 "agent_team_send" => {
@@ -13281,7 +13275,7 @@ impl RunManager {
                 }
                 self.drain_steering_notes(&run_id);
                 self.harness.clear_run_tool_registry(&run_id);
-                self.teams.cleanup_run(&run_id);
+                self.teams.cleanup_run(&self.db, &self.event_bus, &run_id);
                 self.run_telemetry.lock().unwrap().remove(&run_id);
                 return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
             }
@@ -14156,7 +14150,7 @@ impl RunManager {
                     self.flush_stream_deltas(&run_id, Some(&bot_name));
                     self.cleanup_stream_buffers(&run_id);
                     self.harness.clear_run_tool_registry(&run_id);
-                    self.teams.cleanup_run(&run_id);
+                    self.teams.cleanup_run(&self.db, &self.event_bus, &run_id);
                     let telemetry_err = self.run_telemetry.lock().unwrap().remove(&run_id);
                     self.live_policies.lock().unwrap().remove(&run_id);
                     self.cancel_flags.lock().unwrap().remove(&run_id);
@@ -14603,6 +14597,68 @@ impl RunManager {
                         tool_calls: None,
                     });
                     continue;
+                }
+                if step + 1 < max_steps
+                    && !matches!(step_live_mode, ExecutionMode::PlanOnly)
+                    && (self.teams.has_active_workers(&run_id)
+                        || self.teams.has_unread_reports(&run_id))
+                {
+                    // Let the workers finish before accepting a premature coordinator reply.
+                    // Only request another model turn after this bounded wait has new information.
+                    let mut team_update = Value::Null;
+                    for _ in 0..4 {
+                        let Ok(update) = self
+                            .teams
+                            .wait_for_team(&run_id, "any", 90_000, cancel_rx.clone())
+                            .await
+                        else {
+                            break;
+                        };
+                        let has_mail = update["unread_messages"]
+                            .as_array()
+                            .is_some_and(|mail| !mail.is_empty());
+                        if has_mail || update["running_count"].as_u64() == Some(0) {
+                            team_update = update;
+                            break;
+                        }
+                    }
+                    if *cancel_rx.borrow() {
+                        continue;
+                    }
+                    if !team_update.is_null() {
+                        let reports = team_update["unread_messages"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .take(10)
+                            .map(|mail| {
+                                let from = mail["from"].as_str().unwrap_or("Worker");
+                                let body = mail["body"].as_str().unwrap_or_default();
+                                format!("@{from}: {}", body.chars().take(650).collect::<String>())
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        msgs.push(ChatMessagePayload {
+                            role: "assistant".into(),
+                            content: res.content.clone(),
+                            reasoning_content: None,
+                            content_parts: None,
+                            tool_call_id: None,
+                            tool_calls: None,
+                        });
+                        msgs.push(ChatMessagePayload {
+                            role: "user".into(),
+                            content: format!(
+                                "The team reported after your draft. {} workers are still active. Review the results, address any pending questions, and synthesize the verified outcomes.\n{reports}",
+                                team_update["running_count"]
+                            ),
+                            reasoning_content: None,
+                            content_parts: None,
+                            tool_call_id: None,
+                            tool_calls: None,
+                        });
+                        continue;
+                    }
                 }
                 if edited_any_file && !matches!(step_live_mode, ExecutionMode::PlanOnly) {
                     if let Some((is_blocking, gate_msg)) = crate::harness::run_pre_done_stop_gate(
@@ -15497,8 +15553,7 @@ impl RunManager {
         }
 
         self.harness.clear_run_tool_registry(&run_id);
-        let team_reports = self.teams.collect_worker_reports(&run_id);
-        self.teams.cleanup_run(&run_id);
+        let team_reports = self.teams.cleanup_run(&self.db, &self.event_bus, &run_id);
         if final_text.contains("<!-- GOAL_") {
             final_text = final_text
                 .replace("<!-- GOAL_COMPLETE -->", "")

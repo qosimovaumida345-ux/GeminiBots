@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { parseComposerSlashModes } from '../src/App';
+import { extractLiveToolTrace } from '../src/components/ActivityVisualizer';
+import type { RunEvent } from '../src/lib/runtime';
 import { translate } from '../src/lib/i18n';
 import {
   APP_VERSION,
@@ -9,8 +11,8 @@ import {
 } from '../src/lib/runtime';
 
 describe('v1.0.7+ Durable Cloud Runs, Updater Polish & Offline Reconnect Auto-Sync', () => {
-  it('reads APP_VERSION dynamically from package.json (1.7.7) and provides Cloud i18n labels in EN/UZ/RU', () => {
-    expect(APP_VERSION).toBe('1.7.7');
+  it('reads APP_VERSION dynamically from package.json (1.7.8) and provides Cloud i18n labels in EN/UZ/RU', () => {
+    expect(APP_VERSION).toBe('1.7.8');
     expect(
       formatUpdateNotesSummary('# Changelog\n\n## [1.4.2] - 2026-12-14\n### Seamless Update\n- **Fixed**: Clean notes `here`.'),
     ).toBe('Seamless Update · Fixed: Clean notes here.');
@@ -104,5 +106,47 @@ describe('v1.0.7+ Durable Cloud Runs, Updater Polish & Offline Reconnect Auto-Sy
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+describe('team run lifecycle', () => {
+  const event = (run_id: string, kind: RunEvent['kind'], seq: number, id: string): RunEvent => ({
+    run_id, kind, seq, tool_call_id: id, payload: { tool: 'read_file' },
+    agent_id: null, artifact_id: null, summary: 'task', timestamp: '',
+  });
+  it('settles open tools on terminal or inactive runs without inventing success', () => {
+    for (const status of ['run_failed', 'run_canceled', 'run_completed'] as const) {
+      const events = [event('r1', 'tool_started', 1, 'a'), event('r1', status, 2, ''),
+        event('r1', 'tool_started', 1, 'a'), event('r2', 'tool_started', 1, 'a')];
+      expect(extractLiveToolTrace(events).map(s => s.status)).toEqual(['stopped', 'running']);
+      expect(extractLiveToolTrace(events, true).map(s => s.status)).toEqual(['stopped', 'stopped']);
+    }
+  });
+  it('reconciles simultaneous calls by id even when an earlier start has fallen out of the window', () => {
+    const steps = extractLiveToolTrace([event('r', 'tool_started', 2, 'b'), event('r', 'tool_completed', 3, 'a')]);
+    expect(steps.map(s => s.status)).toEqual(['running', 'ok']);
+  });
+  it('keeps quoted commands in the prompt from uploading a workspace or raising permissions', () => {
+    const defaults = {
+      executionMode: 'execute', permissionProfile: 'ask_every_time', goalMode: false,
+      boostMode: false, teamworkMode: false, swarmMode: false, councilMode: false,
+      nightshiftMode: false, browserMode: false, computerMode: false, autoVerify: false,
+    } as const;
+    const text = 'Explain these flags:\n/cloud /full /auto /computer';
+    expect(parseComposerSlashModes('/teamwork ' + text, defaults)).toMatchObject({
+      cloudMode: false, computerMode: false, teamworkMode: true,
+      permissionProfile: 'ask_every_time', cleanedPrompt: text,
+    });
+    expect(parseComposerSlashModes('/teamwork /cloud compare', defaults))
+      .toMatchObject({ cloudMode: true, teamworkMode: true });
+  });
+  it('keeps Teamwork and Cloud independently selectable with the same permission scope', () => {
+    const result = parseComposerSlashModes('/cloud /teamwork review test coverage', {
+      executionMode: 'execute', permissionProfile: 'ask_every_time', goalMode: false,
+      boostMode: false, teamworkMode: false, swarmMode: false, councilMode: false,
+      nightshiftMode: false, browserMode: false, computerMode: false, autoVerify: false,
+    });
+    expect(result).toMatchObject({ cloudMode: true, teamworkMode: true, permissionProfile: 'ask_every_time',
+      cleanedPrompt: 'review test coverage' });
   });
 });

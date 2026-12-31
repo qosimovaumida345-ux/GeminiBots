@@ -4,7 +4,7 @@ use chrono::Utc;
 use futures::StreamExt;
 use regex::Regex;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -878,13 +878,14 @@ pub fn start_cloud_run_from_local(
             .map(|s| s.to_string());
 
         let now = Utc::now().to_rfc3339();
-        if let Ok(conn) = db.conn.lock() {
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO cloud_run_links(
+        let persisted = db.conn.lock().ok().and_then(|conn| {
+            conn.execute(
+                "INSERT INTO cloud_run_links(
                     local_run_id, cloud_run_id, conversation_id, cloud_conversation_id,
                     workspace_root, bot_id, bot_name, last_synced_seq, status,
                     permission_profile, pending_patches_json, created_at, updated_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,0,'running',?8,'[]',?9,?9)",
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,0,'running',?8,'[]',?9,?9)
+                 ON CONFLICT(local_run_id) DO NOTHING",
                 params![
                     local_run_id,
                     cloud_run_id,
@@ -896,7 +897,22 @@ pub fn start_cloud_run_from_local(
                     args.permission_profile,
                     now
                 ],
-            );
+            ).ok()?;
+            conn.query_row(
+                "SELECT r.status FROM runs r JOIN cloud_run_links c ON c.local_run_id = r.id
+                 WHERE r.id = ?1 AND c.cloud_run_id = ?2",
+                params![local_run_id, cloud_run_id], |r| r.get::<_, String>(0),
+            ).ok()
+        });
+        let Some(local_status) = persisted else {
+            mark_local_run_failed(&db, &runs, &local_run_id, &bot_name,
+                "Cloud accepted the task but the local link could not be saved. Check Cloud Runs before retrying.");
+            return;
+        };
+        if local_status == "canceled" {
+            // The user may have stopped the task while the initial POST was in flight.
+            let _ = cancel_linked_cloud_run(&db, &local_run_id).await;
+            return;
         }
 
         let _ = runs.emit_event(
@@ -905,7 +921,7 @@ pub fn start_cloud_run_from_local(
             Some(&bot_name),
             None,
             &format!(
-                "Running persistently in Cloud ({cloud_run_id}) with {loaded_files_count} source files"
+                "Cloud accepted this task with {loaded_files_count} source files. Results sync on reconnect."
             ),
             None,
             json!({
@@ -1153,7 +1169,7 @@ async fn bridge_cloud_sse_until_disconnect(
             local_run_id,
             cloud_run_id,
             bot_name,
-            "Connection dropped — task continues in Cloud and will auto-sync on reconnect",
+            "Cloud connection dropped. Status will sync on reconnect.",
         );
     }
 
@@ -1170,11 +1186,14 @@ fn mark_link_reconnecting(
 ) {
     let now = Utc::now().to_rfc3339();
     if let Ok(conn) = db.conn.lock() {
-        let _ = conn.execute(
+        let updated = conn.execute(
             "UPDATE cloud_run_links SET status = 'reconnecting', error_message = ?2, updated_at = ?3
              WHERE cloud_run_id = ?1 AND status NOT IN ('completed','failed','canceled')",
             params![cloud_run_id, reason, now],
         );
+        if !matches!(updated, Ok(1)) {
+            return;
+        }
     }
     let _ = runs.emit_event(
         local_run_id,
@@ -1511,10 +1530,28 @@ pub fn process_cloud_event(
     let mut is_terminal = false;
     let now = Utc::now().to_rfc3339();
 
+    // Polling and SSE can overlap during reconnect. A late frame must never
+    // re-open a finished run, reapply its patches or duplicate a completed turn.
+    {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        let link = conn.query_row(
+            "SELECT status, last_synced_seq FROM cloud_run_links WHERE local_run_id = ?1 AND cloud_run_id = ?2",
+            params![local_run_id, cloud_run_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        ).optional()?;
+        if let Some((status, cursor)) = link {
+            if matches!(status.as_str(), "completed" | "failed" | "canceled") {
+                return Ok(true);
+            }
+            if seq > 0 && seq <= cursor {
+                return Ok(false);
+            }
+        }
+    }
     if !matches!(kind, "run_completed" | "run_failed" | "run_canceled") {
         if let Ok(conn) = db.conn.lock() {
             let _ = conn.execute(
-                "UPDATE runs SET status = 'running', ended_at = NULL, error_message = NULL WHERE id = ?1 AND status IN ('canceled', 'interrupted')",
+                "UPDATE runs SET status = 'running', ended_at = NULL, error_message = NULL WHERE id = ?1 AND status = 'interrupted'",
                 params![local_run_id],
             );
             let _ = conn.execute(
@@ -1898,13 +1935,13 @@ pub async fn sync_pending_cloud_runs_with_base(
         };
 
         if body.get("found").and_then(|v| v.as_bool()) == Some(false) {
-            let now = Utc::now().to_rfc3339();
-            if let Ok(conn) = db.conn.lock() {
-                let _ = conn.execute(
-                    "UPDATE cloud_run_links SET status = 'failed', error_message = 'Cloud run not found on server', updated_at = ?2 WHERE cloud_run_id = ?1",
-                    params![link.cloud_run_id, now],
-                );
-            }
+            process_cloud_event(
+                db, runs_opt.map(|r| r.as_ref()), &link.local_run_id, &link.cloud_run_id,
+                &link.conversation_id, link.bot_id.as_deref(), link.bot_name.as_deref().unwrap_or("Gemini"),
+                &json!({"kind": "run_failed", "seq": link.last_synced_seq + 1,
+                    "summary": "Cloud run not found on server", "payload": {"cloud_run": true}}),
+            )?;
+            report.completed_runs.push(link.local_run_id.clone());
             continue;
         }
 
@@ -1961,7 +1998,7 @@ pub async fn sync_pending_cloud_runs_with_base(
                         "cloud_run": true,
                     }
                 });
-                let _ = process_cloud_event(
+                process_cloud_event(
                     db,
                     runs_opt.map(|r| r.as_ref()),
                     &link.local_run_id,
@@ -1970,7 +2007,7 @@ pub async fn sync_pending_cloud_runs_with_base(
                     link.bot_id.as_deref(),
                     bot_name,
                     &synth,
-                );
+                )?;
                 report.completed_runs.push(link.local_run_id.clone());
             } else if !saw_term && (remote_status == "failed" || remote_status == "canceled") {
                 let kind = if remote_status == "canceled" { "run_canceled" } else { "run_failed" };
@@ -1984,7 +2021,7 @@ pub async fn sync_pending_cloud_runs_with_base(
                     "summary": err_msg,
                     "payload": { "error": err_msg, "cloud_run": true }
                 });
-                let _ = process_cloud_event(
+                process_cloud_event(
                     db,
                     runs_opt.map(|r| r.as_ref()),
                     &link.local_run_id,
@@ -1993,8 +2030,9 @@ pub async fn sync_pending_cloud_runs_with_base(
                     link.bot_id.as_deref(),
                     bot_name,
                     &synth,
-                );
+                )?;
                 report.completed_runs.push(link.local_run_id.clone());
+            } else if !saw_term && remote_status == "running" {
                 if let Ok(conn) = db.conn.lock() {
                     let now_ok = Utc::now().to_rfc3339();
                     let _ = conn.execute(
@@ -2002,7 +2040,7 @@ pub async fn sync_pending_cloud_runs_with_base(
                         params![link.cloud_run_id, now_ok],
                     );
                     let _ = conn.execute(
-                        "UPDATE runs SET status = 'running', ended_at = NULL, error_message = NULL WHERE id = ?1 AND status IN ('canceled', 'interrupted')",
+                        "UPDATE runs SET status = 'running', ended_at = NULL, error_message = NULL WHERE id = ?1 AND status = 'interrupted'",
                         params![link.local_run_id],
                     );
                 }
@@ -2251,43 +2289,46 @@ pub fn spawn_cloud_sync_loop(db: Arc<Database>, runs: Arc<RunManager>) {
     }
 }
 
-pub async fn cancel_cloud_run_best_effort(db: &Database, local_run_id: &str) {
-    let cloud_id: Option<String> = {
-        let Ok(conn) = db.conn.lock() else {
-            return;
-        };
+fn check_cloud_cancel_response(body: &Value) -> Result<()> {
+    if body["ok"] != true || body["status"] != "canceled" {
+        return Err(anyhow!("Cloud did not confirm cancellation. Sync to check the final status."));
+    }
+    Ok(())
+}
+
+/// Cancel on the owning server first. A failed HTTP request must leave the link
+/// eligible for reconciliation rather than falsely claiming the remote job stopped.
+pub async fn cancel_linked_cloud_run(db: &Database, local_run_id: &str) -> Result<()> {
+    let cloud_run_id: Option<String> = {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
         conn.query_row(
-            "SELECT cloud_run_id FROM cloud_run_links WHERE local_run_id = ?1 LIMIT 1",
-            params![local_run_id],
-            |r| r.get(0),
-        )
-        .ok()
+            "SELECT cloud_run_id FROM cloud_run_links WHERE local_run_id = ?1 AND status IN ('running','reconnecting')",
+            params![local_run_id], |r| r.get(0),
+        ).optional()?
     };
-    let Some(cloud_run_id) = cloud_id else {
-        return;
+    let Some(cloud_run_id) = cloud_run_id else {
+        return Ok(());
     };
-    let Ok(token) = ensure_cloud_access_token(db).await else {
-        return;
-    };
-    let Ok(client) = build_cloud_http_client(10) else {
-        return;
-    };
+    let token = ensure_cloud_access_token(db).await?;
+    let client = build_cloud_http_client(10)?;
     let cancel_path = format!("/v1/ai/runs/{}/cancel", cloud_run_id);
     let url = format!("{}{}", cloud_base_url().trim_end_matches('/'), cancel_path);
     let proof_headers = build_cloud_proof_headers(db, "POST", &cancel_path, b"");
-    let _ = client
-        .post(&url)
+    let resp = client.post(&url)
         .headers(proof_headers)
         .header(AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await;
-    if let Ok(conn) = db.conn.lock() {
-        let now = Utc::now().to_rfc3339();
-        let _ = conn.execute(
-            "UPDATE cloud_run_links SET status = 'canceled', updated_at = ?2 WHERE cloud_run_id = ?1",
-            params![cloud_run_id, now],
-        );
+        .send().await.map_err(|_| anyhow!("Cloud stop request could not be delivered"))?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("Cloud stop not confirmed (HTTP {})", resp.status().as_u16()));
     }
+    check_cloud_cancel_response(&resp.json::<Value>().await?)?;
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    conn.execute(
+        "UPDATE cloud_run_links SET status = 'canceled', updated_at = ?2
+         WHERE cloud_run_id = ?1 AND status IN ('running','reconnecting')",
+        params![cloud_run_id, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
 }
 
 pub async fn apply_cloud_patches(
@@ -2599,6 +2640,14 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn cancellation_requires_server_confirmation() {
+        assert!(check_cloud_cancel_response(&json!({"ok":true,"status":"canceled"})).is_ok());
+        for reply in [json!({"ok":true,"status":"completed"}), json!({"ok":true}), json!({"ok":false,"status":"canceled"})] {
+            assert!(check_cloud_cancel_response(&reply).is_err());
+        }
+    }
+
+    #[test]
     fn sanitize_workspace_rel_path_rejects_traversal_and_absolute() {
         let dir = tempdir().unwrap();
         assert!(sanitize_workspace_rel_path(dir.path(), "../secret.txt").is_err());
@@ -2734,6 +2783,11 @@ mod tests {
         assert_eq!(report.synced_events, 3);
         assert_eq!(report.completed_runs, vec!["run_local_1".to_string()]);
 
+        let late = json!({"kind":"run_failed","seq":99,"summary":"Late duplicate"});
+        assert!(process_cloud_event(&db, None, "run_local_1", "crun_mock_99", "conv_1",
+            None, "Gemini", &late).unwrap());
+        assert_eq!(load_cloud_run_links(&db, None).unwrap()[0].status, "completed");
+
         // Verify local SQLite received the assistant message + local materialized image
         let (msg_content, imgs_json): (String, String) = {
             let conn = db.conn.lock().unwrap();
@@ -2759,6 +2813,21 @@ mod tests {
         assert_eq!(apply_res["applied_paths"], json!(["src/hello.txt"]));
         let written = std::fs::read_to_string(ws_dir.join("src/hello.txt")).unwrap();
         assert_eq!(written, "hello cloud v1.0.7\n");
+
+        // A canceled job and a late SSE frame racing with a poll must stay terminal.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("UPDATE runs SET status='canceled' WHERE id='run_local_1'", []).unwrap();
+            conn.execute("UPDATE cloud_run_links SET status='canceled' WHERE local_run_id='run_local_1'", []).unwrap();
+        }
+        let late_progress = json!({"kind":"subagent_started","seq":101,"payload":{"status":"running"}});
+        assert!(process_cloud_event(&db, None, "run_local_1", "crun_mock_99", "conv_1",
+            None, "Gemini", &late_progress).unwrap());
+        assert!(load_pending_sync_links(&db).unwrap().is_empty());
+        let status: String = db.conn.lock().unwrap().query_row(
+            "SELECT status FROM runs WHERE id='run_local_1'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(status, "canceled");
     }
 
     #[test]

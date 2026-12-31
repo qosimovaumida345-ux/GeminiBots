@@ -40,26 +40,33 @@ export interface ToolTraceStep {
   detail: string;
   command?: string;
   target?: string;
-  status: 'running' | 'ok' | 'error';
+  status: 'running' | 'ok' | 'error' | 'stopped';
   exit_code?: number | null;
   output_preview?: string;
 }
 
-export function extractLiveToolTrace(recentEvents: RunEvent[]): ToolTraceStep[] {
+export function extractLiveToolTrace(recentEvents: RunEvent[], inactive = false): ToolTraceStep[] {
+  const ended = new Set<string>();
+  const stepRuns: string[] = [];
   const steps: ToolTraceStep[] = [];
   const byCallId = new Map<string, number>();
 
   for (const ev of recentEvents) {
+    if (ended.has(ev.run_id)) continue;
+    if (ev.kind === 'run_completed' || ev.kind === 'run_canceled' || ev.kind === 'run_failed') {
+      ended.add(ev.run_id);
+      continue;
+    }
     if (ev.kind === 'tool_output_delta') {
       const p = (ev.payload || {}) as Record<string, any>;
       const callId = String(p.tool_call_id || ev.tool_call_id || '').trim();
       const tool = String(p.tool || 'terminal_exec');
       const deltaLine = String(p.line || ev.summary || '').trimEnd();
       if (!deltaLine) continue;
-      let matchIdx = callId && byCallId.has(callId) ? (byCallId.get(callId) as number) : -1;
-      if (matchIdx < 0) {
+      let matchIdx = callId && byCallId.has(ev.run_id + ':' + callId) ? (byCallId.get(ev.run_id + ':' + callId) as number) : -1;
+      if (matchIdx < 0 && !callId) {
         for (let i = steps.length - 1; i >= 0; i--) {
-          if (steps[i].status === 'running' && steps[i].tool === tool) {
+          if (stepRuns[i] === ev.run_id && steps[i].status === 'running' && steps[i].tool === tool) {
             matchIdx = i;
             break;
           }
@@ -99,7 +106,10 @@ export function extractLiveToolTrace(recentEvents: RunEvent[]): ToolTraceStep[] 
 
     if (isToolStart) {
       const idx = steps.length;
-      if (callId) byCallId.set(callId, idx);
+      const key = ev.run_id + ':' + callId;
+      if (callId && byCallId.has(key)) continue;
+      if (callId) byCallId.set(key, idx);
+      stepRuns.push(ev.run_id);
       steps.push({
         id: callId || `trace_${ev.seq}_${idx}`,
         tool,
@@ -124,10 +134,10 @@ export function extractLiveToolTrace(recentEvents: RunEvent[]): ToolTraceStep[] 
         .trim()
         .slice(0, 360);
 
-      let matchIdx = callId && byCallId.has(callId) ? (byCallId.get(callId) as number) : -1;
-      if (matchIdx < 0) {
+      let matchIdx = callId && byCallId.has(ev.run_id + ':' + callId) ? (byCallId.get(ev.run_id + ':' + callId) as number) : -1;
+      if (matchIdx < 0 && !callId) {
         for (let i = steps.length - 1; i >= 0; i--) {
-          if (steps[i].status === 'running' && steps[i].tool === tool) {
+          if (stepRuns[i] === ev.run_id && steps[i].status === 'running' && steps[i].tool === tool) {
             matchIdx = i;
             break;
           }
@@ -146,6 +156,7 @@ export function extractLiveToolTrace(recentEvents: RunEvent[]): ToolTraceStep[] 
           output_preview: outputPreview || steps[matchIdx].output_preview,
         };
       } else {
+        stepRuns.push(ev.run_id);
         steps.push({
           id: callId || `trace_${ev.seq}_${steps.length}`,
           tool,
@@ -159,6 +170,9 @@ export function extractLiveToolTrace(recentEvents: RunEvent[]): ToolTraceStep[] 
         });
       }
     }
+  }
+  for (const [i, step] of steps.entries()) {
+    if (step.status === 'running' && (inactive || ended.has(stepRuns[i]))) step.status = 'stopped';
   }
   return steps;
 }
@@ -298,7 +312,7 @@ export const ActivityVisualizer: React.FC<{
   const [traceExpanded, setTraceExpanded] = useState(false);
   const [openOutputs, setOpenOutputs] = useState<Record<string, boolean>>({});
 
-  const traceSteps = useMemo(() => extractLiveToolTrace(recentEvents), [recentEvents]);
+  const traceSteps = useMemo(() => extractLiveToolTrace(recentEvents, state === 'idle' || state === 'error'), [recentEvents, state]);
   const doneSteps = planSteps.filter((s) => s.status === 'done').length;
   const activeStep = planSteps.find((s) => s.status === 'in_progress');
   const resolvedFocus = (focusText && focusText.trim()) || (activeStep?.title ?? '');
@@ -433,6 +447,8 @@ export const ActivityVisualizer: React.FC<{
                   <span className="tool-trace-status">
                     {step.status === 'running' ? (
                       <span className="tool-trace-chip is-running">Running</span>
+                    ) : step.status === 'stopped' ? (
+                      <span className="tool-trace-chip">Stopped</span>
                     ) : step.status === 'error' ? (
                       <span className="tool-trace-chip is-error">
                         {typeof step.exit_code === 'number' ? `exit ${step.exit_code}` : 'Failed'}

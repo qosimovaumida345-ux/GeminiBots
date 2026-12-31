@@ -2,7 +2,16 @@
 
 Windows uchun o'zbek tilidagi agentli dasturlash va Spark & Minis studiyasi.
 
-## DeepDive · Windows 1.7.7
+## Cloud va Teamwork · 1.7.8
+
+1. Chatda **Cloud** va **Teamwork** tugmalarini yoqing yoki xabarni `/cloud /teamwork` bilan boshlang. Masalan, `/cloud /teamwork Ruxsatlar tekshiruvini ko‘rib chiq va regressiya testlari rejasini tuz`.
+2. Cloud tanlangan loyiha kontekstini serverga yuboradi. Avval qaysi papka tanlanganini tekshiring. Rejim buyruqlari xabar boshida ishlaydi. Matn ichida keltirilgan buyruq ruxsatlarni o‘zgartirmaydi.
+3. **Cloud accepted** tasdig‘ini kuting. Faqat server qabul qilgan vazifa kompyuter o‘chganida ham bulutda ishlashi mumkin. Tarmoqqa qaytganda natijalar sinxronlanadi. Oddiy chatda bulut modeli tanlangani vazifa serverga topshirilganini bildirmaydi.
+4. 1.7.8 serverida Cloud Teamwork ikkita tahlilchini parallel chaqiradi. Biri reja tuzadi, ikkinchisi tekshiruvlarni taklif qiladi. Ular mustaqil fayl yozmaydi. Amallarni mavjud ruxsatlar bilan bosh agent bajaradi. Har bir tahlilchi model limitidan foydalanadi. Kvota, xizmat uzilishi yoki tasdiq talabi ishni to‘xtatishi mumkin.
+
+Windows oynalari, lokal brauzer va DeepDive boshqaruvi uchun kompyuter yoqilgan bo‘lishi kerak.
+
+## DeepDive · Windows 1.7.8
 
 Mikrofon o‘chiq bo‘lsa, **Ask DeepDive** maydoniga buyruq yozib Enter bosing. Birinchi so‘rovda ruxsatni ko‘rib chiqing. Quyidagi amallar uchun butun ish stolini tanlang.
 

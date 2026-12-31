@@ -143,7 +143,7 @@ function readCloudServiceVersion(): string {
   } catch {
     // Fallback when deployed outside the monorepo root
   }
-  return '1.7.7';
+  return '1.7.8';
 }
 
 const CLOUD_SERVICE_VERSION = readCloudServiceVersion();
@@ -956,6 +956,11 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         clientStatus = 499;
         retryable = false;
         errorMessage = 'Request was canceled by client.';
+      } else if (status === 413) {
+        errorCode = 'request_too_large';
+        clientStatus = 413;
+        retryable = false;
+        errorMessage = providerFailureMessage(413);
       } else if (dispatch.errorCode === 'all_providers_cooldown') {
         errorCode = 'all_providers_cooldown';
         clientStatus = status === 503 ? 503 : 429;

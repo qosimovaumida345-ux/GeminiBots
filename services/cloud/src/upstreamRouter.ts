@@ -599,6 +599,7 @@ export function isDailyQuotaExhausted(errorText: string): boolean {
 }
 
 export type CloudChatErrorCode =
+  | 'request_too_large'
   | 'quota_exceeded'
   | 'deepdive_quota_exceeded'
   | 'provider_rate_limited'
@@ -1392,6 +1393,7 @@ function shouldFailoverStatus(
 }
 
 export function providerFailureMessage(status: number, detail = ''): string {
+  if (status === 413) return 'Request too large (HTTP 413). Shorten the conversation or reduce attachments.';
   if (status === 429) return 'AI providers are rate limited (429). Retry in a minute.';
   if ([401, 402, 403].includes(status)) return 'Cloud AI provider access denied (' + status + '). Check provider access in Admin.';
   if (status === 404) return 'No available AI model route (404). Check model routing in Admin.';
@@ -2165,7 +2167,7 @@ export async function dispatchMultiProviderChat(params: {
                   headers: {
                     'x-goog-api-key': apiKey,
                     'Content-Type': 'application/json',
-                    'User-Agent': 'GeminiMinisCloud/1.7.7',
+                    'User-Agent': 'GeminiMinisCloud/1.7.8',
                     Accept: 'application/json, text/event-stream',
                   },
                   body: bodyText,
@@ -2199,7 +2201,7 @@ export async function dispatchMultiProviderChat(params: {
                 headers: {
                   Authorization: `Bearer ${apiKey}`,
                   'Content-Type': 'application/json',
-                  'User-Agent': 'GeminiMinisCloud/1.7.7',
+                  'User-Agent': 'GeminiMinisCloud/1.7.8',
                   Accept: 'application/json, text/event-stream',
                   ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
                 },
@@ -2319,7 +2321,7 @@ export async function dispatchMultiProviderChat(params: {
           }
           const errPreview = await resp.text().catch(() => '');
           const errContentType = resp.headers.get('content-type') || '';
-          const wafBlockedHere = isUpstreamWafOrHtmlBlock(resp.status, errContentType, errPreview);
+          const wafBlockedHere = resp.status !== 413 && isUpstreamWafOrHtmlBlock(resp.status, errContentType, errPreview);
           pushAttemptTrace(
             provider,
             activeModel,
@@ -2438,7 +2440,10 @@ export async function dispatchMultiProviderChat(params: {
           if ([400, 422].includes(resp.status) && RETRIABLE_ERROR_BODY_RE.test(errPreview)) {
             break;
           }
-          if (shouldFailoverStatus(resp.status, errPreview, params.hasImages, hasMoreProviders)) {
+          if (resp.status === 413) {
+            lastErrorCode = 'request_too_large';
+            lastRetryable = false;
+          } else if (shouldFailoverStatus(resp.status, errPreview, params.hasImages, hasMoreProviders)) {
             break;
           }
           // Non-retriable client error (e.g. malformed messages payload)

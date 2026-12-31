@@ -1669,7 +1669,8 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
     process.env.CLOUDFLARE_ACCOUNT_ID = 'acc_v173';
     process.env.CLOUDFLARE_API_TOKEN = 'cf_v173_secret_should_never_leak';
 
-    let mode: 'ok' | 'rate_429' | 'auth_401' | 'timeout' | 'fail_500' = 'ok';
+    let oversizedCalls = 0;
+    let mode: 'ok' | 'size_413' | 'rate_429' | 'auth_401' | 'timeout' | 'fail_500' = 'ok';
     const db = await createDatabase();
     const app = await buildCloudApp(db, {
       verifyGoogleToken: async () => ({ email: 'v173@example.com', name: 'V173' }),
@@ -1678,6 +1679,12 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
           return Response.json({
             choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
             usage: { total_tokens: 10 },
+          });
+        }
+        if (mode === 'size_413') {
+          oversizedCalls++;
+          return new Response('<html>Request too large</html>', {
+            status: 413, headers: { 'content-type': 'text/html' },
           });
         }
         if (mode === 'rate_429') {
@@ -1747,6 +1754,17 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       });
       expect(okRes.statusCode).toBe(200);
       expect(okRes.headers['x-studio-trace-id']).toBe('trc-v173-ok');
+
+      // The same rejected payload must not be sprayed across model routes.
+      mode = 'size_413';
+      const oversized = await sendChat('trc-v178-size', {
+        model: 'skydive-auto', deepdive: true, messages: [{ role: 'user', content: 'test' }],
+      });
+      expect(oversized.statusCode).toBe(413);
+      expect(oversizedCalls).toBe(1);
+      assertContractBody(oversized.json(), 'trc-v178-size', 'request_too_large');
+      expect(oversized.json().retryable).toBe(false);
+      expect(oversized.json().error).toContain('413');
 
       // 2. 429 propagates Retry-After + provider_rate_limited
       mode = 'rate_429';
@@ -1954,7 +1972,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       // sendCompat sends User-Agent and Accept
       expect(seenHeaders.length).toBeGreaterThanOrEqual(2);
       for (const h of seenHeaders) {
-        expect(h.ua).toBe('GeminiMinisCloud/1.7.7');
+        expect(h.ua).toBe('GeminiMinisCloud/1.7.8');
         expect(h.accept).toBe('application/json, text/event-stream');
       }
 
@@ -2028,7 +2046,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
       expect(res3.errorCode).toBe('upstream_waf_blocked');
       expect(res3.retryable).toBe(true);
 
-      // 4. sendNative sends User-Agent: GeminiMinisCloud/1.7.7 and Accept: application/json, text/event-stream
+      // 4. sendNative sends User-Agent: GeminiMinisCloud/1.7.8 and Accept: application/json, text/event-stream
       geminiKeyPool.reset();
       let nativeUa: string | null = null;
       let nativeAccept: string | null = null;
@@ -2050,7 +2068,7 @@ describe('v1.7.3 Cloud resilience & structured error contract', () => {
         },
       });
       expect(resNative.upstreamResp?.status).toBe(200);
-      expect(nativeUa).toBe('GeminiMinisCloud/1.7.7');
+      expect(nativeUa).toBe('GeminiMinisCloud/1.7.8');
       expect(nativeAccept).toBe('application/json, text/event-stream');
     } finally {
       restoreEnv(snap);

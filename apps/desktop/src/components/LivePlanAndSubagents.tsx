@@ -371,7 +371,7 @@ export const LivePlanAndSubagents: React.FC<{
                               style={{ cursor: hasOut ? 'pointer' : 'default' }}
                             >
                               <span style={{ display: 'inline-flex', flexShrink: 0, color: 'var(--text-subtle)' }}>
-                                {act.phase === 'tool_started' ? (
+                                {act.phase === 'tool_started' && sa.status === 'running' ? (
                                   <Loader2 size={11} className="studio-spin" color="#38bdf8" />
                                 ) : act.category === 'terminal' ? (
                                   <Terminal size={11} />
@@ -389,8 +389,10 @@ export const LivePlanAndSubagents: React.FC<{
                                 {act.detail}
                               </span>
                               <span className="tool-trace-status">
-                                {act.phase === 'tool_started' ? (
+                                {act.phase === 'tool_started' && sa.status === 'running' ? (
                                   <span className="tool-trace-chip is-running">Running</span>
+                                ) : act.phase === 'tool_started' ? (
+                                  <span className="tool-trace-chip">Stopped</span>
                                 ) : act.ok === false ? (
                                   <span className="tool-trace-chip is-error">
                                     {typeof act.exit_code === 'number' ? `exit ${act.exit_code}` : 'Failed'}
